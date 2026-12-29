@@ -27,7 +27,7 @@ from . import expression, mesh_model
 from .glints import remove_glints
 from .motion import Registration, match_exposure, side_view
 from .occlusion import ObscuredFace, draw_foreground, foreground
-from .profile import ProfileCheck
+from .profile import ProfileCheck, _reduce
 from .profile_render import (
     _far_eye, _lash_dot, _nose_motion, _profile_corner, _profile_edge, _profile_lip,
     _photo_nose, _profile_shadow, _profile_tip, _profile_tone, _smoothstep,
@@ -369,7 +369,57 @@ def _lower_face():
     return edge, _smoothstep((x - 8) / 48)[:, :, None]
 
 
-def _balance_lower_face(face):
+def _chin_light(face, skin, left, right, mix, anchors, live):
+    """Keep the far cheek from sampling the background during a turn."""
+    if anchors is None or live is None or live.shape != (478, 2):
+        return skin
+    yaw = float(anchors[2, 0] - anchors[:2, 0].mean())
+    if abs(yaw) <= 4:
+        return skin
+    near, far = (left, right) if yaw > 0 else (right, left)
+    drop = (near[2] - near[1]) - (far[2] - far[1])
+    if drop <= 3:
+        return skin
+    # Compare two strips on the same side. Move the estimate inward
+    # only when the usual sample has lost colour and follows the exterior.
+    view = face if yaw > 0 else face[:, ::-1]
+    inside = np.median(view[65:77, 74:83], axis=(0, 1)).astype(np.float32)
+    warmth = inside[2] - inside[1]
+    drop = min(drop, warmth - (far[2] - far[1]))
+    if warmth <= 8 or drop <= 3:
+        return skin
+    outside = np.median(view[65:77, 99:108], axis=(0, 1)).astype(np.float32)
+    separation = np.max(abs(inside - outside)) - np.max(abs(far - outside))
+    if separation <= 3:
+        return skin
+    x, y = live[17]
+    gap = live[14, 1] - live[13, 1]
+    if not (44 < x < 84 and 88 < y < 109 and -2 < gap < 5
+            and live[14, 1] + 1 < y < live[14, 1] + 12):
+        return skin
+    # Require a dark dip between lip and chin. A smooth gradient needs
+    # no adjustment, even when the far cheek has crossed the background.
+    cx, cy = round(float(x)), round(float(y))
+    strip = face[cy:cy + 10, cx - 4:cx + 5]
+    line = np.median(cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY), axis=1)
+    depth = min(line[:2].mean(), line[-2:].mean()) - line[2:7].min()
+    if depth <= 7:
+        return skin
+    confidence = _smoothstep((depth - 7) / 10)
+    confidence *= _smoothstep((abs(yaw) - 4) / 4) * _smoothstep((warmth - 8) / 11)
+    confidence *= _smoothstep((drop - 3) / 8) * _smoothstep((separation - 3) / 10)
+    confidence *= _smoothstep((5 - gap) / 3) * expression.visibility(anchors)
+    # Only update the light estimate below the current lower lip. Leave
+    # teeth, lip colour, corners and the far outline on the original path.
+    u = np.arange(32, 96, dtype=np.float32) - np.float32(x)
+    v = np.arange(72, 112, dtype=np.float32)[:, None] - np.float32(y)
+    weight = _smoothstep((15 - abs(u)) / 7) * _smoothstep((v - 2) / 1.5)
+    weight *= _smoothstep((11 - v) / 4) * np.float32(confidence)
+    side = mix if yaw > 0 else 1 - mix
+    return skin + weight[:, :, None] * side * (inside - far)
+
+
+def _balance_lower_face(face, anchors=None, live=None):
     """Soften dark grey stubble casts without borrowing the live mouth."""
     # Compare against lit and shadow cheeks of the *generated* face. Use
     # only broad colour statistics, never transfer texture across the lips.
@@ -377,6 +427,7 @@ def _balance_lower_face(face):
     right = np.median(face[65:77, 81:92], axis=(0, 1)).astype(np.float32)
     edge, mix = _lower_face()
     skin = left + (right - left) * mix
+    skin = _chin_light(face, skin, left, right, mix, anchors, live)
     region = face[72:112, 32:96]
     smooth = cv2.GaussianBlur(region, (5, 5), 1.0).astype(np.float32)
     gray = cv2.cvtColor(smooth, cv2.COLOR_BGR2GRAY)
@@ -665,27 +716,6 @@ def _input_type(node) -> type:
     return np.float16 if node.type == "tensor(float16)" else np.float32
 
 
-def _reduce(frame, width, height, workers):
-    """Split expensive fractional box filtering only at exact row boundaries."""
-    h, w = frame.shape[:2]
-    if (workers is None or h < 720 or h % 3 or height % 3
-            or (w % width == 0 and h % height == 0)):
-        return cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
-    result = np.empty((height, width, 3), np.uint8)
-    source, target = h // 3, height // 3
-
-    def resize(i):
-        cv2.resize(frame[i * source:(i + 1) * source], (width, target),
-                   dst=result[i * target:(i + 1) * target], interpolation=cv2.INTER_AREA)
-
-    # Reuse the calling thread for one strip and wait for both neighbours.
-    parts = [workers.submit(resize, i) for i in (0, 1)]
-    resize(2)
-    for part in parts:
-        part.result()
-    return result
-
-
 class SwapEngine:
     """BGR uint8 input/output. Never publish an input when the result is None."""
 
@@ -918,7 +948,7 @@ class SwapEngine:
         except DetectionMiss:
             if check is None:
                 raise
-            confirmed = check.confirm(frame, points)
+            confirmed = check.confirm(frame, points, workers=getattr(self, "_workers", None))
             if confirmed is not None:
                 try:
                     crop, matrix = _align(frame, confirmed, 128)
@@ -971,7 +1001,7 @@ class SwapEngine:
                         or (secondary[4] - secondary[3]) @ across <= 0.02 * height**2):
                     raise narrow
                 continue
-            fused = self._profile.confirm(frame, secondary)
+            fused = self._profile.confirm(frame, secondary, workers=getattr(self, "_workers", None))
             if (fused is None or np.linalg.norm(fused[1] - fused[0]) < 10
                     or np.max(np.linalg.norm(fused - primary, axis=1)) > 0.16 * height):
                 raise DetectionMiss("侧脸位置不稳定，请稍微转向镜头")
@@ -1063,7 +1093,7 @@ class SwapEngine:
                     (model_input is not crop and cv2.norm(face, model_input, cv2.NORM_INF) <= 1)):
                 raise ValueError("人脸未成功替换，已暂停输出")
             face, mask = _match_light(face, crop, anchors if obstruction is None else None)
-            face = _balance_lower_face(face)
+            face = _balance_lower_face(face, anchors, live)
             if live is not None:
                 generated = self._measure_expression(face)
             background = None

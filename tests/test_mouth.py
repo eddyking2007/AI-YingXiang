@@ -8,6 +8,74 @@ import numpy as np
 from studio.swap import _balance_lower_face, _protect_mouth, _detail, _restore
 
 
+class ChinLightTests(unittest.TestCase):
+    def setUp(self):
+        self.anchors = np.float32([[47, 52], [79, 52], [73, 69], [50, 93], [76, 93]])
+        self.live = np.zeros((478, 2), np.float32)
+        self.live[[13, 14, 17]] = [[69, 92], [69, 93], [69, 98]]
+
+    def scene(self, edge=86):
+        face = np.full((128, 128, 3), (105, 132, 164), np.uint8)
+        face[:, edge:] = (171, 171, 177)
+        face[99:105, 62:76] = (75, 87, 113)
+        return face
+
+    def test_background_crossing_far_cheek_does_not_switch_off_shadow_relief(self):
+        for mirror in (False, True):
+            anchors, live = self.anchors.copy(), self.live.copy()
+            if mirror:
+                anchors = anchors[[1, 0, 2, 4, 3]]
+                anchors[:, 0] = 127 - anchors[:, 0]
+                live[:, 0] = 127 - live[:, 0]
+            levels = []
+            for edge in range(82, 92):
+                face = self.scene(edge)
+                if mirror:
+                    face = cv2.flip(face, 1)
+                before = face.copy()
+                actual = _balance_lower_face(face, anchors, live)
+                old = _balance_lower_face(face)
+                np.testing.assert_array_equal(face, before)
+                # The first two pixels below the lip can turn into a
+                # bright contour after enhancement. Never lift them.
+                np.testing.assert_array_equal(actual[:101], old[:101])
+                np.testing.assert_array_equal(actual[109:], old[109:])
+                x = 58 if mirror else 69
+                self.assertGreater(int(actual[101, x, 1]), 97)
+                levels.append(int(actual[101, x, 1]))
+            self.assertLessEqual(max(levels) - min(levels), 1)
+
+    def test_no_new_edge_when_chin_has_no_dark_band(self):
+        for slope in (-3, 0, 3):
+            face = self.scene()
+            for offset in range(10):
+                face[98 + offset, 50:80] = np.array([86, 103, 125]) + slope * offset
+            np.testing.assert_array_equal(_balance_lower_face(face, self.anchors, self.live),
+                                          _balance_lower_face(face))
+
+    def test_skip_open_mouth_unreliable_landmarks_and_frontal_view(self):
+        face = self.scene()
+        expected = _balance_lower_face(face)
+        for x, gap, low in [(63, 1, 98), (73, 6, 103), (73, 1, 91), (73, 1, np.nan)]:
+            anchors, live = self.anchors.copy(), self.live.copy()
+            anchors[2, 0] = x
+            live[14, 1], live[17, 1] = 92 + gap, low
+            np.testing.assert_array_equal(_balance_lower_face(face, anchors, live), expected)
+        for missing in (None, self.live[:16]):
+            np.testing.assert_array_equal(_balance_lower_face(face, self.anchors, missing), expected)
+
+    def test_side_light_alone_and_coloured_lip_are_preserved(self):
+        face = self.scene()
+        # A cool cheek is still a cheek when the exterior is different.
+        face[:, 95:] = (60, 71, 95)
+        np.testing.assert_array_equal(_balance_lower_face(face, self.anchors, self.live),
+                                      _balance_lower_face(face))
+        for shade in [(70, 80, 169), (14, 14, 14)]:
+            face = self.scene()
+            face[98:107, 61:77] = shade
+            np.testing.assert_array_equal(_balance_lower_face(face, self.anchors, self.live)[101, 69], shade)
+
+
 class MouthTests(unittest.TestCase):
     def setUp(self):
         self.face = np.full((128, 128, 3), (132, 155, 197), np.uint8)

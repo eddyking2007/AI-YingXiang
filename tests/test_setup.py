@@ -148,6 +148,78 @@ class SetupTests(TestCase):
         self.assertIsNone(self.studio.video)
         self.assertEqual(self.studio.mode, BOTH)
 
+    def test_custom_face_alone_returns_to_local_preview_without_reopening_setup(self):
+        from PySide6.QtGui import QImage
+
+        photo = self.root / "sample.png"
+        image = QImage(80, 80, QImage.Format_RGB32)
+        image.fill(0x88CCEE)
+        self.assertTrue(image.save(str(photo)))
+        window = self.studio
+        window.discover = lambda: [("Mock Cam", (4, 7), "mock-uri")]
+        window.refresh_cams()
+        window.camera.setCurrentIndex(0)
+
+        def customize(dialog):
+            dialog.show()
+            until(lambda: not dialog.job)
+            dialog.customize.click()
+            for key in dialog.required:
+                if key != "face":
+                    dialog.boxes[key].click()
+            self.assertIn("换脸预览", dialog.start.text())
+            self.assertTrue(dialog.try_face.isHidden())
+            dialog.start.click()
+            until(lambda: not dialog.job)
+            self.assertEqual(dialog.result(), Setup.LOCAL_PREVIEW)
+            return dialog.result()
+
+        for mode in (BOTH, FACE):
+            for cached, agreed in ((False, False), (True, False), (True, True)):
+                window.clear_photo()
+                window.prefer_preview(False)
+                window.prefs.setValue(MODE_KEY, mode)
+                window.prefs.setValue(TERMS_KEY, agreed)
+                with (self.subTest(mode=mode, cached=cached, agreed=agreed),
+                      patch.object(Setup, "exec", customize),
+                      patch("studio.setup.drivers.detect", return_value={}),
+                      patch("studio.setup.drivers.fetch", return_value=None) as driver,
+                      patch("studio.setup.models.verify", return_value=cached),
+                      patch("studio.setup.models.prepare") as download,
+                      patch.object(window.sound, "activate") as voice,
+                      patch.object(window, "begin") as begin):
+                    window.setup_components()
+                    self.assertEqual(download.call_count, int(not cached))
+                    self.assertTrue(all(c.kwargs.get("offline") for c in driver.call_args_list))
+                    self.assertTrue(window.prefs.value(TERMS_KEY, type=bool))
+                    self.assertFalse(window.prefs.contains(VOICE_KEY))
+                    self.assertFalse(window.prefs.contains(RESUME_KEY))
+                    self.assertFalse(window.prefs.contains(PREVIEW_KEY))
+                    self.assertEqual(window.mode, mode)
+                    window.set_photo(photo)
+                    begin.assert_not_called()
+                    self.assertEqual(window.play.objectName(), "primary")
+                    self.assertEqual(window.send.objectName(), "quiet")
+                    with patch.object(window, "setup_components") as reopened:
+                        window.play.click()
+                        begin.assert_called_once_with(False)
+                        reopened.assert_not_called()
+                    voice.assert_not_called()
+
+    def test_full_setup_with_only_face_missing_keeps_call_mode_on_resume(self):
+        self.studio.prefs.setValue(RESUME_KEY, True)
+        with (patch("studio.setup.has_local_voice", return_value=True),
+              patch("studio.setup.models.prepare") as download):
+            dialog = self.make(obs=True, cable=True)
+            self.assertEqual(dialog.selected(), {"face"})
+            self.assertNotIn("预览", dialog.start.text())
+            dialog.start.click()
+            until(lambda: not dialog.job)
+            download.assert_called_once()
+        self.assertEqual(dialog.result(), QDialog.Accepted)
+        self.assertFalse(dialog.prefs.contains(PREVIEW_KEY))
+        self.assertFalse(dialog.prefs.contains(RESUME_KEY))
+
     def test_preview_requires_visible_terms_and_never_downloads_cached_model(self):
         d = self.make()
         d.receive("face", "cached", "")

@@ -187,6 +187,48 @@ def _mesh_output(index, aperture):
     return (points * 2 + 1).reshape(1, 1, 1, 1434), np.array([10.0])
 
 
+class ChinTests(TestCase):
+    def test_separates_shadow_from_bright_halo_and_ignores_a_dot(self):
+        for width, level, expected in [(1, 0, (0, 0)), (11, 95, (15, 0)), (11, 131, (0, 21))]:
+            patch = np.full((26, 33, 3), 110, np.uint8)
+            patch[12:14, 5:5+width] = level
+            self.assertEqual(turns._chin_edges(patch), expected)
+
+    def test_uses_the_input_mesh_only_and_skips_out_of_frame_samples(self):
+        image = np.full((128, 128, 3), 128, np.uint8)
+        output = image.copy()
+        output[100, 55:73] = 78
+        points = np.zeros((478, 2), dtype=np.float32)
+        points[17] = (64, 98)
+        anchors = np.float32([[47, 52], [79, 52], [70, 69], [50, 93], [76, 93]])
+        aligned = (anchors, image, np.eye(2, 3, dtype=np.float32))
+        with (patch.object(turns, "_alignment", return_value=aligned),
+              patch.object(turns.expression, "measure", return_value=points) as measure):
+            self.assertEqual(turns.chin_edges(None, None, image, output), [(0, 0), (50, 0)])
+            measure.assert_called_once_with(None, image)
+            points[17] = (2, 99)
+            self.assertIsNone(turns.chin_edges(None, None, image, output))
+
+    def test_holds_and_lost_mesh_break_continuity(self):
+        def replay(*args, observe, returns):
+            for _ in range(5):
+                observe("input", "output")
+            return ["new", "hold", "new", "new", "new", "new"], {}, [0, 0]
+
+        readings = [[(5, 4), (22, 9)], [(5, 4), (2, 3)], None, [(6, 2), (21, 9)], [(7, 4), (19, 10)]]
+        with (patch.object(turns, "SwapEngine"), patch.object(turns, "verify", return_value=True),
+              patch.object(turns, "_portrait"), patch.object(turns, "replay", side_effect=replay),
+              patch.object(turns, "chin_edges", side_effect=readings),
+              redirect_stdout(StringIO()) as stdout):
+            args = [__file__, "--measure-chin", "--start", "73", "--count", "6"]
+            self.assertEqual(turns.main(args), 0)
+            report = stdout.getvalue()
+            self.assertIn("可测唇下区域 4/6", report)
+            self.assertIn("相邻 1 对暗带最大变化 3.00", report)
+            self.assertIn("相邻 1 对亮边最大变化 1.00", report)
+            self.assertIn("第 77 → 78 帧", report)
+
+
 class ProfileColourTests(TestCase):
     def test_signed_colour_difference_uses_matching_mirrored_regions(self):
         image = np.full((128, 128, 3), 120, np.uint8)

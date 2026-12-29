@@ -2,8 +2,36 @@
 
 from __future__ import annotations
 
+from math import gcd
+
 import cv2
 import numpy as np
+
+
+def _reduce(frame, width, height, workers):
+    """Use disjoint strips only when their edges coincide in both images."""
+    h, w = frame.shape[:2]
+    steps = gcd(h, height)
+    if (workers is None or h < 720 or steps < 2
+            or (w % width == 0 and h % height == 0)):
+        return cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
+    result = np.empty((height, width, 3), np.uint8)
+    parts = min(steps, 3)
+
+    def strip(image, i):
+        unit = image.shape[0] // steps
+        span = slice((i * steps // parts) * unit, ((i + 1) * steps // parts) * unit)
+        return image[span]
+
+    def resize(i):
+        dst = strip(result, i)
+        cv2.resize(strip(frame, i), dst.shape[1::-1], dst=dst, interpolation=cv2.INTER_AREA)
+
+    tasks = [workers.submit(resize, i) for i in range(parts - 1)]
+    resize(parts - 1)
+    for task in tasks:
+        task.result()
+    return result
 
 
 def _profile(p):
@@ -52,7 +80,7 @@ class ProfileCheck:
             str(path), "", (384, 224), score_threshold=0.60, nms_threshold=0.30, top_k=64
         )
 
-    def confirm(self, frame, primary):
+    def confirm(self, frame, primary, *, workers=None):
         if not isinstance(primary, np.ndarray):
             return None
         gate = _profile(primary)
@@ -67,7 +95,7 @@ class ProfileCheck:
         size = (round(w * resize), round(h * resize))
         if min(size) < 32:
             return None
-        small = cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
+        small = _reduce(frame, *size, workers)
         ratio = np.float32(size) / np.float32((w, h))
         pts = (primary + 0.5) * ratio - 0.5
         anchor = pts[[0, 1, 3, 4]].mean(axis=0)

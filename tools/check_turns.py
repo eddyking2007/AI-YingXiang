@@ -165,6 +165,39 @@ def profile_colour(engine, original, output):
     return contrast(original), contrast(output)
 
 
+def _chin_edges(patch):
+    """Require a stripe, not a single dark pixel or a flat gradient."""
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+    def peak(signal):
+        windows = np.lib.stride_tricks.sliding_window_view(signal, 9, axis=1)
+        return max(0., float(np.median(windows, axis=-1).max()))
+
+    middle = gray[6:20]
+    shade = peak(np.minimum(gray[:14], gray[12:26]) - middle)
+    highlight = peak(middle - np.maximum(gray[2:16], gray[11:25]))
+    return shade, highlight
+
+
+def chin_edges(engine, mesh, original, output):
+    """Measure both sides of the lower-lip boundary on the input grid."""
+    aligned = _alignment(engine, original)
+    if aligned is None:
+        return None
+    anchors, crop, matrix = aligned
+    if not expression.visibility(anchors):
+        return None
+    points = expression.measure(mesh, crop)
+    if points is None or not np.isfinite(points[17]).all():
+        return None
+    y, x = np.indices((26, 33), dtype=np.float32)
+    xy = points[17] + np.stack((x - 16, y - 8), axis=2) * .5
+    grid = cv2.transform(xy.astype(np.float32), cv2.invertAffineTransform(matrix))
+    if (grid < 0).any() or (grid >= np.array(original.shape[1::-1]) - 1).any():
+        return None
+    return [_chin_edges(cv2.remap(im, grid, None, cv2.INTER_LINEAR)) for im in (original, output)]
+
+
 def lip_contrast_changes(paired):
     """Excess contrast changes at adjacent measured frames in the original clip."""
     changes = []
@@ -407,6 +440,8 @@ def main(argv=None):
                          help="measure lower-lip contrast on eligible input profiles")
     metrics.add_argument("--measure-profile-colour", action="store_true",
                          help="compare nose and cheek red-green contrast on the input and output")
+    metrics.add_argument("--measure-chin", action="store_true",
+                         help="compare shadow and highlight contrast below the lower lip")
     metrics.add_argument("--measure-profile-eye", action="store_true",
                          help="measure the visible eye on profiles and report zero-based clip frame numbers")
     metrics.add_argument("--return-at", type=int, action="append", default=[],
@@ -435,7 +470,7 @@ def main(argv=None):
         parser.error("请先在软件中准备并校验模型")
     engine = SwapEngine(args.models, provider="CPU" if args.cpu else "auto", enhance=True)
     mesh = engine._mesh
-    measuring = args.measure_expression or args.measure_profile_eye
+    measuring = args.measure_expression or args.measure_profile_eye or args.measure_chin
     if measuring and mesh is None:
         parser.error("未加载表情检测模型，请先运行 python -m studio.mesh_model")
     if args.without_expression:
@@ -476,6 +511,8 @@ def main(argv=None):
         return sweep_edges(engine, args.clip, args.start, args.mirror)
     measurements = []
     measure = profile_eye if args.measure_profile_eye else apertures
+    if args.measure_chin:
+        measure = chin_edges
     contrast = args.measure_profile_lip or args.measure_profile_colour
 
     def observe(frame, result):
@@ -506,6 +543,23 @@ def main(argv=None):
             print(f"第 {a} 帧重新入镜，第 {a + delay} 帧首次恢复，"
                   f"间隔 {delay} 帧，恢复后新画面 {run.count('new')}/{len(run) - delay}")
         return 0 if success else 1
+    if args.measure_chin:
+        frames = (i for i, state in enumerate(states, args.start) if state == "new")
+        paired = [(i, v) for i, v in zip(frames, measurements) if v is not None]
+        print(f"可测唇下区域 {len(paired)}/{args.count} 帧，仅作明暗对照")
+        if not paired:
+            return 1
+        for k, label in enumerate(("暗带", "亮边")):
+            scores = [(i, (a[k], b[k])) for i, (a, b) in paired]
+            peak, (_, level) = max(scores, key=lambda item: item[1][1])
+            medians = np.median([v for _, v in scores], axis=0).round(2)
+            print(f"{label}对比度中位数，原片、输出 {medians}，输出最高 {level:.2f}，第 {peak} 帧")
+            changes = lip_contrast_changes(scores)
+            if changes:
+                j, change = max(changes, key=lambda pair: pair[1])
+                print(f"扣除原片变化后，相邻 {len(changes)} 对{label}最大变化 {change:.2f}，"
+                      f"第 {j-1} → {j} 帧")
+        return 0
     if contrast:
         part = "鼻尖" if args.measure_profile_colour else "下唇"
         unit = "红绿通道差" if args.measure_profile_colour else "亮度差"

@@ -151,11 +151,27 @@ class ProfileTests(TestCase):
                 self.engine._inset_alignment(self.fr, hint)
         self.engine._locate.assert_not_called()
 
+    def test_parallel_profile_confirmation_preserves_input_and_multi_face_veto(self):
+        frame = np.random.default_rng(53).integers(0, 256, (720, 1280, 3), np.uint8)
+        before = frame.copy()
+        model = ProfileCheck.__new__(ProfileCheck)
+        model.detector = Mock()
+        model.detector.detect.return_value = (None, np.ones((2, 15), np.float32))
+        with ThreadPoolExecutor(2) as pool:
+            for workers in (None, pool):
+                with self.assertRaisesRegex(ValueError, '多张'):
+                    model.confirm(frame, self.uncertain, workers=workers)
+        first, second = model.detector.detect.call_args_list
+        np.testing.assert_array_equal(first.args[0], second.args[0])
+        np.testing.assert_array_equal(frame, before)
+
     def test_fractional_area_resize_matches_full_frame_even_at_joins(self):
         rng = np.random.default_rng(2)
         with ThreadPoolExecutor(2) as workers:
             for w, h, rw, rh in [(1280, 720, 416, 234), (1920, 1080, 416, 234),
-                                 (1280, 720, 320, 180), (720, 1280, 234, 416), (1280, 719, 416, 234)]:
+                                 (1280, 720, 320, 180), (720, 1280, 234, 416), (1280, 719, 416, 234),
+                                 (1280, 720, 344, 193), (1280, 720, 346, 194),
+                                 (1280, 720, 349, 196), (1280, 720, 351, 197)]:
                 frame = rng.integers(0, 256, (h, w, 3), np.uint8)
                 expected = cv2.resize(frame, (rw, rh), interpolation=cv2.INTER_AREA)
                 for pool in (workers, None):

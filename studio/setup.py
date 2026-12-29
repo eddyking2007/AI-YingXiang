@@ -561,6 +561,11 @@ class Setup(QDialog):
     def selected(self):
         return {k for k in self.required if k not in self.skipped and self.needs_work(k)}
 
+    def face_preview_scope(self):
+        # Only an explicit opt-out of every other component selects preview.
+        # A full call setup may also have just the face model left to prepare.
+        return set(self.required) - self.skipped == {"face"}
+
     def waiting(self):
         return [k for k in self.required if self.outcome.get(k) == "installer"]
 
@@ -617,6 +622,9 @@ class Setup(QDialog):
             elif self.preview_only:
                 self.note.setText("上次选择了仅预览。继续时只准备换脸模型，不下载音色或虚拟设备。")
                 self.start.setText("同意并继续换脸预览" if self.shown_terms else "继续准备换脸预览")
+            elif self.face_preview_scope():
+                self.note.setText("只准备换脸模型。完成后自动返回主界面，选照片后点「开始预览」。")
+                self.start.setText("同意并准备换脸预览" if self.shown_terms else "准备换脸预览")
             elif selected == {"face"} and self.outcome.get("face") == "cached":
                 self.note.setText("已找到本机换脸模型，只需确认使用条款，无需重新下载模型。")
                 self.start.setText("同意并继续")
@@ -632,6 +640,9 @@ class Setup(QDialog):
                 else:
                     text += "完成后自动返回主界面。" if not self.skipped else "已跳过的项目可稍后补齐。"
                 self.note.setText(text)
+        elif self.face_preview_scope():
+            self.start.setText("进入换脸预览")
+            self.note.setText("换脸模型已就绪。回到主界面后，选照片并点「开始预览」。")
         elif target := self.next_driver():
             self.actions[target].hide()  # Do not duplicate the primary action in its row.
             if self.outcome[target] == "installed":
@@ -652,7 +663,7 @@ class Setup(QDialog):
                 self.note.setText("本机准备完成。请先预览或试听，通话时仍需确认微信使用的设备。")
         # Local preview needs only the face model. Keep this shortcut separate
         # from the main button, which can also accept the sample voice terms.
-        if ("face" in self.required and "face" not in self.skipped and not self.preview_only
+        if ("face" in self.required and "face" not in self.skipped and not self.face_preview_scope()
                 and any(not self.ready(k) for k in self.required if k != "face")):
             needs_terms = models.TERMS_KEY in self.needed_terms({"face"})
             self.try_face.setText("同意换脸条款，仅预览" if needs_terms else "先试换脸预览")
@@ -732,6 +743,8 @@ class Setup(QDialog):
                 self.set_resume(False)
             return self.done(self.CHOOSE_VOICE)
         if not selected:
+            if self.face_preview_scope():
+                return self.finish_preview()
             if target := self.next_driver():
                 return self.open_file(target)
             if self.waiting() or ("cable" in self.required and self.outcome.get("cable") == "installed"):
@@ -739,6 +752,7 @@ class Setup(QDialog):
             return self.accept()
         if not self.consent(selected):
             return
+        self.preview_only = self.face_preview_scope()
         self.set_resume(True)
         # A verified model may have only needed its original terms confirmed.
         selected = self.selected()
