@@ -91,6 +91,70 @@ def _far_eye(face, crop, anchors):
     return result
 
 
+def _lash_dot(face, crop, anchors):
+    """Soften an isolated dark spot below the far eye on a turning profile."""
+    span = anchors[1, 0] - anchors[0, 0]
+    shift = anchors[2, 0] - anchors[:2, 0].mean()
+    if not (10 < span < 23 and abs(shift) > 10):
+        return face
+    side = -1 if shift > 0 else 1
+    x, y = anchors[int(shift > 0)]
+    x = x if side > 0 else 127 - x
+    left, top = round(x) - 18, round(y) - 5
+    height, width = 22, 29
+    if left < 0 or top < 0 or left + width > 128 or top + height > 128:
+        return face
+    scale = len(face) // 128
+    box = np.s_[top*scale:(top + height)*scale, left*scale:(left + width)*scale]
+    live = crop[:, ::side][top:top + height, left:left + width]
+    patch = face[:, ::side][box]
+    small = cv2.resize(patch, (width, height), interpolation=cv2.INTER_AREA) if scale > 1 else patch
+
+    # Compare darkness at the same scale, so a real dark lash passes unchanged.
+    def darkest(image):
+        return int(cv2.cvtColor(image[8:15, 11:22], cv2.COLOR_BGR2GRAY).min())
+
+    excess = darkest(live) - darkest(small)
+    if excess <= 6:
+        return face
+    pose = _smoothstep((23 - span) / 4) * _smoothstep((span - 10) / 4) * _smoothstep((abs(shift) - 10) / 4)
+    columns = np.arange(width, dtype=np.float32)
+    u = columns + (left - x)
+    v = np.arange(height, dtype=np.float32)[:, None] + (top - y)
+    mask = _smoothstep((u + 7) / 3) * _smoothstep((3.8 - u) / 2)
+    mask = mask * _smoothstep((v - 2.3) / 2) * _smoothstep((10.1 - v) / 2)
+    mask *= pose * _smoothstep((excess - 6) / 20)
+    # Require the same narrow boundary band in both images. A textured
+    # background or a break in the path to the exterior cancels the lift.
+    for image in (live, small):
+        exterior = image[:, :7].astype(np.float32)
+        shade = exterior.mean(axis=(0, 1))
+        mask *= _smoothstep((15 - np.max(np.abs(exterior - shade))) / 8)
+        delta = np.max(np.abs(image - shade), axis=2)
+        edge = _smoothstep((21 - np.maximum.accumulate(delta, axis=1)) / 13).sum(axis=1, keepdims=True)
+        inward = columns - edge
+        mask *= _smoothstep((edge - 10) / 3) * _smoothstep((21 - edge) / 3)
+        mask *= _smoothstep((inward + 2.5) / 2) * _smoothstep((4.7 - inward) / 2.2)
+        if mask.max() < 0.01:
+            return face
+
+    # Only a short depression in both directions qualifies. Keep a margin
+    # below the generated background to preserve the original silhouette.
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    contrast = gray[:, :7*scale].mean() - gray
+    vertical = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, np.ones(((5*scale) | 1, 1), np.uint8))
+    horizontal = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, np.ones((1, 6*scale + 1), np.uint8))
+    depth = np.minimum(vertical, horizontal) - gray
+    lift = np.minimum(depth, np.clip(contrast - 36, 0, 76)) * _smoothstep((depth - 14) / 18)
+    lift *= _smoothstep((contrast - 39) / 19)
+    lift *= 0.63 * cv2.resize(mask.astype(np.float32), patch.shape[1::-1])
+    if lift.max() < 0.5:
+        return face
+    result = face.copy()
+    result[:, ::side][box] = cv2.add(patch, cv2.cvtColor(lift, cv2.COLOR_GRAY2BGR), dtype=cv2.CV_8U)
+    return result
+
+
 def _profile_lip(face, crop, anchors):
     """Reduce bright gaps at the silhouette of a visibly closed profile lip.
 

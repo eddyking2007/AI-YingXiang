@@ -72,6 +72,29 @@ def _profile_measure(net, crop, anchor, index):
     return float(gaps.mean()), points
 
 
+def _profile_slit(crop, points, index):
+    """Minimum fraction of the generated eye to retain when an iris is visible."""
+    left, right = points[_ENDS[index]].astype(np.float32, copy=False)
+    dx, dy = (right - left) / 24
+    cx, cy = (left + right) * 0.5
+    x, y = _grid(16, 24, 2)
+    x, y = x - 11.5, y - 7.5
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    eye = cv2.remap(gray, cx + dx * x - dy * y, cy + dy * x + dx * y,
+                    cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
+    # In the central half just below the corner line, an exposed iris is
+    # darker than both sides about one iris radius away. A lash line alone
+    # typically stays dark across the row. Require contrast on both sides.
+    strip = eye[17:22]
+    trough = np.minimum(strip[:, 3:27], strip[:, 21:45]) - strip[:, 12:36]
+    signal = float(trough.mean(axis=0).max())
+    if signal <= 8:
+        return 0.
+    lo, hi = np.percentile(eye[6:26, 8:40], [10, 90])
+    relative = signal / max(hi - lo, 16)
+    return float(.35 * ease((relative - 1 / 3) * 6) * ease((signal - 8) / 4))
+
+
 def profile_blink(net, crop, face, anchors):
     """Recover only missed closure on the visible eye of a turning face."""
     shift = anchors[2, 0] - anchors[:2, 0].mean()
@@ -95,6 +118,11 @@ def profile_blink(net, crop, face, anchors):
     a, b = live[0], generated[0]
     strength = weight * ease((threshold - a) / (threshold - 0.087)) * ease((b - a - 0.018) / 0.07)
     ratio = 1 + strength * (np.clip((a - 0.095) / b, 0.018, 1) - 1)
+    if 0.05 < a < 0.12 and ratio < 0.35:
+        # Soften ambiguous closure only. Never open an already closed eye
+        # or copy a live eye into the generated image.
+        confidence = ease((a - 0.05) / 0.04) * ease((0.12 - a) / 0.02)
+        ratio = max(ratio, confidence * _profile_slit(crop, live[1], index))
     if ratio >= 0.995:
         return face
     result = face.copy()

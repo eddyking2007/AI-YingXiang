@@ -27,7 +27,9 @@ from .glints import remove_glints
 from .motion import Registration, side_view
 from .occlusion import draw_foreground, foreground
 from .profile import ProfileCheck
-from .profile_render import _far_eye, _profile_corner, _profile_edge, _profile_lip, _profile_shadow, _smoothstep
+from .profile_render import (
+    _far_eye, _lash_dot, _profile_corner, _profile_edge, _profile_lip, _profile_shadow, _smoothstep,
+)
 from .profile_model import profile_path
 
 _LOG = logging.getLogger(__name__)
@@ -798,6 +800,7 @@ class SwapEngine:
                         _LOG.warning("侧脸眨眼校正不可用，保留合成画面", exc_info=True)
                         self._mesh = None
                 face = _far_eye(face, crop, anchors)
+                face = _lash_dot(face, crop, anchors)
                 face = _profile_shadow(face, crop, anchors)
                 face = _profile_corner(face, anchors)
             if obstruction is not None:

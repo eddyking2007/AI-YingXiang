@@ -26,6 +26,7 @@ VOICE_TERMS = (
 VOICE_KEY = "tsukuyomi_terms_c4696257"
 WIZARD_KEY = "setup_04_seen"
 RESUME_KEY = "setup_in_progress"
+PREVIEW_KEY = "setup_preview_only"
 REQUIRED = {
     BOTH: ("face", "voice", "obs", "cable"),
     FACE: ("face", "obs"),
@@ -218,10 +219,8 @@ class Setup(QDialog):
         self.paths = {}
         self.audio_driver = None
         self.pending_voice = False
-        self.preview_only = False
         self.requested = set()
         self.opened = set()
-        self.skipped = set()
         self.sample_requested = False
         self.remaining_bytes = 0
         self.verified_files = None
@@ -230,6 +229,12 @@ class Setup(QDialog):
         except (OSError, RuntimeError):
             self.bundled = False
         self.resume = self.prefs.value(RESUME_KEY, False, type=bool)
+        # A preview is a temporary preparation scope, not a change to call mode.
+        mode = mode_index(self.prefs)
+        required = REQUIRED[mode]
+        self.preview_only = (self.resume and "face" in required
+                             and self.prefs.value(PREVIEW_KEY, False, type=bool))
+        self.skipped = set(required) - {"face"} if self.preview_only else set()
         self.shown_terms = set()
         self.setWindowTitle("AI映像 · 微信通话设置")
         self.setFixedWidth(590)
@@ -238,7 +243,7 @@ class Setup(QDialog):
         layout.setSpacing(10)
         layout.addWidget(label("微信通话想用什么效果？", "main"))
         layout.addWidget(label("设置时不会打开摄像头或麦克风。请使用获准素材，通话时告知对方使用了 AI。", "dim"))
-        self.mode = ModeTabs(mode_index(self.prefs))
+        self.mode = ModeTabs(mode)
         self.mode.currentIndexChanged.connect(self.change_mode)
         layout.addWidget(self.mode)
 
@@ -366,28 +371,35 @@ class Setup(QDialog):
         self.adjustSize()
 
     def set_resume(self, enabled):
-        if enabled == self.resume:
-            return
         self.resume = enabled
         if enabled:
             self.prefs.setValue(RESUME_KEY, True)
         else:
             self.prefs.remove(RESUME_KEY)
+        if enabled and self.preview_only:
+            self.prefs.setValue(PREVIEW_KEY, True)
+        else:
+            self.prefs.remove(PREVIEW_KEY)
         self.prefs.sync()
 
-    def toggle_item(self, key, checked):
-        self.preview_only = False
+    def toggle_item(self, key, checked, *, rescan=False):
         if checked:
             self.skipped.discard(key)
         else:
             self.skipped.add(key)
-        self.refresh()
+        if self.preview_only:
+            self.preview_only = False
+            self.set_resume(False)
+            rescan = True
+        if rescan:
+            self.scan(reuse_verified=True)
+        else:
+            self.refresh()
 
     def audio_changed(self):
         self.prefs.setValue("setup_cable", self.audio_driver.currentData())
         self.opened.discard("cable")
-        self.skipped.discard("cable")
-        self.scan(reuse_verified=True)
+        self.toggle_item("cable", True, rescan=True)
 
     def show_status(self, key, text):
         obj = self.states[key]
@@ -455,7 +467,8 @@ class Setup(QDialog):
             open_obs = state == "installed" and key == "obs"
             self.actions[key].setText("打开 OBS" if open_obs else "打开安装包")
             self.actions[key].setAccessibleName("打开 OBS" if open_obs else "打开虚拟" + DRIVER_NAMES[key] + "安装包")
-            self.actions[key].setVisible((state == "installer" or open_obs) and key in self.required)
+            self.actions[key].setVisible((state == "installer" or open_obs) and key in self.required
+                                         and not self.preview_only)
 
     def app_state(self, state):
         if not self.isVisible():
@@ -490,12 +503,15 @@ class Setup(QDialog):
             and self.verified_files and self.verified_files == model_files(self.studio.root)
         )
         for key in self.required:
+            if self.preview_only and key != "face":
+                self.receive(key, "missing", "")  # Display as skipped until the user changes scope.
+                continue
             if key in DRIVER_NAMES or (key == "face" and not devices_only):
                 self.outcome.pop(key, None)
                 self.show_status(key, "正在检测…")
         self.checked.setText("正在检测…")
         self.note.setText("正在检查本机已有的文件和设备…")
-        if "voice" in self.required:
+        if "voice" in self.required and not self.preview_only:
             if reason := self.voice_choice_reason():
                 self.receive("voice", "choose", reason)
             elif (self.sound.ready and self.sound.current_model()
@@ -511,7 +527,7 @@ class Setup(QDialog):
         key = self.audio_driver.currentData() if self.audio_driver else "cable"
         self.job = Preparation(
             self.studio.root, tasks, key, scan=not self.requested,
-            devices_only=devices_only, required=self.required,
+            devices_only=devices_only, required=("face",) if self.preview_only else self.required,
         )
         self.job.result.connect(self.receive)
         self.job.update.connect(self.show_status)
@@ -579,6 +595,9 @@ class Setup(QDialog):
                 key = failed[0]
                 self.note.setText(self.titles[key].text() + "准备失败。" + self.states[key].toolTip()[:74])
                 self.start.setText("同意并重试" if self.shown_terms else "重试未完成项")
+            elif self.preview_only:
+                self.note.setText("上次选择了仅预览。继续时只准备换脸模型，不下载音色或虚拟设备。")
+                self.start.setText("同意并继续换脸预览" if self.shown_terms else "继续准备换脸预览")
             elif selected == {"face"} and self.outcome.get("face") == "cached":
                 self.note.setText("已找到本机换脸模型，只需确认使用条款，无需重新下载模型。")
                 self.start.setText("同意并继续")

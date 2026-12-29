@@ -17,7 +17,7 @@ from PySide6.QtWidgets import QApplication, QDialog
 from studio.window import Studio
 from studio import drivers
 from studio.setup import (
-    RESUME_KEY, SAMPLE, VOICE_KEY, VOICE_TERMS, WIZARD_KEY, Setup,
+    PREVIEW_KEY, RESUME_KEY, SAMPLE, VOICE_KEY, VOICE_TERMS, WIZARD_KEY, Setup,
     has_local_voice, should_show_setup,
 )
 from studio.modes import BOTH, FACE, VOICE, MODE_KEY
@@ -142,6 +142,94 @@ class SetupTests(TestCase):
             self.assertEqual(d.result(), Setup.LOCAL_PREVIEW)
             self.assertEqual(download.call_count, 2)
             driver.assert_not_called()
+
+    def interrupted_preview(self):
+        d = self.make()
+        with patch("studio.setup.models.prepare", side_effect=OSError("离线")):
+            d.try_face.click()
+            until(lambda: not d.job)
+        self.assertTrue(d.prefs.value(PREVIEW_KEY, type=bool))
+        # A crash does not run reject(). Reopen the persisted state as a new process would.
+        d.hide()
+        self.studio.prefs = QSettings(d.prefs.fileName(), QSettings.IniFormat)
+        self.assertTrue(should_show_setup(self.studio.prefs))
+
+    def test_restart_continues_preview_without_adding_voice_or_drivers(self):
+        self.interrupted_preview()
+        with (patch("studio.setup.models.prepare") as download,
+              patch("studio.setup.drivers.fetch", return_value=None) as driver,
+              patch("studio.setup.has_local_voice") as local_voice,
+              patch.object(self.studio.sound, "activate") as voice,
+              patch("studio.setup.QDesktopServices.openUrl") as launch):
+            d = self.make()
+            self.assertEqual(d.selected(), {"face"})
+            self.assertEqual(d.start.text(), "继续准备换脸预览")
+            download.assert_not_called()
+            d.start.click()
+            until(lambda: not d.job)
+            self.assertEqual(d.result(), Setup.LOCAL_PREVIEW)
+            download.assert_called_once()
+            driver.assert_not_called()
+            drivers.detect.assert_not_called()
+            local_voice.assert_not_called()
+            voice.assert_not_called()
+            launch.assert_not_called()
+        self.assertFalse(d.prefs.contains(VOICE_KEY))
+        self.assertFalse(d.prefs.contains(RESUME_KEY))
+        self.assertFalse(d.prefs.contains(PREVIEW_KEY))
+        # Later, opening full setup must reuse existing components and offer only missing ones.
+        with (patch("studio.setup.models.verify", return_value=True),
+              patch("studio.setup.has_local_voice", return_value=True)):
+            full = self.make(obs=True)
+            self.assertEqual(full.mode.currentIndex(), BOTH)
+            self.assertEqual(full.selected(), {"cable"})
+
+    def test_restart_after_last_preview_file_was_saved(self):
+        self.studio.prefs.setValue(MODE_KEY, FACE)
+        self.interrupted_preview()
+        with (patch("studio.setup.models.verify", return_value=True),
+              patch("studio.setup.models.prepare") as prepare,
+              patch("studio.setup.drivers.fetch") as fetch,
+              patch.object(self.studio.sound, "activate") as voice):
+            d = self.make()
+            self.assertEqual(d.result(), Setup.LOCAL_PREVIEW)
+            self.assertFalse(d.prefs.contains(RESUME_KEY))
+            self.assertFalse(d.prefs.contains(PREVIEW_KEY))
+            self.assertEqual(d.prefs.value(MODE_KEY, type=int), FACE)
+            prepare.assert_not_called()
+            fetch.assert_not_called()
+            voice.assert_not_called()
+
+    def test_preview_resume_is_cleared_by_explicit_changes(self):
+        prefs = self.studio.prefs
+        prefs.setValue(TERMS_KEY, True)
+        for action in ("cancel", "mode", "customize"):
+            with self.subTest(action=action):
+                prefs.setValue(RESUME_KEY, True)
+                prefs.setValue(PREVIEW_KEY, True)
+                prefs.setValue(MODE_KEY, BOTH)
+                d = self.make()
+                self.assertEqual(d.selected(), {"face"})
+                if action == "cancel":
+                    d.skip.click()
+                elif action == "mode":
+                    switch_mode(d, VOICE)
+                    self.assertEqual(d.selected(), {"voice", "cable"})
+                else:
+                    d.customize.click()
+                    d.boxes["obs"].click()
+                    until(lambda: not d.job)
+                    self.assertEqual(d.selected(), {"face", "obs"})
+                self.assertFalse(prefs.contains(PREVIEW_KEY))
+                self.assertFalse(prefs.contains(RESUME_KEY))
+                d.reject()
+
+    def test_old_resume_flag_keeps_normal_setup_scope(self):
+        self.studio.prefs.setValue(RESUME_KEY, True)
+        d = self.make()
+        self.assertEqual(d.selected(), {"face", "voice", "obs", "cable"})
+        self.assertFalse(d.preview_only)
+        self.assertTrue(d.try_face.isVisible())
 
     def test_decline_starts_no_tasks(self):
         d = self.make(obs=True, cable=True)

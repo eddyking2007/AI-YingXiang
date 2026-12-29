@@ -1,0 +1,166 @@
+"""Controlled output-loop timing. No device, model or wall-clock sleeps."""
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+import numpy as np
+from PySide6.QtCore import Qt
+
+from studio import video
+
+SIZE = (192, 108)
+CARD = 34
+
+
+class OutputClockTests(TestCase):
+    def test_only_a_new_live_frame_after_a_repeat_can_borrow_time(self):
+        clock = video._OutputClock(0)
+        a, b, c = object(), object(), object()
+        clock.sent(a, 0, restart=True)
+        self.assertAlmostEqual(clock.deadline(b, True), 0.04)
+        clock.sent(a, 0.04)
+        self.assertAlmostEqual(clock.deadline(a, True), 0.08)
+        self.assertAlmostEqual(clock.deadline(b, False), 0.08)
+        self.assertAlmostEqual(clock.deadline(b, True), 0.06)
+        clock.sent(b, 0.06)
+        self.assertAlmostEqual(clock.deadline(c, True), 0.12)
+        clock.sent(c, 0.12)
+        self.assertAlmostEqual(clock.tick, 0.16)
+
+    def test_late_writes_and_protection_reset_the_clock_without_bursts(self):
+        clock = video._OutputClock(0)
+        image, card = object(), object()
+        clock.sent(image, 0)
+        clock.sent(image, 0.058)
+        self.assertAlmostEqual(clock.deadline(object(), True), 0.078)
+        clock.sent(card, 0.059, restart=True)
+        self.assertAlmostEqual(clock.deadline(image, True), 0.099)
+        clock.sent(image, 0.35)
+        self.assertAlmostEqual(clock.tick, 0.39)
+
+
+class OutputTimingTests(TestCase):
+    def replay(self, polls, *, write_pause=0):
+        """Each poll supplies wall time, latest distinct capture and completed jobs."""
+        self.now = 0.0
+        self.sent, self.errors, self.statuses = [], [], []
+        camera = Mock()
+        camera.timing = video._CaptureTiming(0, 0, 0)
+        camera.read.return_value = None
+        engine, device = Mock(), Mock()
+        # Let the empty synthetic input end immediately. Drive the real
+        # result queue with the exact completions between consecutive polls.
+        renderer = video._Renderer(camera, engine, SIZE)
+        renderer.thread.join(1)
+        self.assertFalse(renderer.thread.is_alive())
+        drain = renderer.get
+        polls = iter(polls)
+        session = video.VideoSession(
+            Path("."), "synthetic", (0, 0), SIZE, camera_factory=lambda _: camera,
+            virtual_factory=lambda _: device, engine_factory=lambda: engine,
+        )
+
+        def get(_timeout):
+            step = next(polls, None)
+            if step is None:
+                session.cancel.set()
+                return []
+            self.now, changed, jobs = step
+            if changed is not None:
+                timing = camera.timing
+                resumed = changed if changed - timing.changed >= video._CAMERA_GAP else timing.resumed
+                camera.timing = video._CaptureTiming(changed, changed, resumed)
+            for capture, key in jobs:
+                frame = np.full((108, 192, 3), key, np.uint8) if key >= 100 else None
+                renderer._put(video._Result(capture, 0.005, SIZE, "fake", frame, key == 1, "miss"))
+            return drain(0)
+
+        def send(frame):
+            key = int(frame[-1, -1, 0])
+            self.sent.append(key)
+            if key == 110 and write_pause:
+                # The capture worker kept running throughout this write.
+                self.now += write_pause
+                camera.timing = video._CaptureTiming(self.now, self.now, 0)
+
+        device.send.side_effect = send
+        renderer.get = get
+        session.sharing.set()
+        session.problem.connect(self.errors.append, Qt.DirectConnection)
+        session.status.connect(self.statuses.append, Qt.DirectConnection)
+        clock = SimpleNamespace(monotonic=lambda: self.now)
+        with (patch.object(video, "time", clock), patch.object(video, "read_image", return_value=None),
+              patch.object(video, "LatestCamera", return_value=camera),
+              patch.object(video, "_Renderer", return_value=renderer)):
+            session.run()
+        self.assertEqual(self.sent[-1], CARD)
+        self.sent.pop()  # Device close always sends a final card.
+
+    def test_pause_inside_get_cannot_resend_the_previous_frame(self):
+        self.replay([
+            (0.04, 0.005, [(0.005, 110)]),
+            (0.32, None, []),
+            (0.37, 0.36, [(0.36, 111)]),
+            (0.42, 0.41, [(0.41, 112)]),
+        ])
+        self.assertFalse(self.errors)
+        self.assertEqual(self.sent, [CARD, 110, CARD, CARD, 112])
+
+    def test_no_duplicate_opening_write_and_no_early_stale_frame(self):
+        self.replay([
+            (0.0, None, []),
+            (0.04, 0.03, [(0.03, 110)]),
+            (0.08, 0.07, []),
+            (0.09, 0.08, [(0.08, 111)]),
+            (0.101, 0.10, [(0.10, 112)]),
+            (0.102, 0.101, [(0.101, 2)]),
+        ])
+        self.assertFalse(self.errors)
+        self.assertEqual(self.sent, [CARD, 110, 110, 112, CARD])
+
+    def test_resume_allows_capture_to_wake_before_or_after_output(self):
+        for first_poll in (4.10, 4.12):
+            with self.subTest(first_poll=first_poll):
+                polls = [(0.04, 0.005, [(0.005, 110)])]
+                if first_poll < 4.12:
+                    polls.append((first_poll, None, []))
+                polls.extend([(4.12, 4.11, [(4.11, 111)]), (4.20, 4.19, [(4.19, 112)])])
+                self.replay(polls)
+                self.assertFalse(self.errors)
+                self.assertNotIn(111, self.sent)
+                self.assertEqual(self.sent[-2:], [CARD, 112])
+
+    def test_long_write_does_not_cause_a_render_timeout_or_replay(self):
+        self.replay([
+            (0.04, 0.005, [(0.005, 110)]),
+            (8.21, None, [(8.10, 111), (8.18, 112)]),
+            (8.27, 8.26, [(8.26, 113)]),
+            (8.34, 8.33, [(8.33, 114)]),
+        ], write_pause=8.2)
+        self.assertFalse(self.errors)
+        self.assertEqual(self.sent, [CARD, 110, CARD, CARD, 114])
+
+    def test_short_write_sends_only_latest_or_card_and_preserves_two_frame_reentry(self):
+        self.replay([
+            (0.04, 0.005, [(0.005, 110)]),
+            (0.13, 0.12, [(0.04, 111), (0.07, 112), (0.10, 113)]),
+            (0.24, 0.23, [(0.15, 114), (0.18, 115), (0.22, 2)]),
+            (0.35, 0.34, [(0.26, 116), (0.28, 1), (0.33, 117)]),
+            (0.48, 0.47, [(0.37, 2), (0.39, 1), (0.42, 118), (0.46, 119)]),
+        ], write_pause=0.12)
+        self.assertFalse(self.errors)
+        self.assertEqual(self.sent, [CARD, 110, 113, CARD, CARD, 119])
+
+    def test_repeated_pauses_cannot_prevent_device_timeout(self):
+        self.replay([(0.04, 0.005, [(0.005, 110)]), (4.10, None, []),
+                     (4.40, None, []), (4.70, None, [])])
+        self.assertIn("摄像头已断开", self.errors[0])
+        self.assertEqual(self.sent[2:], [CARD, CARD])
+
+    def test_camera_gaps_do_not_extend_a_hung_render_indefinitely(self):
+        polls = [(0.04, 0.005, [(0.005, 110)])]
+        polls.extend((n * 0.04, n * 0.04 if n % 15 == 0 else None, []) for n in range(1, 226))
+        self.replay(polls)
+        self.assertIn("视频处理超时", self.errors[0])
+        self.assertLess(self.now, 8.7)

@@ -5,7 +5,6 @@ import sys
 import threading
 import time
 from pathlib import Path
-from queue import Empty, Full, Queue
 from typing import Callable, NamedTuple
 
 import cv2
@@ -107,6 +106,31 @@ _RENDER_GAP = 1.25
 _RENDER_TIMEOUT = 8.0
 
 
+class _OutputClock:
+    """Advance a fresh composite by up to half a tick after a duplicate.
+
+    Keep the 25 Hz clock anchored. Consecutive new frames run on the normal
+    schedule. A safety card always preempts the clock.
+    """
+
+    def __init__(self, now):
+        self.tick = self.last = now
+        self.previous = None
+        self.repeated = False
+
+    def deadline(self, frame, live):
+        if live and self.repeated and frame is not self.previous:
+            return max(self.tick - _FRAME_PERIOD / 2, self.last + _FRAME_PERIOD / 2)
+        return self.tick
+
+    def sent(self, frame, now, *, restart=False):
+        if restart or now - self.tick >= _FRAME_PERIOD:
+            self.tick = now
+        self.tick += _FRAME_PERIOD
+        self.repeated = not restart and frame is self.previous
+        self.last, self.previous = now, frame
+
+
 class _CaptureTiming(NamedTuple):
     seen: float      # Most recent valid read, including a repeated buffer.
     changed: float   # Most recent distinct frame.
@@ -196,25 +220,27 @@ class _Renderer:
     """Only this worker touches the live engine. Never enqueue raw frames."""
 
     def __init__(self, camera, engine, size):
-        self.ready = Queue(maxsize=1)
+        self.ready = threading.Condition()
+        self._pending = []
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self._run, args=(camera, engine, size), daemon=True)
         self.thread.start()
 
     def _put(self, result):
-        # A known hard failure (e.g. multiple people) takes precedence over
-        # an unsent good frame when the virtual camera write is still busy.
-        if isinstance(result, Exception) or (result.rendered is None and not result.miss):
-            try:
-                self.ready.get_nowait()
-            except Empty:
-                pass
-        while not self.stop.is_set():
-            try:
-                self.ready.put(result, timeout=_FRAME_PERIOD)
-                return
-            except Full:
-                pass
+        # A slow OBS write must not block detection of someone entering or
+        # leaving the frame. Preserve a hard rejection, the latest miss and
+        # at most two following successes for re-entry. Only the last result
+        # of a batch can reach the preview or OBS.
+        with self.ready:
+            pending = self._pending
+            if isinstance(result, Exception) or (result.rendered is None and not result.miss):
+                pending.clear()
+            elif result.rendered is None:
+                pending[:] = [r for r in pending if r.rendered is None and not r.miss]
+            elif len(pending) >= 2 and pending[-2].rendered is not None:
+                del pending[-2]
+            pending.append(result)
+            self.ready.notify()
 
     def _run(self, camera, engine, size):
         last_time, last_size = 0.0, None
@@ -254,13 +280,12 @@ class _Renderer:
             self._put(error)
 
     def get(self, timeout):
-        try:
-            result = self.ready.get(timeout=max(0.0, timeout))
-        except Empty:
-            return None
-        if isinstance(result, Exception):
-            raise result
-        return result
+        with self.ready:
+            self.ready.wait_for(lambda: self._pending, timeout)
+            batch, self._pending = self._pending, []
+        if batch and isinstance(batch[-1], Exception):
+            raise batch[-1]
+        return batch
 
 
 class FrameGuard:
@@ -390,8 +415,11 @@ class VideoSession(QThread):
                 renderer = _Renderer(camera, engine, self.size)
             guard = FrameGuard(self.waiting)
             samples, then, elapsed = 0, time.monotonic(), 0.0
-            next_send = last_result = last_poll = then
+            clock = _OutputClock(then)
+            last_result = last_poll = then
             last_resume = last_processed = 0.0
+            pending_since = None
+            retry_until = 0.0
             route, accept_after = None, 0.0
             route_ready = True
             slow = False
@@ -403,6 +431,7 @@ class VideoSession(QThread):
                         device = self._virtual(self.size)
                         self.last = self.waiting
                         device.send(self.waiting)
+                        clock.sent(self.waiting, time.monotonic(), restart=True)
                         self.output.emit(True, "OBS Virtual Camera")
                     except Exception as e:
                         self._close_device(device)
@@ -426,26 +455,34 @@ class VideoSession(QThread):
                     out, text = self.waiting, "正在等待新画面…"
                     self.last = out
                 route = new_route
-                resumed = time.monotonic()
-                if not calibration and resumed - last_poll >= _HOLD_PERIOD:
-                    # Opening, writing or closing the device stalled the loop.
-                    # Do not replay queued or in-flight results from the stall.
-                    accept_after, route_ready = resumed, False
-                    out, text = guard.select(None, False, "输出停顿，正在等待新画面", resumed, route)
-                    self.last = out
-                wake_at = min(next_send, guard.valid_until) if guard.holding else next_send
-                delay = max(0.0, wake_at - time.monotonic())
+                live = device is not None and not held and not calibration
+                wake_at = clock.deadline(out, live and out is not self.waiting)
+                if guard.holding:
+                    wake_at = min(wake_at, guard.valid_until)
+                before_wait = time.monotonic()
+                delay = max(0.0, wake_at - before_wait)
                 previously_live = out is not self.waiting
                 if calibration:
                     self.cancel.wait(delay)
                     text = "测试卡 · 不采集画面"
                 else:
-                    result = renderer.get(delay)
-                    timing = camera.timing
+                    batch = renderer.get(delay)
                     now = time.monotonic()
+                    timing = camera.timing
                     gap = now - timing.changed
-                    if now - timing.seen >= _CAMERA_TIMEOUT:
-                        raise RuntimeError("摄像头已断开或没有返回画面。请检查设备后重新开启。")
+                    if now - last_poll >= _HOLD_PERIOD:
+                        # A pause can occur inside the wait itself. On wake,
+                        # never resend the old frame. A distinct capture after
+                        # a camera gap during that wait can start confirmation.
+                        cutoff = before_wait
+                        if now - before_wait >= _HOLD_PERIOD:
+                            cutoff = timing.resumed if timing.resumed > before_wait else now
+                        accept_after, route_ready = max(accept_after, cutoff), False
+                        out, text = guard.select(None, False, "输出停顿，正在等待新画面", now, route)
+                        # Give the other threads one bounded chance to wake.
+                        # Repeated blocking writes must not extend this grace.
+                        if not retry_until:
+                            retry_until = now + _CAMERA_GAP
                     if timing.resumed > last_resume:
                         # A gap can begin and end between two output polls.
                         # Start confirmation and the render clock at the first
@@ -454,38 +491,49 @@ class VideoSession(QThread):
                         accept_after = max(accept_after, last_resume)
                         last_result, slow = max(last_result, last_resume), False
                         out, text = guard.select(None, False, "正在等待新画面", now, route)
-                    # No work is due on a static camera once its last distinct
-                    # image was processed. A genuinely stuck job still times out.
-                    if timing.changed > last_processed and now - last_result >= _RENDER_TIMEOUT:
-                        raise RuntimeError("视频处理超时。请改用均衡画质或重新启动预览。")
-                    if result is not None:
-                        last_result = now
-                        last_processed = result.captured
-                        slow = result.elapsed > _RENDER_GAP or (
-                            result.captured >= accept_after and now - result.captured > _RENDER_GAP
-                        )
-                        self.capture_size = result.size
-                        if result.backend != self._last_backend:
-                            self.backend.emit(result.backend)
-                            self._last_backend = result.backend
-                        elapsed += result.elapsed
-                        samples += 1
-                    if gap >= _CAMERA_GAP or slow or now - last_result >= _RENDER_GAP:
-                        if gap >= _CAMERA_GAP:
-                            reason = ("正在等待摄像头恢复" if now - timing.seen >= _CAMERA_GAP
-                                      else "摄像头画面未变化，正在等待新画面")
-                        elif slow:
-                            reason = "视频处理过慢，请切换到均衡画质"
-                        else:
-                            reason = "正在等待视频处理恢复"
-                        out, text = guard.select(None, False, reason, now, route)
-                        if gap < _CAMERA_GAP and not slow:
-                            accept_after = max(accept_after, last_result + _RENDER_GAP)
-                    elif result is not None and result.captured >= accept_after:
-                        route_ready = True
-                        out, text = guard.select(result.rendered, result.miss, result.reason, now, route)
-                    elif guard.expired(now):
-                        out, text = guard.select(None, False, "正在重新定位", now, route)
+                    # Camera interruptions can reset the display deadline but
+                    # cannot keep a stuck render alive. Static input is idle
+                    # once the last distinct frame has been processed.
+                    if batch or timing.changed <= last_processed:
+                        pending_since = None
+                    elif pending_since is None:
+                        pending_since = timing.changed
+                    if now >= retry_until:
+                        if now - timing.seen >= _CAMERA_TIMEOUT:
+                            raise RuntimeError("摄像头已断开或没有返回画面。请检查设备后重新开启。")
+                        if pending_since is not None and now - pending_since >= _RENDER_TIMEOUT:
+                            raise RuntimeError("视频处理超时。请改用均衡画质或重新启动预览。")
+                    if timing.seen >= accept_after and pending_since is None:
+                        retry_until = 0.0
+                    for result in batch or (None,):
+                        if result is not None:
+                            last_result = now
+                            last_processed = result.captured
+                            slow = result.elapsed > _RENDER_GAP or (
+                                result.captured >= accept_after and now - result.captured > _RENDER_GAP
+                            )
+                            self.capture_size = result.size
+                            if result.backend != self._last_backend:
+                                self.backend.emit(result.backend)
+                                self._last_backend = result.backend
+                            elapsed += result.elapsed
+                            samples += 1
+                        if gap >= _CAMERA_GAP or slow or now - last_result >= _RENDER_GAP:
+                            if gap >= _CAMERA_GAP:
+                                reason = ("正在等待摄像头恢复" if now - timing.seen >= _CAMERA_GAP
+                                          else "摄像头画面未变化，正在等待新画面")
+                            elif slow:
+                                reason = "视频处理过慢，请切换到均衡画质"
+                            else:
+                                reason = "正在等待视频处理恢复"
+                            out, text = guard.select(None, False, reason, now, route)
+                            if gap < _CAMERA_GAP and not slow:
+                                accept_after = max(accept_after, last_result + _RENDER_GAP)
+                        elif result is not None and result.captured >= accept_after:
+                            route_ready = True
+                            out, text = guard.select(result.rendered, result.miss, result.reason, now, route)
+                        elif guard.expired(now):
+                            out, text = guard.select(None, False, "正在重新定位", now, route)
                     if now - then >= 1:
                         self.stats.emit(samples / (now - then), elapsed * 1000 / max(1, samples))
                         samples, then, elapsed = 0, now, 0.0
@@ -497,13 +545,10 @@ class VideoSession(QThread):
                 if text:
                     self.last = out
                 now = last_poll = time.monotonic()
-                if now < next_send and not (previously_live and out is self.waiting):
+                protect = previously_live and out is self.waiting
+                if not protect and now < clock.deadline(out, live and out is not self.waiting):
                     continue
-                # Keep OBS fed even when the model runs below 25 FPS. Do not
-                # accumulate a backlog of ticks after a delayed device write.
-                if not 0 <= now - next_send < _FRAME_PERIOD:
-                    next_send = now
-                next_send += _FRAME_PERIOD
+                clock.sent(out, now, restart=protect)
                 if device is not None and self.sharing.is_set():
                     try:
                         device.send(self.waiting if not route_ready or held or self.hold.is_set() else out)
