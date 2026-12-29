@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 
@@ -22,6 +23,10 @@ import numpy as np
 import onnxruntime as ort
 
 from .motion import Registration, side_view
+from .occlusion import draw_foreground, foreground
+from .profile import ProfileCheck
+from .profile_render import _profile_edge, _profile_lip, _smoothstep
+from .profile_model import profile_path
 
 _LOG = logging.getLogger(__name__)
 # 416 recovers more small faces in widescreen shots. The slower CPU
@@ -32,6 +37,14 @@ _LIVE_CPU = 320
 
 class DetectionMiss(ValueError):
     """A transient tracking failure, never a multi-face or inference error."""
+
+
+class _NarrowEyes(ValueError):
+    """A single on-screen candidate, never sufficient for rendering."""
+
+    def __init__(self, points):
+        super().__init__("面部过小或不完整，请移近镜头")
+        self.points = points
 
 
 # ArcFace's five-point 112x112 alignment. INSwapper adds 8px on each side.
@@ -137,11 +150,6 @@ def _sample(frame, matrix, size):
         big = cv2.warpAffine(frame, grid, (2 * size, 2 * size))
         return cv2.resize(big, (size, size), interpolation=cv2.INTER_AREA)
     return cv2.warpAffine(frame, matrix, (size, size))
-
-
-def _smoothstep(x):
-    t = np.clip(x, 0, 1)
-    return t * t * (3 - 2 * t)
 
 
 @lru_cache(maxsize=1)
@@ -462,6 +470,27 @@ def _input_type(node) -> type:
     return np.float16 if node.type == "tensor(float16)" else np.float32
 
 
+def _reduce(frame, width, height, workers):
+    """Split expensive fractional box filtering only at exact row boundaries."""
+    h, w = frame.shape[:2]
+    if (workers is None or h < 720 or h % 3 or height % 3
+            or (w % width == 0 and h % height == 0)):
+        return cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
+    result = np.empty((height, width, 3), np.uint8)
+    source, target = h // 3, height // 3
+
+    def resize(i):
+        cv2.resize(frame[i * source:(i + 1) * source], (width, target),
+                   dst=result[i * target:(i + 1) * target], interpolation=cv2.INTER_AREA)
+
+    # Reuse the calling thread for one strip and wait for both neighbours.
+    parts = [workers.submit(resize, i) for i in (0, 1)]
+    resize(2)
+    for part in parts:
+        part.result()
+    return result
+
+
 class SwapEngine:
     """BGR uint8 input/output. Never publish an input when the result is None."""
 
@@ -481,6 +510,14 @@ class SwapEngine:
         self._recognizer = _session(rec, "CPU")  # once per reference photo
         self._detector = self._photo_detector
         self._live_side = _LIVE_CPU
+        self._workers = None
+        self._profile = None
+        path = profile_path()
+        if path is not None:
+            try:
+                self._profile = ProfileCheck(path)
+            except (AttributeError, cv2.error):
+                _LOG.warning("侧脸复核不可用，继续使用主检测器", exc_info=True)
         if selected != "CPU":
             try:
                 live = _session(det, selected, live_detector=True)
@@ -490,6 +527,8 @@ class SwapEngine:
                 live.run(None, {live.get_inputs()[0].name: warmup})
                 self._detector = live
                 self._live_side = _LIVE_GPU
+                if (os.cpu_count() or 1) >= 4:
+                    self._workers = ThreadPoolExecutor(2, thread_name_prefix="face-resize")
             except Exception:
                 _LOG.warning("检测加速不可用，改用 CPU", exc_info=True)
         try:
@@ -520,7 +559,7 @@ class SwapEngine:
     def enhancing(self):
         return getattr(self, "_restorer", None) is not None
 
-    def _locate(self, frame: np.ndarray, side: int) -> np.ndarray:
+    def _locate(self, frame: np.ndarray, side: int, *, inset=False) -> np.ndarray:
         if (
             not isinstance(frame, np.ndarray)
             or frame.ndim != 3
@@ -530,12 +569,15 @@ class SwapEngine:
         ):
             raise ValueError("图像无法读取")
         h, w = frame.shape[:2]
-        scale = side / max(h, w)
+        extent = _LIVE_CPU if inset else side
+        scale = extent / max(h, w)
         rh, rw = max(round(h * scale), 1), max(round(w * scale), 1)
         # Downsample the live frame with a low-pass filter to avoid the
         # detector seeing alternate rows of eyelashes as the camera pans.
-        method = cv2.INTER_AREA if side == self._live_side and scale < 0.75 else cv2.INTER_LINEAR
-        resized = cv2.resize(frame, (rw, rh), interpolation=method)
+        if side == self._live_side and scale < 0.75:
+            resized = _reduce(frame, rw, rh, getattr(self, "_workers", None))
+        else:
+            resized = cv2.resize(frame, (rw, rh), interpolation=cv2.INTER_LINEAR)
         detector = self._detector if side == self._live_side else self._photo_detector
 
         def locate(dx, dy):
@@ -546,21 +588,27 @@ class SwapEngine:
             return (_landmarks(detector.run(None, inputs), side) - np.float32([dx, dy])) / scale
 
         try:
-            points = locate(0, 0)
+            if inset:
+                # Keep the whole field centred in the smaller square, using
+                # the already compiled 416px graph instead of a CPU session.
+                points = locate((extent - rw) // 2, (extent - rh) // 2)
+            else:
+                points = locate(0, 0)
         except DetectionMiss:
             # Recheck the same frame at a different detector-grid offset.
             # Preserve the whole field of view, thresholds and multi-face gate.
             dx, dy = min(12, side - rw), min(12, side - rh)
-            if side != self._live_side or not (dx or dy):
+            if inset or side != self._live_side or not (dx or dy):
                 raise
             points = locate(dx, dy)
         if (
             not np.isfinite(points).all()
             or (points < 0).any()
             or (points >= [w, h]).any()
-            or np.linalg.norm(points[0] - points[1]) < 10
         ):
             raise ValueError("面部过小或不完整，请移近镜头")
+        if np.linalg.norm(points[0] - points[1]) < 10:
+            raise _NarrowEyes(points)
         return points
 
     def set_source(self, photo_bgr: np.ndarray) -> None:
@@ -582,6 +630,61 @@ class SwapEngine:
     def reset_tracking(self):
         self._registration = None
 
+    def _live_alignment(self, frame):
+        # A miss, a point off screen, multiple faces or a failed reference
+        # photo never enters the profile rescue path.
+        check = getattr(self, "_profile", None)
+        try:
+            points = self._locate(frame, self._live_side)
+        except _NarrowEyes as error:
+            if check is None or self._live_side != _LIVE_GPU:
+                raise
+            return self._inset_alignment(frame, error.points)
+        try:
+            crop, matrix = _align(frame, points, 128)
+        except DetectionMiss:
+            if check is None:
+                raise
+            confirmed = check.confirm(frame, points)
+            if confirmed is not None:
+                try:
+                    crop, matrix = _align(frame, confirmed, 128)
+                    return confirmed, crop, matrix
+                except DetectionMiss:
+                    pass
+            if self._live_side != _LIVE_GPU:
+                raise
+            return self._inset_alignment(frame, points)
+        return points, crop, matrix
+
+    def _inset_alignment(self, frame, primary):
+        # At large yaw even a large face can project the eyes <10px apart.
+        # These landmarks are a consistency check ONLY. Require two other
+        # valid measurements of the same face and a full geometry check.
+        axis = primary[3:].mean(0) - primary[:2].mean(0)
+        height = np.linalg.norm(axis)
+        across = np.array([axis[1], -axis[0]])
+        eye = (primary[1] - primary[0]) @ across
+        lip = (primary[4] - primary[3]) @ across
+        nose = (primary[2] - primary[:2].mean(0)) @ across
+        if not (height >= 48 and 0.05 * height ** 2 < eye < 0.60 * height ** 2
+                and lip > 0.02 * height ** 2 and abs(nose) > 0.18 * height ** 2):
+            raise DetectionMiss("面部角度过大或被遮挡，请正对镜头")
+        # Use the same canonical direction on mirrored camera streams.
+        view = cv2.flip(frame, 1) if nose > 0 else frame
+        secondary = self._locate(view, self._live_side, inset=True)
+        if nose > 0:
+            secondary = secondary[[1, 0, 2, 4, 3]]
+            secondary[:, 0] = frame.shape[1] - 1 - secondary[:, 0]
+        if np.max(np.linalg.norm(secondary - primary, axis=1)) > 0.12 * height:
+            raise DetectionMiss("侧脸位置不稳定，请稍微转向镜头")
+        fused = self._profile.confirm(frame, secondary)
+        if (fused is None or np.linalg.norm(fused[1] - fused[0]) < 10
+                or np.max(np.linalg.norm(fused - primary, axis=1)) > 0.16 * height):
+            raise DetectionMiss("侧脸位置不稳定，请稍微转向镜头")
+        crop, matrix = _align(frame, fused, 128)
+        return fused, crop, matrix
+
     def process(self, frame_bgr: np.ndarray) -> np.ndarray | None:
         """Always detect the current frame. A missed detection clears all history."""
         previous = getattr(self, "_registration", None)
@@ -591,14 +694,14 @@ class SwapEngine:
             self.status = "请先选择有效的单人照片"
             return None
         try:
-            points = self._locate(frame_bgr, self._live_side)
-            crop, matrix = _align(frame_bgr, points, 128)
+            points, crop, matrix = self._live_alignment(frame_bgr)
             if previous is not None:
                 refined = previous.refine(crop, points, matrix, frame_bgr.shape)
                 if refined is not None:
                     matrix = refined
                     crop = _sample(frame_bgr, matrix, 128)
-            corners = points[3:] @ matrix[:, :2].T + matrix[:, 2]
+            obstruction = foreground(crop, _soft_alpha())
+            anchors = points @ matrix[:, :2].T + matrix[:, 2]
             data = cv2.dnn.blobFromImage(crop, 1 / 255, swapRB=True)
             inputs = {
                 self._image.name: data.astype(_input_type(self._image), copy=False),
@@ -621,9 +724,14 @@ class SwapEngine:
                     self._restorer = None
             if not self.enhancing:
                 face = _detail(face)
-            face = _correct_corners(face, corners)
+            face = _correct_corners(face, anchors[3:])
+            face = _profile_lip(face, crop, anchors)
+            face = _profile_edge(face, crop, anchors)
+            if obstruction is not None:
+                face = draw_foreground(face, obstruction)
             result = _composite(frame_bgr, face, matrix, mask)
-            self._registration = Registration.remember(crop, points, matrix, frame_bgr.shape)
+            if obstruction is None:
+                self._registration = Registration.remember(crop, points, matrix, frame_bgr.shape)
         except ValueError as error:
             self.tracking_miss = isinstance(error, DetectionMiss)
             self.status = str(error)

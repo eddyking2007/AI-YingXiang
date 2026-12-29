@@ -1,11 +1,12 @@
 # AI映像使用的开源代码和模型
 
-本项目的自有客户端代码按 [GNU AGPL 3.0](LICENSE) 提供。软件包含不同许可的组件。Git 源码树不包含预训练模型、语音引擎可执行文件、音色和虚拟驱动。发布页的安装包内置下表所列 VCClient 服务和 Real-ESRGAN 组件。
+本项目的自有客户端代码按 [GNU AGPL 3.0](LICENSE) 提供。软件包含不同许可的组件。Git 源码树不包含预训练模型、语音引擎可执行文件、音色和虚拟驱动。发布页的安装包内置下表所列 VCClient 服务、Real-ESRGAN 和 YuNet 组件。
 
 | 组件 | 本项目的用法 | 许可与出处 |
 | --- | --- | --- |
 | Deep-Live-Cam | studio/swap.py 改写了人脸软蒙版及局部合成函数 | [上游版本 09fea18](https://github.com/hacksider/Deep-Live-Cam/tree/09fea18cb58980e9c60f2916ded0cb5ec7396619)，AGPL-3.0 |
 | InsightFace | SCRFD 检测、ArcFace 特征、INSwapper 128 FP16 换脸 | [模型授权](https://github.com/deepinsight/insightface#license) 限非商业研究。代码 MIT 与预训练权重权限分开。模型来源为 [Deep-Live-Cam 文件库](https://huggingface.co/hacksider/deep-live-cam/tree/main)，文件与校验值见 studio/models.py |
+| YuNet | 内置辅助人脸检测模型，用于侧脸检测 | [OpenCV Zoo 固定版本](https://github.com/opencv/opencv_zoo/tree/f12e12798e8314f7c074a6656816c048dcc95b7a/models/face_detection_yunet) · [MIT 许可原文](assets/YuNet.LICENSE.md) |
 | Real-ESRGAN General x4v3 | 安装包内置通用图像超分辨率模型，处理已合成的人脸区域 | [上游项目及模型](https://github.com/xinntao/Real-ESRGAN/releases/tag/v0.2.5.0) · [ONNX 文件](https://huggingface.co/tamnvcc/Real-ESRGAN-General-x4v3_float/blob/5d54986bf904e8d88e3b0a26957ff40e3af7463c/onnx/model.onnx) · 上游项目许可见下文 |
 | VCClient | Windows 与 Mac 安装包内置官方 v3.0.5 本地服务，通过其音频接口运行 RVC v2 | [官方版本](https://github.com/w-okada/voice-changer/releases/tag/v.3.0.5)，MIT。随附原始 LICENSE.txt 和 THIRD-PARTY-LICENSES.txt，Windows 位于应用目录的 `assets/vcclient/`，Mac 位于应用包内 `Contents/Resources/assets/vcclient/` |
 | 共享音频模型 | VCClient 官方下载的 HuBERT 与 AstraF0 | [说明](https://github.com/w-okada/voice-changer/blob/v.3/README_zh.md)。音色模型由用户另选，未随软件分发，下载窗口可查看各自条款 |
@@ -22,6 +23,10 @@
 ## VCClient
 
 首次准备变声时，安装版会校验并展开当前系统对应的服务与两份许可文件到个人数据目录下的 `runtime/voice/平台名称/`。已有引擎通过校验会直接复用。源码版按需从上游下载。服务、许可文件和上游发布包的 SHA-256 见 `studio/vcclient.py`。共享语音模型、音色和用户配置均不随包分发。
+
+## YuNet
+
+Windows 安装包和便携包将模型与许可放在 `assets/`，Mac 版放在应用包内的 `Contents/Resources/assets/`。构建时获取固定版本的 `face_detection_yunet_2023mar.onnx` 并校验 232,589 字节及 SHA-256 `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4`。源码用户可运行 `python -m studio.profile_model` 准备该模型。客户端启动时只读取本地文件，缺失或损坏时继续使用主检测器。
 
 ## Real-ESRGAN
 

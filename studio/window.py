@@ -217,8 +217,11 @@ class Studio(QWidget):
             bottom.addWidget(obj)
         page.addLayout(bottom)
         self.ticker = QTimer(self)
+        # Sample only the latest completed frame, without queueing GUI work
+        # for every inference. Stop waking the GUI when there is no preview.
+        self.ticker.setTimerType(Qt.PreciseTimer)
+        self.ticker.setInterval(16)
         self.ticker.timeout.connect(self.render)
-        self.ticker.start(33)
         self.refresh_cams()
         self.camera.currentIndexChanged.connect(self.output_label)
         self.sound.worker.complete.connect(self.refreshed)
@@ -661,11 +664,11 @@ class Studio(QWidget):
         self.video = VideoSession(
             self.root, self.photo, spec, self.quality.currentData(), self.engine.currentData()
         )
-        self.video.status.connect(self.vstatus.setText)
+        self.video.status.connect(self.show_video_status)
         self.video.stats.connect(self.show_stats)
         self.video.output.connect(self.on_output)
         self.video.backend.connect(self.show_backend)
-        self.video.problem.connect(self.warn)
+        self.video.problem.connect(self.video_failed)
         self.video.finished.connect(self.finished)
         if share:
             self.start_output()
@@ -676,14 +679,19 @@ class Studio(QWidget):
         self.halt.setEnabled(True)
         self.play.setText("结束预览")
         self.vstatus.setText("正在启动…")
+        self.ticker.start()
         self.video.start()
         self.output_label()
+
+    def show_video_status(self, text):
+        if self.ticker.isActive():
+            self.vstatus.setText(text)
 
     def show_backend(self, name):
         self.backend.setText(name + "  ·  短暂失焦时暂停画面，持续失焦或多人入镜时遮挡。输出带有 AI 标识。")
 
     def show_stats(self, fps=None, ms=None):
-        if not self.video:
+        if not self.video or (self.sender() is self.video and not self.ticker.isActive()):
             return
         width, height = self.video.size
         fields = [f"输出 {width}×{height}"]
@@ -694,10 +702,10 @@ class Studio(QWidget):
             fields.append(f"{fps:.1f} FPS")
         self.metrics.setText("  ·  ".join(fields))
         timing = f"每帧处理 {ms:.0f} 毫秒。" if ms is not None else ""
-        self.metrics.setToolTip(timing + "输出为本机画面尺寸，微信接收的分辨率可能不同。")
+        self.metrics.setToolTip(timing + "FPS 为本机处理速度。微信接收的帧率和分辨率可能不同。")
 
     def render(self):
-        if self.video:
+        if self.video and self.ticker.isActive():
             frame = self.video.last
             if frame is not None and frame is not self.last:
                 if not self.metrics.text():
@@ -806,6 +814,10 @@ class Studio(QWidget):
     def on_output(self, enabled, desc):
         if self.closing or not self.video or self.video.cancel.is_set():
             return
+        if enabled and (not self.video.sharing.is_set() or self.video.isFinished()):
+            # An OBS write failure can overtake a queued connection signal.
+            # Do not start the microphone for a route that no longer exists.
+            return
         self.shared = enabled
         self.output_label()
         self.send.setEnabled(True)
@@ -835,25 +847,41 @@ class Studio(QWidget):
             else:
                 self.hint("虚拟摄像头已停止，本机仍可预览。")
 
+    def clear_preview(self):
+        self.ticker.stop()
+        self.last = None
+        self.preview.show_frame(None)
+        self.metrics.clear()
+        self.metrics.setToolTip("")
+
+    def video_failed(self, info):
+        self.stop_video()
+        self.warn(info.strip() or "视频处理失败，请检查设备并重试。")
+
     def stop_video(self):
         if self.video:
+            if self.waiting_voice:
+                self.finish_preflight()
             self.video.stop()
+            self.leave_pair()
+            self.clear_preview()
             self.play.setEnabled(False)
             self.send.setEnabled(False)
             self.vstatus.setText("正在停止…")
             self.hint("正在停止画面。")
 
     def finished(self):
+        # A pending sound check belonged to this preview. Its late result
+        # must never start another camera session after a disconnect.
+        if self.waiting_voice:
+            self.finish_preflight()
         self.leave_pair()
         if self.video:
             self.video.deleteLater()
         self.video = None
-        self.last = None
         self.shared = False
-        self.preview.show_frame(None)
+        self.clear_preview()
         self.vstatus.setText("预览未开启")
-        self.metrics.setText("")
-        self.metrics.setToolTip("")
         self.send.setEnabled(True)
         self.output_label()
         restyle(self.send, "primary")

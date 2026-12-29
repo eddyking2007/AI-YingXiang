@@ -62,6 +62,7 @@ def check(root: Path):
         "Video self-check passed, provider",
         engine.provider,
         "super-resolution", engine.enhancing,
+        "profile-check", engine._profile is not None,
         "1280x720 synthetic frames per second",
         round(fps, 1),
         flush=True,

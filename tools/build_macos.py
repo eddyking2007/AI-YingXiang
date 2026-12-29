@@ -11,7 +11,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from studio import superres, vcclient
+from studio import profile_model, superres, vcclient
 from studio import __version__ as VERSION
 
 APP_ID = "io.github.eddyking2007.ai-yingxiang"
@@ -75,11 +75,13 @@ def package():
     )
     plist.write_bytes(plistlib.dumps(info))
     superres.bundle(contents / "Resources" / "assets")
+    profile_model.bundle(contents / "Resources/assets")
     vcclient.bundle(contents / "Resources/assets", "macos-arm64")
     for name in ("LICENSE", "THIRD_PARTY.md", "README.md", "CONTRIBUTING.md", "CHANGELOG.md", "assets/preview.png", "assets/setup.png"):
         shutil.copy2(ROOT / name, contents / "Resources" / name)
     run("/usr/bin/codesign", "--force", "--timestamp=none", "--sign", "-", bundle)
     run("/usr/bin/codesign", "--verify", "--deep", "--strict", bundle)
+    profile_model.verify_bundle(contents / "Resources/assets")
     vcclient.verify_bundle(contents / "Resources/assets", "macos-arm64")
 
     destination = ROOT / "dist" / "AI映像.app"

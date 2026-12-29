@@ -13,7 +13,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from studio import superres, vcclient
+from studio import profile_model, superres, vcclient
 from studio import __version__ as VERSION
 
 WORK = ROOT / ".work/win-installer"
@@ -64,6 +64,7 @@ def stage_app(folder: Path, runtime: Path):
     for name in ("__init__.py", "self_check.py"):
         shutil.copyfile(ROOT / "tools" / name, app / "tools" / name)
     superres.bundle(app / "assets")
+    profile_model.bundle(app / "assets")
     vcclient.bundle(app / "assets", "windows-x86_64")
     for name in ("preview.png", "setup.png"):
         shutil.copyfile(ROOT / "assets" / name, app / "assets" / name)

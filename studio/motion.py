@@ -116,7 +116,12 @@ class Registration:
                           (scatter / 0.85) ** 3, (lip_error / 15) ** 3)
         if not uncertainty < 1:
             return None
-        gain = 0.94 * (1 - uncertainty) ** 2
+        # In a frontal view a coherent flow corrects detector-grid changes
+        # very well. With foreshortening or non-rigid motion retain more of
+        # this frame's independent measurement to limit accumulated drift.
+        front = min(1.0, max(0.0, (10.0 - abs(anchors[2, 0] - 64)) / 4))
+        steady = max(0.0, 1 - max(scatter / 0.36, lip_error / 5) ** 2)
+        gain = (0.94 + 0.055 * front * steady) * (1 - uncertainty) ** 2
         transform = np.eye(2, 3) * (1 - gain) + gain * flow
         inverse = cv2.invertAffineTransform(transform)
         refined = inverse[:, :2] @ matrix

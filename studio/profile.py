@@ -1,0 +1,125 @@
+"""Independent current-frame confirmation only for a rejected live yaw pose."""
+
+from __future__ import annotations
+
+import cv2
+import numpy as np
+
+
+def _profile(p):
+    if p.shape != (5, 2) or not np.isfinite(p).all():
+        return None
+    eyes = (p[0] + p[1]) * 0.5
+    lips = (p[3] + p[4]) * 0.5
+    axis = lips - eyes
+    height = np.linalg.norm(axis)
+    if height < 24:
+        return None
+    vertical = axis / height
+    across = np.array([vertical[1], -vertical[0]])
+    eye = (p[1] - p[0]) / height
+    mouth = (p[4] - p[3]) / height
+    nose = (p[2] - eyes) / height
+    if not (0.10 < eye @ across < 0.6 and 0.075 < mouth @ across < 0.55
+            and abs(eye @ vertical) < 0.14 and abs(mouth @ vertical) < 0.14
+            and 0.24 < abs(nose @ across) < 0.58
+            and 0.25 < nose @ vertical < 0.72):
+        return None
+    # Nose on image-left means the right eye/lip in the image are visible.
+    return height, int(nose @ across < 0)
+
+
+def agree(primary, other):
+    """Both observations must be consistent before the ordinary 128px gate."""
+    first, second = _profile(primary), _profile(other)
+    if first is None or second is None or first[1] != second[1]:
+        return None
+    height, visible = first
+    if not 0.85 < second[0] / height < 1.15:
+        return None
+    delta = np.linalg.norm(primary - other, axis=1) / height
+    if (delta.max() > 0.23 or delta[visible] > 0.12
+            or delta[2] > 0.17 or delta[3 + visible] > 0.20):
+        return None
+    return (primary + other) * np.float32(0.5)
+
+
+class ProfileCheck:
+    """One instance per video worker, used only after live alignment rejects yaw."""
+
+    def __init__(self, path):
+        self.detector = cv2.FaceDetectorYN.create(
+            str(path), "", (384, 224), score_threshold=0.60, nms_threshold=0.30, top_k=64
+        )
+
+    def confirm(self, frame, primary):
+        if not isinstance(primary, np.ndarray):
+            return None
+        gate = _profile(primary)
+        if gate is None:
+            return None
+        h, w = frame.shape[:2]
+        if (primary < 0).any() or (primary >= [w, h]).any():
+            return None
+        # Normalize the eye-to-mouth distance for the independent detector.
+        # Keep the full camera field, including possible additional people.
+        resize = min(1.0, 28 / gate[0], 448 / max(w, h))
+        size = (round(w * resize), round(h * resize))
+        if min(size) < 32:
+            return None
+        small = cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
+        ratio = np.float32(size) / np.float32((w, h))
+        pts = (primary + 0.5) * ratio - 0.5
+        anchor = pts[[0, 1, 3, 4]].mean(axis=0)
+        # Estimate roll mainly from eye/lip midpoints. The apparent horizontal
+        # distances are unreliable in profile, so give them a smaller weight.
+        direction = pts[3:].mean(axis=0) - pts[:2].mean(axis=0)
+        horizontal = (pts[1] - pts[0]) + (pts[4] - pts[3])
+        axis = direction + 0.2 * np.float32([-horizontal[1], horizontal[0]])
+        vertical = axis / np.linalg.norm(axis)
+        across = np.float32([vertical[1], -vertical[0]])
+        mirror = not gate[1]
+        basis = np.stack([-across if mirror else across, vertical]).astype(np.float32)
+        # Hold the face at a consistent location within YuNet's feature grid.
+        # Pad to include all four rotated frame corners, never crop to a face.
+        sw, sh = size
+        corners = np.float32([[0, 0], [sw - 1, 0], [sw - 1, sh - 1], [0, sh - 1]])
+        rotated = (corners - anchor) @ basis.T
+        origin = np.ceil((-rotated.min(axis=0) - 23.5) / 32) * 32 + 23.5
+        dims = tuple(map(int, np.ceil((rotated.max(axis=0) + origin + 1) / 32) * 32))
+        matrix = np.column_stack((basis, origin - basis @ anchor))
+        aligned = cv2.warpAffine(small, matrix, dims, flags=cv2.INTER_LINEAR)
+        self.detector.setInputSize(dims)
+        first = self._observe(aligned, origin, basis, anchor, size, mirror, ratio)
+        if first is None:
+            return None
+        agreed = agree(primary, first)
+        if agreed is not None:
+            return agreed
+        # Boundary case: both detectors found one strong face in this frame
+        # but landmarks disagree. Check the SAME field at a second sampling
+        # phase. Never retry a miss, weak confidence, or a multi-person frame.
+        matrix[:, 2] += basis @ (0.5 * (ratio - 1))
+        matrix[:, :2] *= ratio
+        matrix *= 2
+        matrix[:, 2] += 0.5
+        supersampled = cv2.warpAffine(frame, matrix, (dims[0] * 2, dims[1] * 2))
+        alt = cv2.resize(supersampled, dims, interpolation=cv2.INTER_AREA)
+        second = self._observe(alt, origin, basis, anchor, size, mirror, ratio)
+        if second is None or np.linalg.norm(first - second, axis=1).max() > 0.06 * gate[0]:
+            return None
+        return agree(primary, second)
+
+    def _observe(self, aligned, origin, basis, anchor, size, mirror, ratio):
+        _, rows = self.detector.detect(aligned)
+        if rows is not None and len(rows) > 1:
+            raise ValueError("检测到多张人脸，请保持单人入镜")
+        if (rows is None or rows.shape != (1, 15)
+                or not np.isfinite(rows).all() or rows[0, 14] < 0.82):
+            return None
+        points = (rows[0, 4:14].reshape(5, 2) - origin) @ basis + anchor
+        if (points < 0).any() or (points >= size).any():
+            return None
+        if mirror:
+            points = points[[1, 0, 2, 4, 3]]
+        return (points + 0.5) / ratio - 0.5

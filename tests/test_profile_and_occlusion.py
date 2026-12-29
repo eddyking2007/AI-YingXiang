@@ -1,0 +1,228 @@
+"""Synthetic sensor and geometry cases. No external images, camera or network."""
+from concurrent.futures import ThreadPoolExecutor
+from unittest import TestCase
+from unittest.mock import Mock
+
+import cv2
+import numpy as np
+
+from studio.occlusion import draw_foreground, foreground
+from studio.profile import ProfileCheck, agree
+from studio.swap import DetectionMiss, SwapEngine, _ARC, _NarrowEyes, _align, _reduce, _soft_alpha
+
+
+class ProfileTests(TestCase):
+    def setUp(self):
+        self.fr = np.zeros((240, 240, 3), np.uint8)
+        self.side = np.float32([[61, 51], [72, 52], [52, 72], [64, 92], [71, 93]]) * 2
+        self.uncertain = self.side.copy()
+        self.uncertain[[0, 3], 0] += 2
+        self.engine = SwapEngine.__new__(SwapEngine)
+        self.engine._live_side = 416
+        self.engine._profile = Mock()
+        self.engine._locate = Mock(return_value=self.uncertain)
+
+    def test_accept_only_current_matching_profiles(self):
+        mirror = self.side[[1, 0, 2, 4, 3]] * [-1, 1] + [240, 0]
+        for p in (self.side, mirror):
+            np.testing.assert_allclose(agree(p, p + [1, 1]), p + [0.5, 0.5])
+            for wrong in (p + [14, 0], p[[1, 0, 2, 4, 3]], p[[0, 1, 2, 4, 3]],
+                          p * np.nan, p * 0, _ARC, p[:3]):
+                self.assertIsNone(agree(p, wrong))
+        self.assertIsNone(agree(self.side, mirror))
+
+    def test_rejected_pose_requires_agreement_and_new_alignment(self):
+        with self.assertRaises(DetectionMiss):
+            _align(self.fr, self.uncertain, 128)
+        confirm = self.engine._profile.confirm
+        for failure in (None, self.uncertain):
+            confirm.return_value = failure
+            with self.assertRaises(DetectionMiss):
+                self.engine._live_alignment(self.fr)
+        confirm.return_value = self.side
+        points, crop, matrix = self.engine._live_alignment(self.fr)
+        self.assertIs(points, self.side)
+        self.assertEqual(crop.shape, (128, 128, 3))
+        self.assertTrue(np.isfinite(matrix).all())
+        self.engine._profile = None
+        with self.assertRaises(DetectionMiss):
+            self.engine._live_alignment(self.fr)
+
+    def test_frontal_miss_multi_and_reference_do_not_consult_secondary(self):
+        self.engine._locate.return_value = _ARC
+        self.engine._live_alignment(self.fr)
+        for err in (DetectionMiss("失检"), ValueError("多人")):
+            self.engine._locate.side_effect = err
+            with self.assertRaises(type(err)):
+                self.engine._live_alignment(self.fr)
+        self.engine._locate.side_effect = None
+        self.engine._locate.return_value = self.uncertain
+        with self.assertRaises(DetectionMiss):
+            self.engine.set_source(self.fr)
+        self.engine._profile.confirm.assert_not_called()
+
+    def test_auxiliary_multi_is_immediate_cover_even_during_hold(self):
+        model = ProfileCheck.__new__(ProfileCheck)
+        model.detector = Mock()
+        model.detector.detect.return_value = (None, np.ones((2, 15), np.float32))
+        self.engine._profile = model
+        self.engine._latent = object()
+        self.assertIsNone(self.engine.process(self.fr))
+        self.assertIn('多张', self.engine.status)
+        self.assertFalse(self.engine.tracking_miss)
+        for rejected in [None, np.zeros((1, 15)), np.full((1, 15), np.nan), np.ones((1, 15))]:
+            model.detector.detect.return_value = (None, rejected)
+            self.assertIsNone(model.confirm(self.fr, self.uncertain))
+
+    def test_narrow_projection_is_only_a_hint_never_used_to_draw(self):
+        hint = self.side.copy()
+        hint[[0, 1], 0] = [129, 137]
+        secondary = self.side.copy()
+        secondary[[0, 1], 0] = [125, 141]
+        for alternate in (None, self.side):
+            self.engine._locate.side_effect = [_NarrowEyes(hint), secondary]
+            self.engine._profile.confirm.return_value = alternate
+            if alternate is None:
+                with self.assertRaises(DetectionMiss):
+                    self.engine._live_alignment(self.fr)
+            else:
+                pts, _, _ = self.engine._live_alignment(self.fr)
+                self.assertIs(pts, self.side)
+                self.assertIs(self.engine._profile.confirm.call_args.args[1], secondary)
+        for secondary_error in (DetectionMiss("失检"), ValueError("多人"), _NarrowEyes(hint)):
+            self.engine._locate.side_effect = [_NarrowEyes(hint), secondary_error]
+            with self.assertRaises(type(secondary_error)):
+                self.engine._live_alignment(self.fr)
+        self.engine._locate.side_effect = [_NarrowEyes(hint), secondary + [18, 0]]
+        with self.assertRaises(DetectionMiss):
+            self.engine._live_alignment(self.fr)
+
+    def test_tiny_or_crossed_hints_and_disagreeing_results_are_rejected(self):
+        self.engine._profile.confirm.return_value = self.side + [16, 0]
+        self.engine._locate.return_value = self.side
+        with self.assertRaises(DetectionMiss):
+            self.engine._inset_alignment(self.fr, self.side)
+        self.engine._locate.reset_mock()
+        for hint in (self.side * 0.4, self.side[[1, 0, 2, 3, 4]], self.side[[0, 1, 2, 4, 3]]):
+            with self.assertRaises(DetectionMiss):
+                self.engine._inset_alignment(self.fr, hint)
+        self.engine._locate.assert_not_called()
+
+    def test_fractional_area_resize_matches_full_frame_even_at_joins(self):
+        rng = np.random.default_rng(2)
+        with ThreadPoolExecutor(2) as workers:
+            for w, h, rw, rh in [(1280, 720, 416, 234), (1920, 1080, 416, 234),
+                                 (1280, 720, 320, 180), (720, 1280, 234, 416), (1280, 719, 416, 234)]:
+                frame = rng.integers(0, 256, (h, w, 3), np.uint8)
+                expected = cv2.resize(frame, (rw, rh), interpolation=cv2.INTER_AREA)
+                for pool in (workers, None):
+                    np.testing.assert_array_equal(_reduce(frame, rw, rh, pool), expected)
+
+
+class ForegroundTests(TestCase):
+    def setUp(self):
+        self.photo = np.random.default_rng(21).integers(50, 240, (128, 128, 3), np.uint8)
+
+    def test_flat_card_restores_only_average_colour_at_both_resolutions(self):
+        self.photo[83:99, :80] = [167, 105, 35]
+        self.photo[90, 55] = [170, 104, 34]
+        obj = foreground(self.photo, _soft_alpha())
+        self.assertIsNotNone(obj)
+        for scale in (1, 4):
+            fake = np.full((128 * scale, 128 * scale, 3), 77, np.uint8)
+            result = draw_foreground(fake, obj)
+            np.testing.assert_array_equal(result[90 * scale, 55 * scale], [167, 105, 35])
+            np.testing.assert_array_equal(result[:70 * scale], fake[:70 * scale])
+            self.assertTrue((fake == 77).all())
+
+    def test_ordinary_skin_and_stray_patches_are_not_cards(self):
+        self.assertIsNone(foreground(self.photo, _soft_alpha()))
+        self.photo[83:99, :80] = [116, 151, 172]
+        self.assertIsNone(foreground(self.photo, _soft_alpha()))
+        self.photo[83:99, 44:74] = [167, 105, 35]
+        self.assertIsNone(foreground(self.photo, _soft_alpha()))
+        self.assertIsNone(foreground(np.full_like(self.photo, 100), _soft_alpha()))
+
+    def test_heavy_block_is_not_treated_as_a_brief_focus_loss(self):
+        engine = SwapEngine.__new__(SwapEngine)
+        engine._live_side, engine._latent, engine._swapper = 416, object(), Mock()
+        engine._locate = Mock(return_value=_ARC + [8, 0])
+        for region, colour in [(np.s_[78:, 40:92], [209, 223, 233]),
+                               (np.s_[:, 20:48], [40, 43, 52]),
+                               (np.s_[60:110, 20:105], [196, 178, 108])]:
+            image = self.photo.copy()
+            image[region] = colour
+            self.assertIsNone(engine.process(image))
+            self.assertIn('遮挡', engine.status)
+            self.assertFalse(engine.tracking_miss)
+            self.assertIsNone(engine._registration)
+        engine._swapper.run.assert_not_called()
+
+
+class LipTests(TestCase):
+    def setUp(self):
+        self.anchors = np.float32([[61, 51], [72, 52], [52, 72], [62, 93], [72, 93]])
+        self.crop = np.full((128, 128, 3), (151, 165, 187), np.uint8)
+        self.crop[90:97, 54:72] = (113, 121, 164)
+        self.face = np.full_like(self.crop, (118, 124, 161))
+        self.face[92:96, 56:62] = (207, 205, 210)
+
+    def test_bright_gap_is_softened_on_both_sides_only_on_generated_lip(self):
+        from studio.swap import _profile_lip
+        for scale in (1, 4):
+            for reverse in (False, True):
+                f, c, p = self.face, self.crop, self.anchors
+                if reverse:
+                    f, c = cv2.flip(f, 1), cv2.flip(c, 1)
+                    p = p[[1, 0, 2, 4, 3]] * [-1, 1] + [127, 0]
+                generated = cv2.resize(f, (128 * scale, 128 * scale))
+                actual = _profile_lip(generated, c, p)
+                x = 127 - 59 if reverse else 59
+                self.assertLess(int(actual[94 * scale, x * scale, 0]), 185)
+                np.testing.assert_array_equal(generated[:84 * scale], actual[:84 * scale])
+                np.testing.assert_array_equal(generated[104 * scale:], actual[104 * scale:])
+
+    def test_teeth_dark_opening_and_frontal_views_are_unchanged(self):
+        from studio.swap import _profile_lip
+        for colour in [(242, 242, 242), (11, 12, 40), (89, 89, 89)]:
+            image = self.crop.copy()
+            image[91:96, 60:64] = colour
+            self.assertIs(_profile_lip(self.face, image, self.anchors), self.face)
+        self.assertIs(_profile_lip(self.face, self.crop, _ARC + [8, 0]), self.face)
+
+
+class ReplayTests(TestCase):
+    def test_new_model_frames_and_visible_card_transitions_are_distinct(self):
+        from tools.check_turns import summarize
+        self.assertEqual(
+            summarize(["new", "hold", "cover", "cover", "confirm", "new", "new"]),
+            dict(frames=7, new=3, held=1, covered=2, confirming=1, longest_gap=4, switches=2),
+        )
+
+
+class OutlineTests(TestCase):
+    def test_full_width_eye_cover_and_tall_solid_shape_pause(self):
+        for rect, shade in [(np.s_[39:65, :], (52, 52, 52)),
+                            (np.s_[20:116, 54:74], (126, 155, 198)),
+                            (np.s_[:76, :], (80, 80, 80))]:
+            live = np.random.default_rng(22).integers(110, 220, (128, 128, 3), np.uint8)
+            live[rect] = shade
+            with self.assertRaisesRegex(ValueError, "遮挡"):
+                foreground(live, _soft_alpha())
+
+    def test_only_the_exterior_of_a_profile_is_treated_as_background(self):
+        from studio.profile_render import _profile_edge
+        anchors = np.float32([[61, 51], [72, 52], [52, 72], [62, 93], [72, 93]])
+        crop = np.full((128, 128, 3), 225, np.uint8)
+        crop[:, 62:] = [120, 155, 180]
+        face = crop.copy()
+        face[46:56, 54:61] = [177, 182, 190]
+        for mirrored in (False, True):
+            if mirrored:
+                crop, face = cv2.flip(crop, 1), cv2.flip(face, 1)
+                anchors = anchors[[1, 0, 2, 4, 3]] * [-1, 1] + [127, 0]
+            result = _profile_edge(face, crop, anchors)
+            self.assertGreater(result[49, 69 if mirrored else 58, 0], 210)
+            visible = np.s_[:, :64] if mirrored else np.s_[:, 64:]
+            np.testing.assert_array_equal(result[visible], face[visible])
+            self.assertIs(_profile_edge(face, crop, _ARC + [8, 0]), face)

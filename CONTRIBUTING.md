@@ -12,6 +12,18 @@
 - 真转头回归可用 [Intel 公开的头部姿态样片](https://github.com/intel-iot-devkit/sample-videos) 中的 `head-pose-face-detection-female.mp4` 和 `head-pose-face-detection-male.mp4`。按原顺序分别评测女片帧区间 [55,105)、[480,576)、[1340,1431)、[1470,1576)，男片 [220,275)、[1320,1421)、[1462,1561)。固定同一张授权照片，记录模型出图数、连续遮挡段和回正后恢复。还要检查眼睛、牙齿、下颌、偏航角和光线变化。重复发送旧帧不算新出图。
 - 变更联动逻辑时覆盖启动、取消、音频超时、摄像头异常及重复停止。测试不得依赖真实通话、摄像头或私人素材。
 
+### 复测同一段转头视频
+
+先按软件提示准备研究模型。在源码目录运行以下命令。视频文件放在个人目录，不要提交。默认用程序绘制的头像作参考，也可加 `--source` 指定授权照片。
+
+```sh
+python -m studio.profile_model
+python -m tools.check_turns /path/to/head-pose-face-detection-female.mp4 --start 1354 --count 66
+python -m tools.check_turns /path/to/head-pose-face-detection-female.mp4 --start 1354 --count 66 --primary-only
+```
+
+第二条使用完整链路，第三条仅关闭侧脸复核，仍使用同版本的防抖和合成。加 `--mirror` 可复查镜像，加 `--fps 8` 以每秒 8 帧的时钟模拟遮挡逻辑。模拟时钟与模型实际速度分开。程序不连接摄像头、不写入画面。输出的 `+` 为新画面，`=` 为停留，`?` 为重新确认，`-` 为遮挡。检测结果和人眼观感需分别验收。
+
 ## 构建与反馈
 
 在 Apple 芯片 Mac 上，使用 Python 3.11 安装项目依赖和 PyInstaller 6.22.3 后运行 `python tools/build_macos.py`，生成本地签名的应用和用户级 PKG，未经过 Apple 公证。可用 `installer -dominfo -pkg dist/*-macOS-arm64.pkg` 确认安装范围为当前用户。
@@ -22,7 +34,7 @@ Windows 11 x64 构建需要 Python 3.11、`packaging`、NSIS 3.10 或更高的 3
 python tools/build_windows_installer.py --verify
 ```
 
-在干净的测试账号中验证安装、离线启动、覆盖安装和卸载。确认个人模型目录不会被升级和卸载删除。详见 [Windows 构建工作流](.github/workflows/windows.yml)。构建安装包时会校验并包含 Real-ESRGAN General x4v3，缺少时会从固定版本下载约 4.9 MB。可提前运行 `python -m studio.superres` 缓存。构建会校验并打包对应平台的 VCClient 3.0.5 服务二进制及两份许可文件，排除人脸和音色权重。发布二进制前请核对每项依赖的许可和通知。
+在干净的测试账号中验证安装、离线启动、覆盖安装和卸载。确认个人模型目录不会被升级和卸载删除。详见 [Windows 构建工作流](.github/workflows/windows.yml)。构建安装包时会校验并包含 Real-ESRGAN General x4v3，缺少时会从固定版本下载约 4.9 MB。可提前运行 `python -m studio.superres` 缓存。构建还会校验并打包约 233 KB 的 YuNet 模型和许可。构建会校验并打包对应平台的 VCClient 3.0.5 服务二进制及两份许可文件，排除人脸和音色权重。发布二进制前请核对每项依赖的许可和通知。
 
 请勿提交运行目录、模型、密钥、个人截图、日志或录音。引入新组件时，更新 THIRD_PARTY.md 并说明来源。问题报告请列出系统、微信和驱动版本、设备选择、本机及对端分别观察到的现象。涉及敏感信息时请勿在公开 Issue 贴出详情。
 
