@@ -9,6 +9,10 @@ import cv2
 import numpy as np
 
 
+class ObscuredFace(ValueError):
+    """An obstruction or a patch of clipped light crosses facial features."""
+
+
 def _panel(crop, spread):
     # Compression can split a large, otherwise flat occluder into unrelated
     # components. Recheck the dominant colour near each covered feature.
@@ -95,7 +99,7 @@ def foreground(crop, alpha):
     """Classify only uniform shapes extending from outside the facial mask."""
     spread = cv2.dilate(crop, None) - cv2.erode(crop, None)
     if _blocked(crop, spread) or _panel(crop, spread):
-        raise ValueError("面部遮挡过多，请移开遮挡物")
+        raise ObscuredFace("面部遮挡过多，请移开遮挡物")
     flat = cv2.inRange(spread, (0, 0, 0), (10, 10, 10))
     core = np.s_[42:103, 34:95]
     if cv2.countNonZero(flat[core]) < 65:
@@ -136,7 +140,7 @@ def foreground(crop, alpha):
         if (cool and nose > 115 and lips > 200) or (
             neutral and fill >= 0.78 and (lips > 465 or (eyes > 100 and lips > 70))
         ):
-            raise ValueError("面部遮挡过多，请移开遮挡物")
+            raise ObscuredFace("面部遮挡过多，请移开遮挡物")
         if cool and fill >= 0.62:
             if candidate is not None:
                 raise ValueError("面部有多个遮挡物，请移开遮挡物")

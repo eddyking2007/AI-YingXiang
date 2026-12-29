@@ -98,6 +98,45 @@ def profile_eye(engine, mesh, original, output):
     return values
 
 
+def _lip_band(patch):
+    """Light below the darkest two adjacent rows, minus their mean."""
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    row = gray.mean(axis=1)
+    i = 9 + int(np.argmin(row[9:19] + row[10:20]))
+    seam = float(row[i:i + 2].mean())
+    lower = gray[i + 4:i + 8]
+    red = cv2.subtract(patch[:, :, 2], patch[:, :, 1], dtype=cv2.CV_32F)
+    baseline = float(np.median(gray[:6]))
+    band = np.s_[i - 2:i + 3, :]
+    contrast = float(np.median(lower)) - seam
+    # Qualify on the input only. Never discard a bad output to improve a score.
+    eligible = (9 < i < 18 and gray[band].min() > .55 * baseline
+                and gray[band].max() < 1.06 * baseline and red[band].min() > 7
+                and np.median(red[i + 4:i + 8]) >= 18 and contrast >= 12
+                and row[i + 3:i + 6].mean() > seam + 7)
+    return contrast, eligible
+
+
+def profile_lip(engine, original, output):
+    """Use the input lip centre and a common half-pixel grid for both images."""
+    aligned = _alignment(engine, original)
+    if aligned is None:
+        return None
+    anchors, _, matrix = aligned
+    if abs(anchors[2, 0] - anchors[:2, 0].mean()) < 9 or anchors[4, 0] - anchors[3, 0] < 6:
+        return None
+    y, x = np.indices((29, 7), dtype=np.float32)
+    xy = np.stack((x - 3, y - 14), axis=2) * .5 + anchors[3:].mean(axis=0)
+    grid = cv2.transform(xy.astype(np.float32), cv2.invertAffineTransform(matrix))
+    if (grid < 0).any() or (grid >= np.array(original.shape[1::-1]) - 1).any():
+        return None
+    before, eligible = _lip_band(cv2.remap(original, grid, None, cv2.INTER_LINEAR))
+    if not eligible:
+        return None
+    after, _ = _lip_band(cv2.remap(output, grid, None, cv2.INTER_LINEAR))
+    return before, after
+
+
 def profile_eye_errors(states, observations, start):
     """Only paired measurements enter the error. Keep original clip frame numbers."""
     if states.count("new") != len(observations):
@@ -305,6 +344,8 @@ def main(argv=None):
     parser.add_argument("--without-expression", action="store_true", help="render without expression correction")
     metrics = parser.add_mutually_exclusive_group()
     metrics.add_argument("--measure-expression", action="store_true", help="report paired eye/lip aperture errors")
+    metrics.add_argument("--measure-profile-lip", action="store_true",
+                         help="measure lower-lip contrast on eligible input profiles")
     metrics.add_argument("--measure-profile-eye", action="store_true",
                          help="measure the visible eye on profiles and report zero-based clip frame numbers")
     metrics.add_argument("--return-at", type=int, action="append", default=[],
@@ -366,10 +407,13 @@ def main(argv=None):
     measure = profile_eye if args.measure_profile_eye else apertures
 
     def observe(frame, result):
-        measurements.append(measure(engine, mesh, frame, result))
+        if args.measure_profile_lip:
+            measurements.append(profile_lip(engine, frame, result))
+        else:
+            measurements.append(measure(engine, mesh, frame, result))
 
     states, failures, ms = replay(engine, args.clip, args.start, args.count, args.fps, args.mirror,
-                                 observe=observe if measuring else None, returns=returns)
+                                 observe=observe if measuring or args.measure_profile_lip else None, returns=returns)
     print(engine.provider, "profile", engine._profile is not None, "expression", engine._mesh is not None,
           "render ms p50/p95", ms)
     print(summarize(states), "reasons", dict(failures))
@@ -389,6 +433,16 @@ def main(argv=None):
             print(f"第 {a} 帧重新入镜，第 {a + delay} 帧首次恢复，"
                   f"间隔 {delay} 帧，恢复后新画面 {run.count('new')}/{len(run) - delay}")
         return 0 if success else 1
+    if args.measure_profile_lip:
+        paired = [(frame, v) for frame, v in zip(
+            (i for i, state in enumerate(states, args.start) if state == "new"), measurements
+        ) if v is not None]
+        print(f"可测下唇 {len(paired)}/{args.count} 帧，仅作明暗对照，不能判定相似度")
+        if not paired:
+            return 1
+        low = [frame for frame, (_, value) in paired if value < 7]
+        print("下唇与唇缝亮度差中位数，原片、输出", np.median([v for _, v in paired], axis=0).round(2))
+        print("输出亮度差小于 7 的原片帧号", len(low), low)
     if args.measure_expression:
         pairs = [v for v in measurements if v is not None]
         print("paired", len(pairs), "of", args.count)

@@ -16,7 +16,7 @@ SIZE = (192, 108)
 
 class SlowOutputTests(TestCase):
     def run_session(self, jobs, duration, latency, *, linked=False, pulse=False):
-        """Each job has capture time, elapsed inference time and an output token."""
+        """Each job has capture time, elapsed time and a token (0 reject, 1 miss)."""
         self.now, self.writes, self.errors = 0.0, [], []
         camera, renderer, device = Mock(), Mock(), Mock()
         session = video.VideoSession(
@@ -37,8 +37,9 @@ class SlowOutputTests(TestCase):
             batch = []
             while jobs and jobs[0][0] + jobs[0][1] <= self.now:
                 capture, elapsed, token = jobs.popleft()
-                image = np.full((2, 2, 3), token, np.uint8) if token else None
-                batch.append(video._Result(capture, elapsed, SIZE, "fake", image, False, "no face"))
+                image = np.full((2, 2, 3), token, np.uint8) if token > 1 else None
+                batch.append(video._Result(capture, elapsed, SIZE, "fake", image, token == 1,
+                                           "no face", completed=capture + elapsed))
             return batch
 
         def send(frame):
@@ -70,6 +71,25 @@ class SlowOutputTests(TestCase):
         self.assertFalse(self.errors)
         self.assertEqual(self.writes.pop()[1], 0)  # final card on device close
         return [token for _, token in self.writes if token]
+
+    def test_delayed_delivery_does_not_extend_last_good_pose_after_a_miss(self):
+        # At ~9 fps frame 101 finishes at 223 ms. An OBS write starting
+        # at 200 ms can leave it queued until 320 ms before the first miss.
+        jobs = [(.001, .111, 100), (.101, .122, 101), (.201, .132, 1),
+                (.301, .142, 1), (.434, .120, 102), (.534, .131, 103)]
+        for stall in (0., .120):
+            with self.subTest(stall=stall):
+                live = self.run_session(jobs, .8, lambda n: stall if n == 5 else 0.)
+                self.assertEqual(set(live), {100, 101, 103})
+                cover = next(t for t, key in self.writes if t > .223 and not key)
+                self.assertAlmostEqual(cover, .223 + video._HOLD_PERIOD)
+                self.assertNotIn(101, [key for t, key in self.writes if t >= cover])
+
+    def test_short_miss_within_pose_lifetime_still_avoids_a_card(self):
+        jobs = [(.001, .111, 100), (.101, .122, 101), (.201, .071, 1),
+                (.267, .116, 102)]
+        self.run_session(jobs, .5, lambda n: .060 if n == 5 else 0.)
+        self.assertEqual({key for t, key in self.writes if t >= .112}, {100, 101, 102})
 
     def test_slow_card_cannot_starve_the_two_fresh_frames_needed_for_reentry(self):
         jobs = [(0.01 + n * 0.095, 0.095, 100 + n) for n in range(40)]

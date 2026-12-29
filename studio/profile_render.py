@@ -72,6 +72,43 @@ def _closed_corner(crop, cx, cy, dx, dy, sign, width):
     return float(1 - (inside * (1 - reliable)).max())
 
 
+def _seam_support(crop, anchors):
+    """Check beyond the near corner for a break in the dark line of a closed lip."""
+    left, right = anchors[3:]
+    # Follow the tilt, leaving out the outer corners. A tooth behind the
+    # far half can be outside the little patch used for corner relief.
+    t = np.linspace(.16, .84, 13, dtype=np.float32)[:, None]
+    line = left + (right - left) * t
+    if line.min() < 4 or line.max() > 123:
+        return 0.
+    grid = np.repeat(line.astype(np.float32)[None], 7, axis=0)
+    grid[:, :, 1] += np.arange(-3, 4, dtype=np.float32)[:, None]
+    strip = cv2.remap(crop, grid, None, cv2.INTER_LINEAR)
+    gray = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY)
+    spread = float(np.ptp(gray.min(axis=0))) / max(1., gray.mean())
+    return float(_smoothstep((.17 - spread) / .038))
+
+
+def _lower_lip_light(live, projected, u, v, width, cheek, skin, photo):
+    """Separate a flattened lower lip from the crease without drawing a new lip."""
+    # Broad bands move with the visible corner. A raised bright middle
+    # (teeth), a dark cavity, and a well lit lower lip need no relief.
+    along = _smoothstep((u + 1) / 3) * _smoothstep((min(width, 11) - u) / 3)
+    line = along * _smoothstep((1.65 - abs(v)) / 1.2)
+    lower = along * _smoothstep((v - .95) / 1.3) * _smoothstep((6.5 - v) / 2.45)
+    difference = lower / max(1., lower.sum()) - line / max(1., line.sum())
+    contrast = float((live * difference).sum()) / max(1., cheek)
+    skin = max(1., skin)
+    current = float((projected * difference).sum()) / skin
+    support = _smoothstep((photo[1] - .62) / .16) * _smoothstep((contrast - .025) / .065)
+    support *= _smoothstep((.19 - current) / .09) * _smoothstep((contrast - current - .01) / .055)
+    amount = min(15., .135 * skin)
+    # Do not brighten skin, highlights, or shadows deep inside the mouth.
+    upper = min(1., photo[1] + .13) * skin
+    return lower * support * _smoothstep((projected / skin - .52) / .15) * np.clip(
+        upper - projected, 0, amount)
+
+
 def _profile_corner(face, anchors, photo=None, *, crop=None):
     """Relieve a dark pit at the visible end after the frontal correction fades."""
     span = anchors[1, 0] - anchors[0, 0]
@@ -80,13 +117,20 @@ def _profile_corner(face, anchors, photo=None, *, crop=None):
     width = anchors[4, 0] - anchors[3, 0]
     if not strength or width < 6:
         return face
-    strength *= _smoothstep((width - 6) / 2)
     sign = 1 if shift > 0 else -1
     x, y = anchors[3 if sign == 1 else 4]
     if not (38 <= x <= 90 and 80 <= y <= 103):
         return face
     scale = len(face) // 128
     cx, cy = round(x), round(y)
+    confidence = 0.
+    if photo is not None and crop is not None:
+        confidence = _closed_corner(crop, cx, cy, cx - x, cy - y, sign, width)
+    # Near full profile a fraction of a pixel of foreshortening used to
+    # switch off most of the relief between adjacent closed-mouth frames.
+    narrow = confidence * _smoothstep((width - 6) / .5)
+    strength *= max(_smoothstep((width - 6) / 2), narrow)
+    warmth = None
     box = np.s_[(cy - 9)*scale:(cy + 9)*scale, (cx - 12)*scale:(cx + 12)*scale]
     patch = face[box]
     gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
@@ -113,7 +157,6 @@ def _profile_corner(face, anchors, photo=None, *, crop=None):
     if photo is not None and crop is not None:
         # In full profile the projected lip can be narrower than the
         # generated crease. Protect the visible end as the far end vanishes.
-        confidence = _closed_corner(crop, cx, cy, cx - x, cy - y, sign, width)
         if confidence > 0:
             # A long generated crease can contaminate the nearest skin
             # sample. A second strip, farther out on the cheek, bounds it.
@@ -144,10 +187,19 @@ def _profile_corner(face, anchors, photo=None, *, crop=None):
                                  (tone + .10) * light)
             remaining = np.maximum(0, ceiling - gray - lift)
             lift += outer * (8 * np.tanh(remaining / 9)) * strength * confidence
+            seam = _seam_support(crop, anchors)
+            if seam > 0:
+                warmth = _lower_lip_light(live, gray + lift, u, v, width, cheek, light, photo)
+                warmth *= strength * confidence * seam
+                lift += warmth
     if lift.max() < 0.5:
         return face
     result = face.copy()
-    result[box] = cv2.add(patch, cv2.cvtColor(lift.astype(np.float32), cv2.COLOR_GRAY2BGR), dtype=cv2.CV_8U)
+    tint = cv2.cvtColor(lift.astype(np.float32), cv2.COLOR_GRAY2BGR)
+    if warmth is not None:
+        tint[:, :, 1] -= warmth * .15
+        tint[:, :, 2] += warmth * .32
+    result[box] = cv2.add(patch, tint, dtype=cv2.CV_8U)
     return result
 
 

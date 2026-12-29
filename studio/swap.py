@@ -26,7 +26,7 @@ import onnxruntime as ort
 from . import expression, mesh_model
 from .glints import remove_glints
 from .motion import Registration, side_view
-from .occlusion import draw_foreground, foreground
+from .occlusion import ObscuredFace, draw_foreground, foreground
 from .profile import ProfileCheck
 from .profile_render import (
     _far_eye, _lash_dot, _nose_motion, _profile_corner, _profile_edge, _profile_lip,
@@ -68,6 +68,20 @@ _PROVIDERS = {
     "DirectML": "DmlExecutionProvider",
     "CPU": "CPUExecutionProvider",
 }
+
+
+def _visibility_message(error, frame):
+    """Explain clipped highlights on a rejected frame without overriding the rejection."""
+    if not isinstance(error, (DetectionMiss, ObscuredFace)):
+        return str(error)
+    # A white wall behind a normally lit subject is common. Require
+    # extensive clipping across all three channels and a bright centre.
+    sample = cv2.resize(frame, (48, 32), interpolation=cv2.INTER_AREA)
+    white = cv2.inRange(sample, (246, 246, 246), (255, 255, 255))
+    if (cv2.countNonZero(white) >= .55 * white.size
+            and cv2.countNonZero(white[5:27, 12:36]) >= .25 * 22 * 24):
+        return "画面大面积过亮，请降低曝光或避开强光再正对镜头"
+    return str(error)
 
 
 def _choose_provider(name: str) -> str:
@@ -220,6 +234,38 @@ def _soft_alpha() -> np.ndarray:
     return np.rint(255 * _smoothstep((1 - radius) / 0.32)).astype(np.uint8)
 
 
+@lru_cache(maxsize=2)
+def _cheek_extension(side):
+    """Extra room for the camera-facing cheek, in the original 128px crop."""
+    alpha = _soft_alpha()
+    # Keep the nose, hidden eye, hairline, chin edge and crop border fixed.
+    # Only the mask changes. Resizing the model input moves both eyes.
+    y, x = np.indices(alpha.shape, dtype=np.float32)
+    u = (64 - x) * side
+    weight = _smoothstep(u / 22) * _smoothstep((60 - u) / 11)
+    top = 18 + 15 * _smoothstep((u - 20) / 23)
+    weight *= _smoothstep((y - top) / 16) * _smoothstep((124 - y) / 12)
+    enlarged = cv2.remap(alpha, .83 * (x - 64) + 64 + 6 * side,
+                         .83 * (y - 72) + 72, cv2.INTER_LINEAR)
+    return cv2.subtract(enlarged, alpha).astype(np.float32) * weight
+
+
+def _profile_alpha(anchors, residual):
+    alpha = _soft_alpha()
+    if anchors is None:
+        return alpha
+    width = anchors[1, 0] - anchors[0, 0]
+    shift = anchors[2, 0] - anchors[:2, 0].mean()
+    if width >= 26 or abs(shift) <= 7:
+        return alpha
+    pose = _smoothstep((26 - width) / 10) * _smoothstep((abs(shift) - 7) / 5)
+    # A sharp mismatch at an ear, glasses or hair must not be promoted
+    # from the old feathered edge to an opaque patch.
+    support = _smoothstep((55 - residual.astype(np.float32)) / 28)
+    extra = _cheek_extension(1 if shift > 0 else -1) * np.float32(pose)
+    return cv2.add(alpha, extra * support, dtype=cv2.CV_8U)
+
+
 @lru_cache(maxsize=1)
 def _samples():
     # Use the forehead and cheeks to estimate ambient light. Don't infer
@@ -237,7 +283,7 @@ def _bgr_field(values):
     return cv2.cvtColor(values, cv2.COLOR_GRAY2BGR)
 
 
-def _match_light(face, crop):
+def _match_light(face, crop, profile=None):
     """Transfer only broad illumination and chroma, never live facial detail."""
     alpha = _soft_alpha()
     delta = cv2.subtract(crop, face, dtype=cv2.CV_32F)
@@ -268,6 +314,7 @@ def _match_light(face, crop):
     # outline) end the fade earlier. Leave eyes, nose and mouth fully replaced.
     residual = cv2.cvtColor(cv2.absdiff(crop, toned), cv2.COLOR_BGR2GRAY)
     residual = cv2.GaussianBlur(residual, (7, 7), 1.4)
+    alpha = _profile_alpha(profile, residual)
     edge = _smoothstep((residual.astype(np.float32) - 20) / 38)
     fade = _smoothstep((255 - alpha).astype(np.float32) / 145)
     mask = np.rint(alpha * (1 - 0.94 * fade * edge)).astype(np.uint8)
@@ -909,7 +956,7 @@ class SwapEngine:
             if (cv2.norm(face, crop, cv2.NORM_INF) <= 1 or
                     (model_input is not crop and cv2.norm(face, model_input, cv2.NORM_INF) <= 1)):
                 raise ValueError("人脸未成功替换，已暂停输出")
-            face, mask = _match_light(face, crop)
+            face, mask = _match_light(face, crop, anchors if obstruction is None else None)
             face = _balance_lower_face(face)
             if live is not None:
                 generated = self._measure_expression(face)
@@ -971,7 +1018,7 @@ class SwapEngine:
                 self._registration.lid_gaps = lid_gaps
         except ValueError as error:
             self.tracking_miss = isinstance(error, DetectionMiss)
-            self.status = str(error)
+            self.status = _visibility_message(error, frame_bgr)
             return None
         except Exception as error:
             self.status = f"视频推理失败（{type(error).__name__}）"

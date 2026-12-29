@@ -272,6 +272,7 @@ class _Result(NamedTuple):
     rendered: np.ndarray | None
     miss: bool
     reason: str
+    completed: float | None = None
 
 
 class _Renderer:
@@ -332,7 +333,7 @@ class _Renderer:
                 self._put(_Result(
                     captured, elapsed, capture_size, backend,
                     None if swapped is None else marked(swapped, size),
-                    miss, reason,
+                    miss, reason, time.monotonic(),
                 ))
         except Exception as error:
             self._put(error)
@@ -370,7 +371,7 @@ class FrameGuard:
             self.holding = False
             self.route = route
 
-    def select(self, rendered, tracking_miss, reason, now, route):
+    def select(self, rendered, tracking_miss, reason, now, route, *, completed=None):
         self.switch_route(route)
         if self.expired(now):
             self.previous = None
@@ -383,7 +384,9 @@ class FrameGuard:
             self.recovering = False
             self.confirm_until = 0.0
             self.previous = rendered
-            self.valid_until = now + _HOLD_PERIOD
+            # Time spent queued behind an OBS write counts towards the
+            # lifetime of this pose. Test expiry against the live clock.
+            self.valid_until = (now if completed is None else min(now, completed)) + _HOLD_PERIOD
             return rendered, "正在换脸"
         self.confirm_until = 0.0
         if tracking_miss and self.previous is not None and now < self.valid_until:
@@ -607,7 +610,8 @@ class VideoSession(QThread):
                                 accept_after = max(accept_after, last_result + _RENDER_GAP)
                         elif result is not None and result.captured >= accept_after:
                             route_ready = True
-                            out, text = guard.select(result.rendered, result.miss, result.reason, now, route)
+                            out, text = guard.select(result.rendered, result.miss, result.reason, now,
+                                                     route, completed=result.completed)
                         elif guard.expired(now):
                             out, text = guard.select(None, False, "正在重新定位", now, route)
                     if now - then >= 1:
