@@ -127,6 +127,7 @@ class _OutputClock:
         self.tick = self.last = now
         self.previous = None
         self.repeated = False
+        self.last_ready = self.interval = None
 
     def deadline(self, frame, live, *, ready_at=None):
         if self.previous is None:
@@ -140,13 +141,35 @@ class _OutputClock:
                 # Keep the 40 ms spacing if a new frame is ready by the
                 # half-tick. Later arrivals go back to the regular phase.
                 target = min(target, self.last + _FRAME_PERIOD)
+        elif (live and self.repeated and self.interval is not None
+              and ready_at == self.last_ready):
+            # A second duplicate just before a slow render completes would
+            # block it for up to 20 ms. Give that slot to the new result if
+            # it arrives. The renderer condition wakes us on any completion,
+            # including a rejection, and the nominal tick never moves.
+            expected = self.last_ready + self.interval
+            if abs(expected - self.tick) <= _FRAME_PERIOD / 3:
+                target += _FRAME_PERIOD / 2
         # A delayed write may finish just before the next scheduled tick.
         # Space catch-up writes too. Protection bypasses this deadline.
         return max(target, self.last + _FRAME_PERIOD / 2)
 
-    def sent(self, frame, now, *, restart=False):
+    def sent(self, frame, now, *, restart=False, ready_at=None):
         if restart or now - self.tick >= _FRAME_PERIOD:
             self.tick = now
+            self.last_ready = self.interval = None
+        # Estimate only from distinct live completions two to four ticks
+        # apart. Faster streams, protection, holds and pauses clear the hint.
+        if ready_at is None:
+            self.last_ready = self.interval = None
+        elif frame is not self.previous:
+            if self.last_ready is not None:
+                gap = ready_at - self.last_ready
+                if 2 * _FRAME_PERIOD <= gap <= 4 * _FRAME_PERIOD:
+                    self.interval = gap if self.interval is None else .75 * self.interval + .25 * gap
+                else:
+                    self.interval = None
+            self.last_ready = ready_at
         self.tick += _FRAME_PERIOD
         self.repeated = not restart and frame is self.previous
         self.last, self.previous = now, frame
@@ -610,7 +633,9 @@ class VideoSession(QThread):
                 deadline = clock.deadline(out, live and out is not self.waiting, ready_at=last_result)
                 if not protect and now < deadline:
                     continue
-                clock.sent(out, now, restart=protect)
+                fresh = (live and out is not self.waiting and not guard.holding
+                         and last_result - last_processed < _CAMERA_GAP / 2)
+                clock.sent(out, now, restart=protect, ready_at=last_result if fresh else None)
                 if device is not None and self.sharing.is_set():
                     try:
                         muted = held or self.hold.is_set() or released != self.hold.released_at

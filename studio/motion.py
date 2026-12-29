@@ -77,6 +77,22 @@ def _registration(old, new):
     return flow, scatter, lip_error
 
 
+def _rigid_support(old, new, flow, scatter, lip_error, change):
+    """Check whether one motion predicts both eyes, the nose and the lips."""
+    if lip_error >= 1.14 or scatter >= .45:
+        return 0.
+    patch = flow.copy()
+    patch[:, 2] += flow[:, :2] @ (31, 40)
+    moved = cv2.warpAffine(new, patch, (66, 43), flags=cv2.WARP_INVERSE_MAP | cv2.INTER_LINEAR)
+    diff = cv2.absdiff(moved, old[40:83, 31:97])
+    # Do not dilute a blink by averaging it with the entire face. Large
+    # illumination changes are also a reason to trust fresh landmarks.
+    worst = max(lip_error, cv2.mean(diff[:24, :33])[0], cv2.mean(diff[:24, 33:])[0],
+                cv2.mean(diff[24:, 14:-14])[0])
+    t = max(0., min((1.14 - worst) / .35, (.45 - scatter) / .16, (4 - change) / .3, 1.))
+    return float(t * t * (3 - 2 * t))
+
+
 @dataclass
 class Registration:
     """Keep only the preceding successful 128px grey crop and geometry."""
@@ -87,6 +103,8 @@ class Registration:
     residual: tuple[np.ndarray, float] | None = None
     gain: float | None = None
     lid_gaps: list[float] = field(default_factory=list)
+    rendered: np.ndarray | None = None
+    rigid: float = 0.
 
     @classmethod
     def remember(cls, crop, points, matrix, shape):
@@ -105,7 +123,19 @@ class Registration:
             return []
         return self.lid_gaps.copy()
 
+    def render_anchors(self, anchors):
+        # Only in the aligned face, after following this frame's motion.
+        # Detection, clipping and the next flow check keep the raw points.
+        if not self.rigid:
+            return anchors
+        old = self.anchors if self.rendered is None else self.rendered
+        delta = old - anchors
+        distance = np.max(np.linalg.norm(delta, axis=1))
+        t = np.clip((4 - distance) / 2, 0., 1.)
+        return anchors + .75 * self.rigid * (t * t * (3 - 2 * t)) * delta
+
     def refine(self, crop, points, matrix, shape):
+        self.rigid = 0.
         if not self.current(shape):
             return None
         anchors = points @ matrix[:, :2].T + matrix[:, 2]
@@ -146,6 +176,11 @@ class Registration:
         front = min(1.0, max(0.0, (10.0 - abs(anchors[2, 0] - 64)) / 4))
         steady = max(0.0, 1 - max(scatter / 0.36, lip_error / 5) ** 2)
         gain = (0.94 + 0.055 * front * steady) * (1 - uncertainty) ** 2
+        # A new detector grid cell can shift the fit despite nearly exact
+        # optical correspondence. Keep some current-frame correction to
+        # bound drift, even on a long, perfectly rigid pan.
+        self.rigid = _rigid_support(self.gray, gray, flow, scatter, lip_error, change)
+        gain += self.rigid * max(0., .94 - gain)
         transform = np.eye(2, 3) * (1 - gain) + gain * flow
         inverse = cv2.invertAffineTransform(transform)
         refined = inverse[:, :2] @ matrix

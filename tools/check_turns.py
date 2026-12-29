@@ -358,6 +358,7 @@ def main(argv=None):
         print(f"受控运动生成 {29-len(missed)}/29，失败位置及原因", missed)
         if changes:
             print(f"补偿已知运动后的相邻帧灰度平均绝对差 {np.mean(changes):.3f}，共 {len(changes)} 对")
+            print(f"灰度差 P90 {np.percentile(changes, 90):.3f}，最大值 {max(changes):.3f}")
         return int(bool(missed))
     if args.sweep_edges:
         return sweep_edges(engine, args.clip, args.start, args.mirror)

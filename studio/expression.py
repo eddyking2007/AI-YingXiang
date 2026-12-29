@@ -494,7 +494,7 @@ def _lid(patch, ratio, gap, distance, scale):
     return cv2.add(patch, weight[:, :, None] * change, dtype=cv2.CV_8U)
 
 
-def _reshape(result, points, index, ratio, weight, tone):
+def _reshape(result, points, index, ratio, weight, tone, *, far_blink=False):
     mouth = index == 2
     top, bottom = _CURVES[index]
     curve = points[top + bottom]
@@ -506,6 +506,15 @@ def _reshape(result, points, index, ratio, weight, tone):
     down = np.array([-right[1], right[0]], np.float32)
     u, v = (curve - start) @ right, (curve - start) @ down
     n = len(top)
+    if far_blink and not mouth and ratio < .48:
+        # At the outside canthus a projected upper lid sample can land on
+        # the corner itself. Drop just that redundant sample, not the
+        # corner. Reject larger folds and all interior reversals below.
+        tip = 1 if index == 0 else n - 2
+        step = u[1] - u[0] if index == 0 else u[n - 1] - u[n - 2]
+        if -.125 <= step <= 0 and abs(v[tip]) < .14 * width:
+            u, v = np.delete(u, tip), np.delete(v, tip)
+            n -= 1
     if (np.any(np.diff(u[:n]) <= 0) or np.any(np.diff(u[n:]) <= 0)
             or np.max(np.abs(v)) > 0.55 * width):
         return
@@ -597,6 +606,35 @@ def _stabilize(result, delta, weight, previous):
     return delta + offset, weight
 
 
+def _far_lid(ratio, index, live, generated, source, target, anchors):
+    """Restore a missed two-eye blink at an oblique angle, never a guessed wink."""
+    shift = anchors[2, 0] - anchors[:2, 0].mean()
+    near = 1 - index
+    if (index != int(shift > 0) or abs(shift) <= 8
+            or not -.03 <= source[near] < .13 or not 0 <= source[index] < .29
+            or not .12 < target[index] <= .60):
+        return ratio
+    # Yaw shortens the far eye horizontally. Dividing by that width can
+    # make the remaining slit look open. Compare actual lid separation
+    # using the wider eye as a common scale, only if both meshes agree.
+    ends = _ENDS[:2]
+    widths = np.linalg.norm(live[ends[:, 1]] - live[ends[:, 0]], axis=1)
+    out = np.linalg.norm(generated[ends[:, 1]] - generated[ends[:, 0]], axis=1)
+    aspect = max(widths[index] / widths[near], out[index] / out[near])
+    gap = source[index] * widths[index] / widths[near]
+    excess = target[index] * out[index] / out[near] - gap
+    confidence = ease((.13 - source[near]) / .05) * ease((.19 - gap) / .045)
+    confidence *= ease((.29 - source[index]) / .05) * ease((excess - .02) / .07)
+    confidence *= ease((target[index] - source[index] - .05) / .10)
+    confidence *= ease((.82 - aspect) / .13) * ease((abs(shift) - 8) / 3)
+    confidence *= ease((min(widths[index], out[index]) - 8) / 1.5)
+    # Taper before the far landmark vanishes. Keep the near eye, lips,
+    # and any closure already present in the generated face unchanged.
+    confidence *= ease(visibility(anchors) / .4)
+    desired = max(.04, (gap - .075) / target[index])
+    return float(ratio + confidence * min(0., desired - ratio))
+
+
 def retarget(face, live, generated, anchors, tone, previous=None, photo=None):
     weight = visibility(anchors)
     if not weight or live is None or generated is None:
@@ -612,6 +650,10 @@ def retarget(face, live, generated, anchors, tone, previous=None, photo=None):
     _light_lips(result, generated, photo, weight, closed)
     for index, (a, b) in enumerate(zip(source[0], target[0])):
         ratio = _ratio(a, b, index == 2, weight, tone)
-        if index == 2 or ratio < 0.995:
+        if index == 2:
             _reshape(result, generated, index, ratio, weight, tone)
+        else:
+            blink = _far_lid(ratio, index, live, generated, source[0], target[0], anchors)
+            if blink < .995:
+                _reshape(result, generated, index, blink, weight, tone, far_blink=blink < ratio)
     return result, _stabilize(result, target[1] - source[1], weight, previous)

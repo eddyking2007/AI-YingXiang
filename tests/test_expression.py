@@ -2,7 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
@@ -457,6 +457,67 @@ class EyeWidthTransitionTests(TestCase):
             partial = cv2.norm(outputs[2], crop, cv2.NORM_L1)
             self.assertTrue(0 < partial < cv2.norm(outputs[3], crop, cv2.NORM_L1))
             np.testing.assert_array_equal(outputs[3], outputs[4])
+
+
+class ObliqueBlinkTests(TestCase):
+    @staticmethod
+    def view(far, width=9.6, gap=2., near_gap=1.15):
+        # A horizontal turn narrows only the far eye, not the vertical
+        # distance between its lids. The nose moves toward that eye.
+        anchors = ANCHORS.copy()
+        anchors[2, 0] += 12.5 if far else -12.5
+        points = mesh(near_gap if far else gap, gap if far else near_gap)
+        points[1] = anchors[2]
+        lids = np.unique(expr._CURVES[far])
+        center = anchors[far, 0]
+        points[lids, 0] = center + (points[lids, 0] - center) * width / 16
+        anchors[:2, 0] += [3, -3]
+        return points, anchors
+
+    def test_oblique_blink_reduces_only_the_excess_far_opening(self):
+        for far in (0, 1):
+            live, anchors = self.view(far)
+            target, _ = self.view(far, width=10.4, gap=4.6, near_gap=4.7)
+            for scale in (1, 4):
+                face = generated(scale)
+                with patch.object(expr, "_far_lid", side_effect=lambda ratio, *args: ratio):
+                    old, _ = expr.retarget(face, live, target, anchors, NEUTRAL)
+                fixed, _ = expr.retarget(face, live, target, anchors, NEUTRAL)
+                delta = cv2.absdiff(old, fixed)
+                regions = np.split(delta, 2, axis=1)
+                self.assertGreater(regions[far].max(), 10)
+                self.assertFalse(regions[1 - far].any())
+                self.assertFalse(delta[72 * scale:].any())
+
+    def test_never_assume_a_blink_from_a_single_eye_or_narrow_width(self):
+        for far in (0, 1):
+            for width, gap, near_gap, generated_gap in (
+                    (9.6, 3.6, .8, 5.),   # open far eye
+                    (9.6, 2., 5., 5.),    # open near eye
+                    (9.6, 2., .8, 2.),    # closure already reproduced
+                    (8., 1., .8, 4.5),    # unreliable width
+                    (15., 2., .8, 5.)):   # both widths similar
+                live, anchors = self.view(far, width, gap, near_gap)
+                target, _ = self.view(far, width, generated_gap)
+                a, b = [expr._geometry(p, anchors)[0] for p in (live, target)]
+                self.assertEqual(expr._far_lid(.87, far, live, target, a, b, anchors), .87)
+
+    def test_only_a_redundant_outer_tip_can_be_skipped_on_a_confirmed_blink(self):
+        for far in (0, 1):
+            top, _ = expr._CURVES[far]
+            corner, tip, inner = top[:3] if far == 0 else top[::-1][:3]
+            target, _ = self.view(far, width=10.4, gap=4.6)
+            for scale in (1, 4):
+                for point, overshoot, supported, expected in (
+                        (tip, .01, True, True), (tip, 0., True, True),
+                        (tip, .01, False, False), (tip, .3, True, False),
+                        (inner, .02, True, False)):
+                    landmarks = target.copy()
+                    landmarks[point, 0] = target[corner, 0] + (1 if far else -1) * overshoot
+                    original = generated(scale)
+                    result = original.copy()
+                    expr._reshape(result, landmarks, far, .12, 1., NEUTRAL, far_blink=supported)
+                    self.assertEqual(bool(cv2.norm(original, result, cv2.NORM_INF)), expected)
 
 
 class ProfileBlinkTests(TestCase):

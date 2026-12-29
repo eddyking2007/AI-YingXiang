@@ -30,6 +30,41 @@ class MotionTests(TestCase):
         expected = self.points + [160, 0]
         np.testing.assert_allclose(expected @ corrected[:, :2].T + corrected[:, 2], self.points, atol=0.16)
 
+    def test_rigid_motion_rejects_grid_jitter_even_on_a_large_pan(self):
+        # The same pattern follows a large pan. Only the measured face
+        # centre changes by another two aligned pixels.
+        matrix = np.float64([[1, 0, -162], [0, 1, 0]])
+        current = cv2.warpAffine(self.crop, self.unit + [[0, 0, -2], [0, 0, 0]], (128, 128))
+        observed = self.points + [162, 0]
+        refined = self.history.refine(current, observed, matrix, self.shape)
+        self.assertGreater(self.history.rigid, .95)
+        projected = (self.points + [160, 0]) @ refined[:, :2].T + refined[:, 2]
+        np.testing.assert_allclose(projected, self.points, atol=.18)
+        fresh = self.points + [1, 0]
+        stable = self.history.render_anchors(fresh)
+        np.testing.assert_allclose(stable, self.points + [.25, 0], atol=.05)
+        np.testing.assert_equal(self.history.anchors, self.points)
+        np.testing.assert_equal(self.history.render_anchors(self.points + 6), self.points + 6)
+
+    def test_blink_speech_or_light_change_releases_extra_smoothing(self):
+        for x, y in [(46, 52), (82, 52), (64, 72), (64, 91)]:
+            current = self.crop.copy()
+            current[y-4:y+4, x-6:x+6] = 0
+            self.history.rigid = 1.
+            self.history.refine(current, self.points, self.unit, self.shape)
+            self.assertEqual(self.history.rigid, 0)
+            fresh = self.points + [1, 0]
+            self.assertIs(self.history.render_anchors(fresh), fresh)
+
+    def test_previous_render_anchor_is_only_used_with_fresh_support(self):
+        self.history.rendered = self.points + [1, 0]
+        self.history.refine(self.crop, self.points, self.unit, self.shape)
+        np.testing.assert_allclose(self.history.render_anchors(self.points),
+                                   self.points + [.75, 0], atol=.02)
+        self.history.stamp -= 1
+        self.assertIsNone(self.history.refine(self.crop, self.points, self.unit, self.shape))
+        self.assertIs(self.history.render_anchors(self.points), self.points)
+
     def test_detector_roll_can_exceed_translation_limit_during_a_real_pan(self):
         # The image itself moved by 80px. Only the detector's choice of
         # orientation was wrong. The pan must survive the correction.

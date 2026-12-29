@@ -29,6 +29,42 @@ def replay(jobs, *, stop=None, latency=lambda _: 0.):
 
 
 class OutputCadenceTests(TestCase):
+    def test_ten_fps_does_not_alternate_between_119_and_81_ms(self):
+        jobs = renders((100,), 1, 24)
+        writes = replay(jobs)
+        live = [(t, key) for i, (t, key) in enumerate(writes) if key and key != writes[i - 1][1]]
+        self.assertEqual([key for _, key in live], [key for _, _, key in jobs])
+        # Learn the interval from two independent completions. A duplicate
+        # at 400 ms must not occupy the slot needed by the 401 ms result.
+        np.testing.assert_allclose([t for t, _ in live[2:]], [c + d for c, d, _ in jobs[2:]])
+        np.testing.assert_allclose(np.diff([t for t, _ in live[2:]]), .100)
+
+    def test_slow_renders_keep_the_output_clock_anchored(self):
+        for fps in (8, 9, 10, 11, 12):
+            with self.subTest(fps=fps):
+                delays = []
+                for phase in (1, 7, 14, 23, 34):
+                    jobs = renders((1000 / fps,), phase)
+                    writes = replay(jobs)
+                    times = np.array([t for t, _ in writes])
+                    self.assertLessEqual(np.max(abs(times - .04 * np.arange(len(times)))), .020 + 1e-9)
+                    self.assertGreaterEqual(np.diff(times).min(), .020 - 1e-9)
+                    self.assertLessEqual(np.diff(times).max(), .060 + 1e-9)
+                    unique = [t for i, (t, key) in enumerate(writes) if key and key != writes[i - 1][1]]
+                    self.assertEqual(len(unique), len(jobs))
+                    delays.extend(t - c - d for t, (c, d, _) in zip(unique, jobs))
+                self.assertLess(np.mean(delays), .003)
+
+    def test_absent_slow_result_delays_only_one_duplicate_and_never_a_card(self):
+        jobs = renders((100,), 1, 3)
+        writes = replay(jobs, stop=.47)
+        np.testing.assert_allclose([t for t, key in writes if key == 12], [.301, .360, .420, .440])
+        jobs.extend([(.38, .023, 0), (.44, .05, 13), (.54, .05, 14)])
+        writes = replay(jobs)
+        masked = next(t for t, key in writes if t > .35 and not key)
+        self.assertAlmostEqual(masked, .403)
+        self.assertEqual({key for t, key in writes if t >= masked}, {0, 14})
+
     def test_borrowed_tick_does_not_drop_every_fourth_render(self):
         jobs = renders((42, 38), 39, 124)
         # Completion times 81, 119, 161, 199 ms. Sending at 100, 160, 200

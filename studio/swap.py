@@ -880,6 +880,8 @@ class SwapEngine:
                     crop = _sample(frame_bgr, matrix, 128)
             obstruction = foreground(crop, _soft_alpha())
             anchors = points @ matrix[:, :2].T + matrix[:, 2]
+            if obstruction is None and previous is not None:
+                anchors = previous.render_anchors(anchors)
             live = generated = residual = None
             model_input = crop
             if (getattr(self, "_mesh", None) is not None and obstruction is None
@@ -963,6 +965,7 @@ class SwapEngine:
             result = _composite(frame_bgr, face, matrix, mask, prepared=background)
             if obstruction is None:
                 self._registration = Registration.remember(crop, points, matrix, frame_bgr.shape)
+                self._registration.rendered = anchors
                 self._registration.residual = residual
                 self._registration.gain = gain
                 self._registration.lid_gaps = lid_gaps
