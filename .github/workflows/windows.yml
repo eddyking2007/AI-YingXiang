@@ -1,0 +1,45 @@
+name: AI映像 · Windows x64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Prepare portable Python and Windows wheels
+        shell: pwsh
+        run: |
+          & './tools/windows.ps1' -PackageDirectory "$PWD/dist/AIYingXiang"
+      - name: Verify unpacking in a new location with spaces and Chinese text
+        shell: pwsh
+        run: |
+          $trial = Join-Path $env:RUNNER_TEMP 'AI映像 Windows'
+          Copy-Item -LiteralPath './dist/AIYingXiang' -Destination $trial -Recurse
+          & "$trial/Windows启动.bat" --prepare-only
+          if ($LASTEXITCODE) { throw 'Offline startup failed.' }
+          Push-Location $trial
+          & './runtime/win-x64/python/python.exe' -I -B -m compileall -q studio main.py
+          if ($LASTEXITCODE) { throw 'Python compilation failed.' }
+          Pop-Location
+      - name: Run tests without capturing live media
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          & './runtime/win-x64/python/python.exe' -E -s -B -X utf8 -m unittest discover -s tests -v
+      - name: Save Windows ZIP for download
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: AIYingXiang-Windows-x64
+          path: dist/AIYingXiang/
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 7
