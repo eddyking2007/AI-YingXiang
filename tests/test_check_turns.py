@@ -11,6 +11,27 @@ from tools import check_turns as turns
 
 
 class ReturnTests(TestCase):
+    def test_sweep_flags_detection_when_reference_features_have_left_the_frame(self):
+        frames = [np.full((120, 160, 3), 52, np.uint8)] * 35
+        points = [np.float32([[50, 40], [110, 40], [80, 60], [55, 80], [105, 80]])] * 35
+        for direction in range(4):
+            engine = Mock(status="", tracking_miss=False)
+            engine.process.side_effect = lambda f: object() if (f == 52).any() else None
+            states, clipped = turns.edge_path(engine, frames, points, direction)
+            self.assertTrue(clipped)
+            self.assertTrue(states.startswith("+++"))
+            self.assertEqual(states[14:18], "----")
+            self.assertTrue(states[18:].lstrip("-").startswith("?+"))
+            self.assertEqual(len(states), 35)
+
+    def test_sweep_requires_complete_reference_and_closes_video(self):
+        camera = Mock()
+        camera.read.return_value = False, None
+        with patch.object(turns.cv2, "VideoCapture", return_value=camera):
+            with self.assertRaisesRegex(ValueError, "35"):
+                turns.sweep_edges(Mock(), "video", 0, False)
+        camera.release.assert_called_once()
+
     def test_tracker_sees_empty_frames_before_confirmation_at_original_frame_numbers(self):
         image = np.full((24, 32, 3), 175, np.uint8)
         camera = Mock()

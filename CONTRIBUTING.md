@@ -35,6 +35,17 @@ python -m tools.check_turns head-pose-face-detection-female.mp4 --start 506 --co
 
 帧号从 0 开始，与原片一致。首次离场前没有新画面，或任一段没有恢复，命令返回非零退出码。插入的空画面不计入原片帧数和处理耗时。此处按原片顺序逐帧推理，不能推算真实摄像头或微信通话的等待时间。
 
+### 从画面四边移出和返回
+
+选取原片中连续 35 帧都能检测到单人的位置。此命令固定按每秒 12 帧模拟四个方向，逐帧平移画面及其原始关键点，中间留出半秒空画面。结果列出原片关键点平移后已经出界、引擎仍生成换脸的帧号。原片检测也是估计值，请对照实际画面判断。
+
+```sh
+python -m tools.check_turns head-pose-face-detection-female.mp4 --start 55 --sweep-edges
+python -m tools.check_turns head-pose-face-detection-male.mp4 --start 220 --sweep-edges
+```
+
+加号是新画面，等号是短暂保留，减号是遮挡，问号是等待确认。关键点出界仍生成、未完成遮挡或未确认就显示、结尾未稳定恢复时返回非零退出码。更多参数和结果见[四边移动复测](docs/turn-0.5.9.md)。
+
 ### 复测眨眼和嘴型
 
 两端安装包都包含约 4.9 MB 的 Face Mesh V2。源码版可提前运行 `python -m studio.mesh_model` 缓存。运行前按上一节准备模型，以下命令不打开摄像头，不保存人脸或视频。

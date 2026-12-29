@@ -26,6 +26,45 @@ class SwapTests(unittest.TestCase):
         self.engine._swapper = Mock()
         self.engine._locate = Mock(return_value=_ARC + [8, 0])
 
+    def test_camera_boundary_blocks_cut_off_features_on_all_four_edges(self):
+        from studio.swap import _check_frame_margin
+
+        for zoom in (1, 2, 4):
+            shape = (128 * zoom, 192 * zoom, 3)
+            # Rotation must not change the clearance in aligned coordinates.
+            matrix = np.float32([[0, -1, 0], [1, 0, 0]]) / zoom
+            for axis in (0, 1):
+                for reverse in (True, False):
+                    points = (_ARC + [8, 0]) * zoom
+                    distance = 6 * zoom
+                    points[3, axis] = shape[1 - axis] - 1 - distance if reverse else distance
+                    with self.assertRaisesRegex(ValueError, "边缘"):
+                        _check_frame_margin(shape, points, matrix, True)
+                    points[3, axis] += (-1 if reverse else 1) * 6 * zoom
+                    _check_frame_margin(shape, points, matrix, False)
+
+    def test_edge_resets_history_and_needs_room_before_reentry(self):
+        # This isolates the boundary check from the foreground detector,
+        # which can classify a uniform, translated crop as an obstruction.
+        self.enterContext(patch("studio.swap.foreground", return_value=None))
+        self.engine._swapper.run.return_value = [np.full((1, 3, 128, 128), 0.6, np.float32)]
+
+        def frame(gap):
+            points = _ARC + [8, 0]
+            points[:, 1] += 127 - gap - max(points[:, 1])
+            self.engine._locate.return_value = points
+            return self.engine.process(self.img)
+
+        self.assertIsNotNone(frame(15))
+        self.assertIsNotNone(frame(8))
+        self.assertIsNone(frame(4))
+        self.assertIsNone(self.engine._registration)
+        self.assertFalse(self.engine.tracking_miss)  # cover now instead of holding
+        self.assertIn("边缘", self.engine.status)
+        self.assertIsNone(frame(8))
+        self.assertIsNotNone(frame(12))
+        self.assertEqual(self.engine._swapper.run.call_count, 3)
+
     def test_reference_stays_normalized_and_gain_does_not_accumulate(self):
         self.engine._recognizer = Mock()
         self.engine._recognizer.get_inputs.return_value = [SimpleNamespace(name="photo")]

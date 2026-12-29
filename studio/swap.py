@@ -173,6 +173,18 @@ def _align(frame: np.ndarray, points: np.ndarray, size: int):
     return _sample(frame, matrix, size), matrix
 
 
+def _check_frame_margin(shape, points, matrix, tracked):
+    # With the eyes or lips partly cropped the detector can move its estimate
+    # just inside the frame. Measure clearance in the aligned 128 px space.
+    # Require a little more room on return so small movements at the boundary
+    # don't alternate between a cut-off face and a covered frame.
+    h, w = shape[:2]
+    distance = np.minimum(points, (w - 1, h - 1) - points).min()
+    clearance = distance * np.hypot(matrix[0, 0], matrix[0, 1])
+    if not np.isfinite(clearance) or clearance < (7 if tracked else 10):
+        raise ValueError("面部靠近画面边缘，请移到镜头中央")
+
+
 def _sample(frame, matrix, size):
     # Affine linear interpolation alone aliases eyelashes and beards on near
     # faces. Average a 2x sampling grid while keeping the exact same pixel centres.
@@ -809,6 +821,8 @@ class SwapEngine:
             return None
         try:
             points, crop, matrix = self._live_alignment(frame_bgr)
+            _check_frame_margin(frame_bgr.shape, points, matrix,
+                                previous is not None and previous.current(frame_bgr.shape))
             if previous is not None:
                 refined = previous.refine(crop, points, matrix, frame_bgr.shape)
                 if refined is not None:

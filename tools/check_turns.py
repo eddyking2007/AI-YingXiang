@@ -194,13 +194,72 @@ def replay(engine, clip, start, count, fps, mirror, *, observe=None, returns=())
     return states, failures, np.percentile(times, [50, 95]).round(2).tolist()
 
 
+def edge_path(engine, frames, landmarks, direction):
+    """Move 35 consecutive frames out of view, then return along the same axis."""
+    axis, positive = divmod(direction, 2)
+    width, height = frames[0].shape[1::-1]
+    limits = (width, height)
+    center = landmarks[0].mean(axis=0)[axis]
+    boundary = (limits[axis] if positive else 0) - center
+    outside = boundary + (160 if positive else -160)
+    shifts = np.rint(np.r_[0, 0, 0, np.linspace(boundary * .36, outside, 10),
+                           [outside] * 4, np.linspace(outside, 0, 14), [0] * 4])
+    engine.reset_tracking()
+    guard = FrameGuard(object())
+    states, clipped = "", []
+    for i, (frame, shift) in enumerate(zip(frames, shifts, strict=True)):
+        move = np.eye(2, 3, dtype=np.float32)
+        move[axis, 2] = shift
+        if 12 <= i < 18:
+            image = np.full_like(frame, 122)
+            image[0, 0, 0] = i
+        else:
+            image = cv2.warpAffine(frame, move, limits, borderValue=(122,) * 3)
+        result = engine.process(image)
+        reference = landmarks[i] + move[:, 2]
+        if result is not None and (np.any(reference < 0) or np.any(reference >= limits)):
+            clipped.append(i)
+        shown, _ = guard.select(result, engine.tracking_miss, engine.status, i / 12, "sweep")
+        if shown is guard.waiting:
+            states += "?" if result is not None else "-"
+        else:
+            states += "+" if shown is result else "="
+    return states, clipped
+
+
+def sweep_edges(engine, clip, start, mirror):
+    video = cv2.VideoCapture(str(clip))
+    frames, landmarks = [], []
+    engine.reset_tracking()
+    try:
+        if not video.isOpened() or (start and not video.set(cv2.CAP_PROP_POS_FRAMES, start)):
+            raise ValueError("无法读取原片或定位到指定帧")
+        for _ in range(35):
+            ok, frame = video.read()
+            if not ok:
+                raise ValueError("请选取连续 35 帧完整人脸作为对照")
+            frame = fit(cv2.flip(frame, 1) if mirror else frame, (1280, 720))
+            landmarks.append(engine._live_alignment(frame)[0])
+            frames.append(frame)
+    finally:
+        video.release()
+    passed = True
+    for direction, label in enumerate("左右上下"):
+        states, clipped = edge_path(engine, frames, landmarks, direction)
+        print(label, states, "关键点出界仍生成的原片帧", [start + i for i in clipped])
+        if (clipped or not states.startswith("+++") or states[14:18] != "----"
+                or not states[18:].lstrip("-").startswith("?+") or not states.endswith("+++")):
+            passed = False
+    return 0 if passed else 1
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("clip", type=Path)
     parser.add_argument("--source", type=Path, help="local reference, defaults to a synthetic portrait")
     parser.add_argument("--models", type=Path, default=Path("runtime/models"))
     parser.add_argument("--start", type=int, default=0)
-    parser.add_argument("--count", type=int, default=60)
+    parser.add_argument("--count", type=int)
     parser.add_argument("--fps", type=float, default=12, help="simulated clock for the output guard")
     parser.add_argument("--mirror", action="store_true")
     parser.add_argument("--cpu", action="store_true")
@@ -212,7 +271,13 @@ def main(argv=None):
                          help="measure the visible eye on profiles and report zero-based clip frame numbers")
     metrics.add_argument("--return-at", type=int, action="append", default=[],
                          help="simulate leaving for half a second before this absolute frame (repeatable)")
+    metrics.add_argument("--sweep-edges", action="store_true",
+                         help="move out and back from all four sides using 35 frames at 12 fps")
     args = parser.parse_args(argv)
+    if args.sweep_edges and (args.count not in (None, 35) or args.fps != 12):
+        parser.error("四边离场测试固定使用 35 帧，每秒 12 帧")
+    if args.count is None:
+        args.count = 35 if args.sweep_edges else 60
     if not args.clip.is_file() or args.start < 0 or args.count < 1 or not 0 < args.fps <= 240:
         parser.error("需要本地视频、非负起始帧、正帧数和 0 到 240 之间的模拟帧率")
     returns = sorted(set(args.return_at))
@@ -234,6 +299,8 @@ def main(argv=None):
     elif engine._profile is None:
         parser.error("未加载侧脸复核模型，请先运行 python -m studio.profile_model")
     engine.set_source(read_image(args.source) if args.source else _portrait(1))
+    if args.sweep_edges:
+        return sweep_edges(engine, args.clip, args.start, args.mirror)
     measurements = []
     measure = profile_eye if args.measure_profile_eye else apertures
 
