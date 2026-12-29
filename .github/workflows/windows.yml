@@ -53,6 +53,14 @@ jobs:
           }
           & './runtime/win-x64/python/python.exe' -IB tools/build_windows_installer.py dist/AIYingXiang --verify
           if ($LASTEXITCODE) { throw 'Installer build failed.' }
+      - name: Verify in-app update, restart and data retention
+        shell: pwsh
+        env:
+          AIYINGXIANG_CI_HOST: ${{ runner.environment }}
+        run: |
+          $setup = (Get-Item './dist/*-Windows-x64-Setup.exe').FullName
+          & './runtime/win-x64/python/python.exe' -IB -X utf8 tools/verify_windows_update.py $setup
+          if ($LASTEXITCODE) { throw 'In-app update failed.' }
       - name: Verify offline install, upgrade, startup and uninstall
         shell: pwsh
         env:

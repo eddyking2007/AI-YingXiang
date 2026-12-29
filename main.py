@@ -34,6 +34,16 @@ def run():
     app.setStyle("Fusion")
     app.setFont(QFont("PingFang SC" if sys.platform == "darwin" else "Microsoft YaHei UI", 11))
     app.setStyleSheet(STYLE)
+    if "--check-updates" in sys.argv:
+        from studio.releases import check_latest, ReleaseError
+        from studio.updates import installed
+        try:
+            new = check_latest(__version__)
+        except ReleaseError as error:
+            print(error, file=sys.stderr)
+            return 1
+        print("Update check", __version__, "installed", installed(), "available", new.version if new else "none")
+        return 0
     lock = QLockFile(
         str(Path(QStandardPaths.writableLocation(QStandardPaths.TempLocation)) / "ai-yingxiang.lock")
     )
@@ -62,6 +72,8 @@ def run():
     window.show()
     smoke = "--check-ui" in sys.argv
     result = 0
+    if not smoke:
+        QTimer.singleShot(800, window.updates.startup)
     if not smoke and not window.prefs.value(WIZARD_KEY, False, type=bool):
         QTimer.singleShot(0, window.setup_components)
     if smoke:

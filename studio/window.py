@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 from .visuals import Screen, Picker, Meter, StatusLabel, brand, button, label
 from .sound import Sound, call_output
+from .updates import UpdateControl
 from .video import cameras, VideoSession
 from .inputs import CAMERA, MIC, InputChecks, request_access
 from .models import TERMS, TERMS_KEY
@@ -115,7 +116,13 @@ class Studio(QWidget):
         page.setSpacing(17)
         mark = label()
         mark.setPixmap(brand(80).scaled(38, 38, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-        title = label("AI映像", "main")
+        identity = QWidget()
+        branding = QVBoxLayout(identity)
+        branding.setContentsMargins(0, 0, 0, 0)
+        branding.setSpacing(0)
+        branding.addWidget(label("AI映像", "main"))
+        self.updates = UpdateControl(self)
+        branding.addWidget(self.updates)
         choices = QFrame()
         choices.setObjectName("tabs")
         switch = QHBoxLayout(choices)
@@ -129,11 +136,12 @@ class Studio(QWidget):
             self.modes.addButton(option, index)
             switch.addWidget(option)
         self.modes.button(mode_index(self.prefs)).setChecked(True)
+        self.modes.checkedButton().setFocus()
         self.setup_btn = button("安装与检测", self.setup_components, "regular", 36)
         self.check_btn = button("设备实测", self.check_inputs, "regular", 36)
         self.reload_btn = button("刷新设备", self.refresh_all, "quiet", 36)
         head = row(
-            mark, title, None, choices, None, self.reload_btn, self.check_btn, self.setup_btn,
+            mark, identity, None, choices, None, self.reload_btn, self.check_btn, self.setup_btn,
             button("微信怎么选", self.guide, "quiet", 36),
         )
         page.addLayout(head)
@@ -874,6 +882,9 @@ class Studio(QWidget):
             self.sound.action("stop")
 
     def closeEvent(self, e):
+        if not self.updates.can_close():
+            e.ignore()
+            return
         if not self.closing:
             self.closing = True
             self.stop_video()

@@ -23,3 +23,12 @@ python tools/build_windows_installer.py --verify
 在干净的测试账号中验证安装、离线启动、覆盖安装和卸载。确认个人模型目录不会被升级和卸载删除。详见 [Windows 构建工作流](.github/workflows/windows.yml)。构建安装包时会校验并包含 Real-ESRGAN General x4v3，缺少时会从固定版本下载约 4.9 MB。可提前运行 `python -m studio.superres` 缓存。构建排除人脸、音色权重。发布二进制前请核对每项依赖的许可和通知。
 
 请勿提交运行目录、模型、密钥、个人截图、日志或录音。引入新组件时，更新 THIRD_PARTY.md 并说明来源。问题报告请列出系统、微信和驱动版本、设备选择、本机及对端分别观察到的现象。涉及敏感信息时请勿在公开 Issue 贴出详情。
+
+## 发布与自动更新
+
+1. 在 `studio/__init__.py` 提升三段版本号，同步版本说明，按上文构建两端并验证。将两个带版本号的安装包放到同一个 `dist/` 下。
+2. 执行 `python tools/prepare_release.py`。只上传 `dist/版本号/` 中的 `AI-YingXiang-Windows-x64-Setup.exe`、`AI-YingXiang-macOS-arm64.pkg` 和 `SHA256SUMS.txt`。文件名固定，版本由标签区分。
+3. 在对应提交创建 GitHub Release，标签使用 `v主版本.次版本.补丁号`。检查附件完整后再发布并设为 Latest。草稿、Pre-release、只推代码或单独创建标签均不会触发客户端更新。不要替换已公开的同版本文件。
+4. 逐一验证首页下载链接和 SHA-256。运行 `python main.py --check-updates` 检查当前版本连接。使用上一版本安装版验证发现、取消、再次下载、安装重启和个人数据保留。Windows 需用安装器创建的快捷方式，Mac 在个人「应用程序」中启动。
+
+安装包摘要来自 GitHub Release API，能发现文件损坏和下载内容不符。它无法替代发行商签名。发布者应保护仓库写入权限。
