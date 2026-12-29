@@ -33,7 +33,17 @@ python -m tools.check_turns /path/to/head-pose-face-detection-female.mp4 --start
 python -m tools.check_turns /path/to/head-pose-face-detection-female.mp4 --start 811 --count 9 --measure-expression
 ```
 
-两次使用同一张参考照。第一条关闭校正，第二条开启。程序在最终输出上重测眼睛和嘴部的开合比例，报告可测帧数、平均绝对误差和闭眼命中。复用运行时模型会有测量偏差。该命令适合快速排查，不能直接复现使用另一套裁剪、全画面测量和参考照的[对照报告](docs/expression-0.5.3.md)。另请人工逐帧检查眼尾、牙齿和嘴角。
+两次使用同一张参考照。第一条关闭校正，第二条开启。程序在最终输出上重测眼睛和嘴部的开合比例，报告可测帧数、平均绝对误差和闭眼命中。`mean absolute change error` 比较相邻帧的开合变化是否跟上原片，跳过停留、遮挡、等待确认和定位失败，不跨缺帧比较。复用运行时模型会有测量偏差。该命令适合快速排查，不能直接复现使用另一套裁剪、全画面测量和参考照的[对照报告](docs/expression-0.5.3.md)。另请人工逐帧检查眼尾、牙齿和嘴角。
+
+### 复测侧脸暗斑和停顿
+
+先运行下列模拟测试。额外使用真实模型时，按[局部对照记录](docs/profile-0.5.4.md)复查女片 1494–1515 帧的可见嘴角、男片 1475–1477 帧的远侧睫毛和 1483–1493 帧的远侧眉梢。两版固定相同原片、参考照、分辨率、模型和播放顺序。记录不能定位的帧以及相邻帧的变化，不能只挑出图成功的截图。
+
+```sh
+python -m unittest discover -s tests -p "test_profile_and_occlusion.py"
+python -m unittest discover -s tests -p "test_video_recovery.py"
+python -m unittest discover -s tests -p "test_glints.py"
+```
 
 ## 构建与反馈
 

@@ -9,6 +9,88 @@ def _smoothstep(x):
     return t * t * (3 - 2 * t)
 
 
+def _profile_corner(face, anchors):
+    """Relieve a dark pit at the visible end after the frontal correction fades."""
+    span = anchors[1, 0] - anchors[0, 0]
+    shift = anchors[2, 0] - anchors[:2, 0].mean()
+    strength = float(_smoothstep((32 - span) / 12) * _smoothstep((abs(shift) - 8) / 6))
+    width = anchors[4, 0] - anchors[3, 0]
+    if not strength or width < 6:
+        return face
+    sign = 1 if shift > 0 else -1
+    x, y = anchors[3 if sign == 1 else 4]
+    if not (38 <= x <= 90 and 80 <= y <= 103):
+        return face
+    scale = len(face) // 128
+    cx, cy = round(x), round(y)
+    box = np.s_[(cy - 9)*scale:(cy + 9)*scale, (cx - 12)*scale:(cx + 12)*scale]
+    patch = face[box]
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    u = ((np.arange(gray.shape[1], dtype=np.float32) + 0.5) / scale + (cx - x) - 12.5) * sign
+    v = (np.arange(gray.shape[0], dtype=np.float32)[:, None] + 0.5) / scale + (cy - y) - 9.5
+    # Use the skin just behind the generated corner. Keep the far corner,
+    # highlights and deep interior of the mouth unchanged.
+    skin = max(1., gray[(u < -2) & (u > -9) & (abs(v) < 5)].mean())
+    radius = min(7.8, float(width) * 0.57)
+    mask = _smoothstep((u + 3.5) / 4.5) * _smoothstep((radius - u) / 4.1)
+    mask = mask * _smoothstep((5.8 - abs(v)) / 3.5) * _smoothstep((gray / skin - 0.23) / 0.25)
+    lift = mask * np.clip((skin - gray - 12) * 0.48, 0, 19) * strength
+    if lift.max() < 0.5:
+        return face
+    result = face.copy()
+    result[box] = cv2.add(patch, cv2.cvtColor(lift.astype(np.float32), cv2.COLOR_GRAY2BGR), dtype=cv2.CV_8U)
+    return result
+
+
+def _far_eye(face, crop, anchors):
+    """Attenuate short duplicate lashes and an isolated far brow on the silhouette."""
+    span = anchors[1, 0] - anchors[0, 0]
+    shift = anchors[2, 0] - anchors[:2, 0].mean()
+    if abs(shift) <= 8 or span >= 34:
+        return face
+    side = -1 if shift > 0 else 1
+    x, y = anchors[int(shift > 0)]
+    x = x if side == 1 else 127 - x
+    left, top = round(x) - 20, round(y) - 19
+    if not (0 <= left <= 99 and 0 <= top <= 99):
+        return face
+    # Measure only a contiguous flat exterior. If the background is busy
+    # or we cannot see the boundary, leave the generated features alone.
+    live = crop[:, ::side][top:top + 29, left:left + 29].astype(np.float32)
+    delta = np.max(np.abs(live - live[:, :8].mean(axis=1, keepdims=True)), axis=2)
+    edge = _smoothstep((21 - np.maximum.accumulate(delta, axis=1)) / 13).sum(axis=1, keepdims=True)
+    region = _smoothstep((edge - 9) / 3) * _smoothstep((24 - edge) / 3)
+    if region.max() < 0.02:
+        return face
+    u = np.arange(29, dtype=np.float32) + (left - x)
+    v = np.arange(29, dtype=np.float32)[:, None] + (top - y)
+    inward = np.arange(29, dtype=np.float32) - edge
+    support = region * _smoothstep((u + 12) / 4) * _smoothstep((3.2 - u) / 2.6)
+    brow = _smoothstep((18 - span) / 5) * _smoothstep((abs(shift) - 11) / 4)
+    brow = brow * support * _smoothstep((7 - abs(v + 11)) / 3)
+    brow *= _smoothstep((4.7 - inward) / 3.2) * _smoothstep((inward + 1.2) / 1.2)
+    lash = _smoothstep((span - 15) / 6) * _smoothstep((34 - span) / 5) * _smoothstep((abs(shift) - 8) / 4)
+    lash = lash * support * _smoothstep((v + 1.4) / 2) * _smoothstep((5.8 - v) / 2)
+    lash *= _smoothstep((4.6 - inward) / 3) * _smoothstep((inward + 3) / 2)
+    scale = len(face) // 128
+    box = np.s_[top*scale:(top + 29)*scale, left*scale:(left + 29)*scale]
+    patch = face[:, ::side][box]
+    result = face
+    for mask, height in ((brow, 8), (lash, 4)):
+        if mask.max() < 0.02:
+            continue
+        kernel = np.ones(((height * scale) | 1, 1), np.uint8)
+        base = cv2.morphologyEx(patch, cv2.MORPH_CLOSE, kernel)
+        base = cv2.GaussianBlur(base, (0, 0), scale * 0.54)
+        power = cv2.resize(mask.astype(np.float32), patch.shape[1::-1])
+        lift = np.clip(cv2.subtract(base, patch, dtype=cv2.CV_32F), 0, 49)
+        if result is face:
+            result = face.copy()
+        target = result[:, ::side][box]
+        target[:] = cv2.add(target, lift * (power * 0.84)[:, :, None], dtype=cv2.CV_8U)
+    return result
+
+
 def _profile_lip(face, crop, anchors):
     """Reduce bright gaps at the silhouette of a visibly closed profile lip.
 

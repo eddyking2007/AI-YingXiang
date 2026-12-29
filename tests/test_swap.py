@@ -12,7 +12,7 @@ import numpy as np
 
 from tools.self_check import _portrait
 from studio.swap import SwapEngine, _ARC, _align, _choose_provider, _landmarks, _soft_alpha
-from studio.swap import _grain, _match_light, _composite
+from studio.swap import _grain, _match_light, _composite, _reference_gain
 
 
 class SwapTests(unittest.TestCase):
@@ -25,6 +25,31 @@ class SwapTests(unittest.TestCase):
         self.engine._latent = np.full((1, 512), 0.1, np.float32)
         self.engine._swapper = Mock()
         self.engine._locate = Mock(return_value=_ARC + [8, 0])
+
+    def test_reference_stays_normalized_and_gain_does_not_accumulate(self):
+        self.engine._recognizer = Mock()
+        self.engine._recognizer.get_inputs.return_value = [SimpleNamespace(name="photo")]
+        self.engine._projection = np.eye(512, dtype=np.float32)
+        vector = np.arange(512, dtype=np.float32)[None]
+        for factor in (1, 10, 1):
+            self.engine._recognizer.run.return_value = [factor * vector]
+            self.engine.set_source(self.img)
+            expected = vector / np.linalg.norm(vector)
+            np.testing.assert_allclose(self.engine._latent, expected, atol=1e-6)
+
+    def test_profile_gain_is_symmetric_bounded_and_continuous(self):
+        for sign in (1, -1):
+            anchors = _ARC.copy()
+            gains = []
+            for span in range(36, 8, -1):
+                anchors[0, 0], anchors[1, 0] = 64 - span / 2, 64 + span / 2
+                anchors[2, 0] = 64
+                self.assertEqual(_reference_gain(anchors), 1)
+                anchors[2, 0] += 16 * sign
+                gains.append(_reference_gain(anchors))
+            self.assertAlmostEqual(gains[-1], 1.25)
+            self.assertTrue(np.all(np.diff(gains) >= 0))
+            self.assertLess(max(np.diff(gains)), 0.026)
 
     def test_no_missing_model_is_silently_ignored(self):
         with TemporaryDirectory() as root:
@@ -172,10 +197,24 @@ class SwapTests(unittest.TestCase):
     def test_measurement_cannot_override_invalid_swap(self):
         self.engine._mesh = Mock()
         self.engine._swapper.run.return_value = [np.full((1, 3, 128, 128), np.nan)]
-        with patch("studio.swap.expression.retarget") as render:
+        with patch("studio.swap.expression.measure", return_value=None), patch("studio.swap.expression.retarget") as render:
             self.assertIsNone(self.engine.process(self.img))
             self.assertIsNone(self.engine._registration)
             render.assert_not_called()
+
+    @patch("studio.swap.expression.measure", return_value=np.zeros((478, 2), np.float32))
+    @patch("studio.swap.expression.speech_input")
+    def test_generator_echoing_modified_or_original_input_stays_hidden(self, prepare, measure):
+        self.engine._mesh = Mock()
+        altered = self.img.copy()
+        altered[85:100, 54:76] = 96
+        prepare.return_value = altered
+        for echo in (altered, self.img):
+            with self.subTest(conditioned=echo is altered):
+                self.engine._swapper.run.return_value = [cv2.dnn.blobFromImage(echo, 1/255, swapRB=True)]
+                self.assertIsNone(self.engine.process(self.img))
+                self.assertIn("未成功替换", self.engine.status)
+                self.assertIsNone(self.engine._registration)
 
     def test_failures_never_pass_an_original_frame(self):
         self.engine._swapper.run.side_effect = [

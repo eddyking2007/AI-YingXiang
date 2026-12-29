@@ -108,6 +108,41 @@ class MeasurementTests(TestCase):
 
 
 class ExpressionTests(TestCase):
+    def test_speech_conditioning_only_widens_the_small_dull_opening(self):
+        crop = generated(1, mouth=4)
+        backup = crop.copy()
+        points = mesh(mouth=4)
+        tone = expr.oral_profile(crop, points)
+        result = expr.speech_input(crop, points, ANCHORS, tone)
+        self.assertGreater(np.count_nonzero(result[:, 64, 1] < 90),
+                           np.count_nonzero(crop[:, 64, 1] < 90))
+        np.testing.assert_array_equal(crop, backup)
+        self.assertFalse(np.shares_memory(crop, result))
+        np.testing.assert_array_equal(result[:75], crop[:75])
+        np.testing.assert_array_equal(result[110:], crop[110:])
+        np.testing.assert_array_equal(result[:, :44], crop[:, :44])
+        np.testing.assert_array_equal(result[:, 84:], crop[:, 84:])
+
+    def test_no_speech_conditioning_on_closure_enamel_or_unreliable_mesh(self):
+        crop = generated(1, mouth=4)
+        low = (0.42, 0.35)
+        shifted = ANCHORS.copy()
+        shifted[2, 0] += 17
+        for points, anchors, tone in (
+            (None, ANCHORS, low), (mesh(mouth=0), ANCHORS, low),
+            (mesh(mouth=14), ANCHORS, low), (mesh(mouth=4), ANCHORS, NEUTRAL),
+            (mesh(mouth=4), shifted, low), (mesh(mouth=4) + 15, ANCHORS, low),
+        ):
+            self.assertIs(expr.speech_input(crop, points, anchors, tone), crop)
+
+    def test_small_opening_fades_out_with_pose_and_does_not_stretch_a_smile(self):
+        low = (0.42, 0.35)
+        changes = [expr._ratio(.135, .072, True, w, low) for w in (0, .25, .5, .75, 1)]
+        self.assertTrue(np.all(np.diff(changes) > 0))
+        self.assertLessEqual(expr._ratio(.15, .01, True, 1, low), 4.9)
+        self.assertEqual(expr._ratio(.41, .41, True, 1, low), 1)
+        self.assertEqual(expr._ratio(.15, .15, True, 1, NEUTRAL), 1)
+
     def test_ratio_distinguishes_a_shadow_from_slightly_parted_lips(self):
         dark = (0.4, 0.3)
         bright_ratio = expr._ratio(4 / 32, 2 / 32, True, 1, NEUTRAL)

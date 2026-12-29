@@ -1,4 +1,5 @@
 """Drive the real capture, swap and output threads with numbered, synthetic frames."""
+from contextlib import contextmanager
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Event
@@ -184,6 +185,104 @@ class VideoRecoveryTests(TestCase):
         self.cam.feed.put(11)
         wait_for(lambda: 111 in self.sent)
         self.assertTrue(all(v in (CARD, 111) for v in self.sent))
+
+    def test_switching_output_during_a_miss_clears_both_displays(self):
+        self.start(10, share=False)
+        wait_for(lambda: self.video.last is not None)
+        for unmuting in (False, True):
+            if unmuting:
+                self.video.hold.set()
+                wait_for(lambda: self.video.last is self.video.waiting)
+                self.cam.feed.put(10)
+                wait_for(lambda: self.video.last[-1, -1, 0] == 110)
+            self.cam.feed.put(1)
+            wait_for(lambda: self.statuses[-1] == "正在重新定位…")
+            if unmuting:
+                self.video.hold.clear()
+            else:
+                self.video.sharing.set()
+            offset = len(self.sent)
+            wait_for(lambda: len(self.sent) >= offset + 3)
+            self.assertIs(self.video.last, self.video.waiting)
+            self.assertTrue(all(v == CARD for v in self.sent[offset:]))
+            self.cam.feed.put(11)
+            wait_for(lambda: self.statuses[-1] == "正在重新确认人脸…")
+            self.cam.feed.put(12)
+            wait_for(lambda: self.sent[-1] == 112)
+        self.assertNotIn(111, self.sent)
+
+    @contextmanager
+    def blocked_writer(self, token=110):
+        busy, resume = Event(), Event()
+        send = self.send
+
+        def pause(frame):
+            send(frame)
+            if self.sent[-1] == token and not busy.is_set():
+                busy.set()
+                resume.wait(2)
+
+        self.send = pause
+        self.start(10)
+        try:
+            self.assertTrue(busy.wait(1))
+            yield
+        finally:
+            resume.set()
+
+    def test_multiface_result_preempts_queued_single_while_writer_is_busy(self):
+        with self.blocked_writer():
+            self.cam.feed.put(11)
+            wait_for(lambda: 11 in self.engine.inputs)
+            self.cam.feed.put(2)
+            wait_for(lambda: 2 in self.engine.inputs)
+        wait_for(lambda: self.sent[-1] == CARD)
+        self.assertNotIn(111, self.sent)
+        self.assertIs(self.video.last, self.video.waiting)
+        self.cam.feed.put(12)
+        wait_for(lambda: self.statuses[-1] == "正在重新确认人脸…")
+        self.cam.feed.put(13)
+        wait_for(lambda: self.sent[-1] == 113)
+        self.assertNotIn(112, self.sent)
+
+    def test_slow_device_open_does_not_replay_a_startup_frame(self):
+        with self.blocked_writer(CARD):
+            wait_for(lambda: 10 in self.engine.inputs)
+            time.sleep(0.20)
+        wait_for(lambda: len(self.sent) >= 2)
+        self.assertTrue(all(value == CARD for value in self.sent))
+        self.cam.feed.put(11)
+        wait_for(lambda: self.statuses[-1] == "正在重新确认人脸…")
+        self.cam.feed.put(12)
+        wait_for(lambda: self.sent[-1] == 112)
+        self.assertNotIn(111, self.sent)
+
+    def test_stalled_output_discards_all_results_captured_during_the_write(self):
+        with self.blocked_writer():
+            self.cam.feed.put(11)
+            wait_for(lambda: 11 in self.engine.inputs)
+            time.sleep(0.20)
+            self.cam.feed.put(12)
+            wait_for(lambda: 12 in self.engine.inputs)
+        wait_for(lambda: self.sent[-1] == CARD)
+        self.assertIs(self.video.last, self.video.waiting)
+        self.cam.feed.put(13)
+        wait_for(lambda: self.statuses[-1] == "正在重新确认人脸…")
+        self.cam.feed.put(14)
+        wait_for(lambda: self.sent[-1] == 114)
+        self.assertTrue(all(value in (CARD, 110, 114) for value in self.sent))
+
+    def test_repeated_late_results_explain_the_cover_then_recover(self):
+        self.enterContext(patch("studio.video._RENDER_GAP", 0.12))
+        self.cam.auto = 6
+        self.start(6)
+        wait_for(lambda: len(self.engine.inputs) >= 3)
+        self.assertTrue(any("处理过慢" in msg for msg in self.statuses))
+        self.assertTrue(all(v == CARD for v in self.sent))
+        self.cam.auto = 12
+        wait_for(lambda: 112 in self.sent)
+        self.assertNotIn(106, self.sent)
+        self.assertFalse(self.errors)
 
     def test_slow_inference_keeps_obs_fed_without_misreporting_camera_loss(self):
         self.cam.auto = 6

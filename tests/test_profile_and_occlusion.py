@@ -191,7 +191,74 @@ class LipTests(TestCase):
         self.assertIs(_profile_lip(self.face, self.crop, _ARC + [8, 0]), self.face)
 
 
+class ProfileDetailTests(TestCase):
+    def test_only_the_visible_corner_lifts_without_exposing_the_cavity(self):
+        from studio.profile_render import _profile_corner
+        points = np.float32([[52, 51], [69, 50], [77, 72], [54, 93], [68, 93]])
+        face = np.full((128, 128, 3), 135, np.uint8)
+        face[91:95, 55:59] = 75
+        face[93:95, 58:67] = 15
+        face[91:93, 59:66] = 207
+        face[91:95, 67:70] = 75
+        for scale in (1, 4):
+            for mirror in (False, True):
+                p = points if not mirror else points[[1, 0, 2, 4, 3]] * [-1, 1] + [127, 0]
+                f = cv2.resize(face, (128*scale, 128*scale), interpolation=cv2.INTER_NEAREST)
+                if mirror:
+                    f = cv2.flip(f, 1)
+                saved = f.copy()
+                out = _profile_corner(f, p)
+                np.testing.assert_array_equal(saved, f)
+                if mirror:
+                    out = cv2.flip(out, 1)
+                reduced = cv2.resize(out, (128, 128), interpolation=cv2.INTER_AREA)
+                self.assertTrue(85 <= reduced[92, 57, 0] <= 94)
+                np.testing.assert_array_equal(reduced[:, 59:], face[:, 59:])
+                np.testing.assert_array_equal(reduced[:90], face[:90])
+                self.assertIs(_profile_corner(f, _ARC + [8, 0]), f)
+
+    def test_far_brow_and_lash_only_on_a_verified_silhouette(self):
+        from studio.profile_render import _far_eye
+        for span, line, x in ((12, 39, 70), (25, 53, 70)):
+            pts = np.float32([[67-span, 52], [67, 52], [79, 72], [53, 92], [68, 93]])
+            crop = np.full((128, 128, 3), 126, np.uint8)
+            crop[:, 72:] = 195
+            image = crop.copy()
+            image[line:line+2, x-1:x+2] = 54
+            image[41:45, 37:59] = 50
+            image[49:56, 37:59] = 41
+            for scale in (1, 4):
+                face = cv2.resize(image, (128*scale,)*2, interpolation=cv2.INTER_NEAREST)
+                original = face.copy()
+                out = _far_eye(face, crop, pts)
+                self.assertGreater(out[line*scale, x*scale, 0], 60)
+                np.testing.assert_array_equal(face, original)
+                np.testing.assert_array_equal(out[:, :60*scale], face[:, :60*scale])
+                np.testing.assert_array_equal(out[64*scale:], face[64*scale:])
+                mirrored = pts[[1, 0, 2, 4, 3]] * [-1, 1] + [127, 0]
+                other = _far_eye(cv2.flip(face, 1), cv2.flip(crop, 1), mirrored)
+                np.testing.assert_allclose(cv2.flip(other, 1), out, atol=1)
+                for live in (np.full_like(crop, 161), np.random.default_rng(12).integers(
+                        0, 256, crop.shape, dtype=np.uint8)):
+                    np.testing.assert_array_equal(_far_eye(face, live, pts), face)
+                self.assertIs(_far_eye(face, crop, _ARC + [8, 0]), face)
+
+
 class ReplayTests(TestCase):
+    def test_motion_errors_exclude_gaps_unmeasured_frames_and_held_output(self):
+        from tools.check_turns import motion_errors
+        a = [0.35, 0.05, 0.31, 0.06]
+        b = [0.32, 0.20, 0.30, 0.18]
+        c = [0.32, 0.20, 0.28, 0.21]
+        self.assertEqual(motion_errors(["new", "new"], [a, b]), dict(pairs=1, eye=0.02, mouth=0.03))
+        self.assertEqual(motion_errors(["new", "new"], [a, c]), dict(pairs=1, eye=0, mouth=0))
+        for state in ("hold", "cover", "confirm", "new"):
+            rows = [a, None, b] if state == "new" else [a, b]
+            self.assertEqual(motion_errors(["new", state, "new"], rows),
+                             dict(pairs=0, eye=None, mouth=None))
+        with self.assertRaises(ValueError):
+            motion_errors(["new"], [])
+
     def test_new_model_frames_and_visible_card_transitions_are_distinct(self):
         from tools.check_turns import summarize
         self.assertEqual(

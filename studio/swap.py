@@ -23,10 +23,11 @@ import numpy as np
 import onnxruntime as ort
 
 from . import expression, mesh_model
+from .glints import remove_glints
 from .motion import Registration, side_view
 from .occlusion import draw_foreground, foreground
 from .profile import ProfileCheck
-from .profile_render import _profile_edge, _profile_lip, _smoothstep
+from .profile_render import _far_eye, _profile_corner, _profile_edge, _profile_lip, _smoothstep
 from .profile_model import profile_path
 
 _LOG = logging.getLogger(__name__)
@@ -118,6 +119,15 @@ def _normalized(row: np.ndarray) -> np.ndarray:
     if not np.isfinite(magnitude) or magnitude < 1e-8:
         raise ValueError("未能提取有效人脸特征，请换一张清晰正面照")
     return row / magnitude
+
+
+def _reference_gain(anchors):
+    # Blend continuously toward stronger conditioning as the far eye
+    # disappears. Require both foreshortening and a displaced nose.
+    width = anchors[1, 0] - anchors[0, 0]
+    shift = abs(anchors[2, 0] - anchors[:2, 0].mean())
+    profile = _smoothstep((31 - width) / 15) * _smoothstep((shift - 8) / 7)
+    return float(1 + 0.25 * profile)
 
 
 def _align(frame: np.ndarray, points: np.ndarray, size: int):
@@ -694,8 +704,7 @@ class SwapEngine:
         return fused, crop, matrix
 
     def _measure_expression(self, crop):
-        # The two independent CPU measurements may overlap the accelerator
-        # on this frame only. No future is reused for a later camera frame.
+        # Overlap generated-face measurement with restoration of this frame.
         if getattr(self, "_workers", None) is not None:
             return self._workers.submit(expression.measure, self._mesh, crop)
         done = Future()
@@ -723,20 +732,28 @@ class SwapEngine:
             obstruction = foreground(crop, _soft_alpha())
             anchors = points @ matrix[:, :2].T + matrix[:, 2]
             live = generated = residual = None
+            model_input = crop
             if (getattr(self, "_mesh", None) is not None and obstruction is None
                     and expression.visibility(anchors)):
-                live = self._measure_expression(crop)
-            data = cv2.dnn.blobFromImage(crop, 1 / 255, swapRB=True)
+                try:
+                    live = expression.measure(self._mesh, crop)
+                    tone = expression.oral_profile(crop, live)
+                    model_input = expression.speech_input(crop, live, anchors, tone)
+                except Exception:
+                    _LOG.warning("表情测量已停用，继续使用基础融合", exc_info=True)
+                    self._mesh = live = None
+            data = cv2.dnn.blobFromImage(model_input, 1 / 255, swapRB=True)
             inputs = {
                 self._image.name: data.astype(_input_type(self._image), copy=False),
-                self._identity.name: self._latent,
+                self._identity.name: self._latent * _reference_gain(anchors),
             }
             output = self._swapper.run(None, inputs)[0]
             if output.shape != (1, 3, 128, 128) or not np.isfinite(output).all():
                 raise ValueError("换脸模型输出异常")
             rgb = np.clip(output[0].transpose(1, 2, 0) * 255, 0, 255).astype(np.uint8)
             face = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-            if cv2.norm(face, crop, cv2.NORM_INF) <= 1:
+            if (cv2.norm(face, crop, cv2.NORM_INF) <= 1 or
+                    (model_input is not crop and cv2.norm(face, model_input, cv2.NORM_INF) <= 1)):
                 raise ValueError("人脸未成功替换，已暂停输出")
             face, mask = _match_light(face, crop)
             face = _balance_lower_face(face)
@@ -753,17 +770,20 @@ class SwapEngine:
             face = _correct_corners(face, anchors[3:])
             if generated is not None:
                 try:
-                    landmarks = live.result()
-                    tone = expression.oral_profile(crop, landmarks)
+                    landmarks = generated.result()
+                    face = remove_glints(face, landmarks, anchors)
                     history = previous.residual if previous and previous.current(frame_bgr.shape) else None
                     face, residual = expression.retarget(
-                        face, landmarks, generated.result(), anchors, tone, history
+                        face, live, landmarks, anchors, tone, history
                     )
                 except Exception:
                     _LOG.warning("表情校正已停用，继续使用基础融合", exc_info=True)
                     self._mesh = None
             face = _profile_lip(face, crop, anchors)
             face = _profile_edge(face, crop, anchors)
+            if obstruction is None:
+                face = _far_eye(face, crop, anchors)
+                face = _profile_corner(face, anchors)
             if obstruction is not None:
                 face = draw_foreground(face, obstruction)
             result = _composite(frame_bgr, face, matrix, mask)

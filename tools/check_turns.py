@@ -25,6 +25,28 @@ def summarize(states):
                 confirming=counts["confirm"], longest_gap=max(runs, default=0), switches=changes)
 
 
+def motion_errors(states, observations):
+    """Compare aperture changes only on consecutive, measurable new frames."""
+    if states.count("new") != len(observations):
+        raise ValueError("测量条数和新画面数量不符")
+    measured = iter(observations)
+    previous = None
+    changes = []
+    for state in states:
+        values = next(measured) if state == "new" else None
+        if values is None:
+            previous = None
+            continue
+        error = np.subtract(values[2:], values[:2])
+        if previous is not None:
+            changes.append(abs(error - previous))
+        previous = error
+    if not changes:
+        return dict(pairs=0, eye=None, mouth=None)
+    eye, mouth = np.mean(changes, axis=0)
+    return dict(pairs=len(changes), eye=round(float(eye), 5), mouth=round(float(mouth), 5))
+
+
 def apertures(engine, mesh, original, output):
     """Measure final rendered pixels, excluding held, obstructed or unmeasurable frames."""
     if engine._registration is None:
@@ -114,12 +136,10 @@ def main():
     elif engine._profile is None:
         parser.error("未加载侧脸复核模型，请先运行 python -m studio.profile_model")
     engine.set_source(read_image(args.source) if args.source else _portrait(1))
-    pairs = []
+    measurements = []
 
     def observe(frame, result):
-        values = apertures(engine, mesh, frame, result)
-        if values is not None:
-            pairs.append(values)
+        measurements.append(apertures(engine, mesh, frame, result))
 
     states, failures, ms = replay(engine, args.clip, args.start, args.count, args.fps, args.mirror,
                                  observe=observe if args.measure_expression else None)
@@ -129,7 +149,9 @@ def main():
     print("new +, hold =, confirming ?, cover -")
     print("".join(dict(new="+", hold="=", confirm="?", cover="-")[x] for x in states))
     if args.measure_expression:
+        pairs = [v for v in measurements if v is not None]
         print("paired", len(pairs), "of", args.count)
+        print("mean absolute change error", motion_errors(states, measurements))
         if not pairs or (not args.without_expression and engine._mesh is None):
             return 1
         eye, mouth, out_eye, out_mouth = np.asarray(pairs).T

@@ -100,6 +100,7 @@ def virtual_device(size):
 # These bounds have separate meanings. A slow but responsive swapper should
 # not be treated as a detector miss. The virtual camera runs at its own rate.
 _FRAME_PERIOD = 1 / 25
+_HOLD_PERIOD = 0.18
 _CAMERA_GAP = 0.45
 _CAMERA_TIMEOUT = 3.0
 _RENDER_GAP = 1.25
@@ -172,6 +173,13 @@ class _Renderer:
         self.thread.start()
 
     def _put(self, result):
+        # A known hard failure (e.g. multiple people) takes precedence over
+        # an unsent good frame when the virtual camera write is still busy.
+        if isinstance(result, Exception) or (result.rendered is None and not result.miss):
+            try:
+                self.ready.get_nowait()
+            except Empty:
+                pass
         while not self.stop.is_set():
             try:
                 self.ready.put(result, timeout=_FRAME_PERIOD)
@@ -263,7 +271,7 @@ class FrameGuard:
             self.recovering = False
             self.confirm_until = 0.0
             self.previous = rendered
-            self.valid_until = now + 0.18
+            self.valid_until = now + _HOLD_PERIOD
             return rendered, "正在换脸"
         self.confirm_until = 0.0
         if tracking_miss and self.previous is not None and now < self.valid_until:
@@ -324,6 +332,7 @@ class VideoSession(QThread):
 
     def _close_device(self, dev):
         if dev is not None:
+            self.last = self.waiting
             try:
                 dev.send(self.waiting)
             except Exception:
@@ -352,15 +361,17 @@ class VideoSession(QThread):
                 renderer = _Renderer(camera, engine, self.size)
             guard = FrameGuard(self.waiting)
             samples, then, elapsed = 0, time.monotonic(), 0.0
-            next_send = last_result = then
+            next_send = last_result = last_poll = then
             route, accept_after = None, 0.0
             route_ready = True
+            slow = False
             out, text = self.waiting, ""
             prev = ""
             while not self.cancel.is_set():
                 if self.sharing.is_set() and device is None:
                     try:
                         device = self._virtual(self.size)
+                        self.last = self.waiting
                         device.send(self.waiting)
                         self.output.emit(True, "OBS Virtual Camera")
                     except Exception as e:
@@ -380,7 +391,18 @@ class VideoSession(QThread):
                     accept_after = time.monotonic()
                     route_ready = False
                     guard.switch_route(new_route)
+                    # switch_route clears the hold deadline. Clear the displayed
+                    # frame too, even when the next inference has not returned.
+                    out, text = self.waiting, "正在等待新画面…"
+                    self.last = out
                 route = new_route
+                resumed = time.monotonic()
+                if not calibration and resumed - last_poll >= _HOLD_PERIOD:
+                    # Opening, writing or closing the device stalled the loop.
+                    # Do not replay queued or in-flight results from the stall.
+                    accept_after, route_ready = resumed, False
+                    out, text = guard.select(None, False, "输出停顿，正在等待新画面", resumed, route)
+                    self.last = out
                 wake_at = min(next_send, guard.valid_until) if guard.holding else next_send
                 delay = max(0.0, wake_at - time.monotonic())
                 previously_live = out is not self.waiting
@@ -397,22 +419,28 @@ class VideoSession(QThread):
                         raise RuntimeError("视频处理超时。请改用均衡画质或重新启动预览。")
                     if result is not None:
                         last_result = now
+                        slow = result.elapsed > _RENDER_GAP or (
+                            result.captured >= accept_after and now - result.captured > _RENDER_GAP
+                        )
                         self.capture_size = result.size
                         if result.backend != self._last_backend:
                             self.backend.emit(result.backend)
                             self._last_backend = result.backend
                         elapsed += result.elapsed
                         samples += 1
-                    if gap >= _CAMERA_GAP or now - last_result >= _RENDER_GAP:
-                        reason = "正在等待摄像头恢复" if gap >= _CAMERA_GAP else "正在等待视频处理恢复"
+                    if gap >= _CAMERA_GAP or slow or now - last_result >= _RENDER_GAP:
+                        if gap >= _CAMERA_GAP:
+                            reason = "正在等待摄像头恢复"
+                        elif slow:
+                            reason = "视频处理过慢，请切换到均衡画质"
+                        else:
+                            reason = "正在等待视频处理恢复"
                         out, text = guard.select(None, False, reason, now, route)
-                        accept_after = now
+                        if gap >= _CAMERA_GAP or not slow:
+                            accept_after = now
                     elif result is not None and result.captured >= accept_after:
                         route_ready = True
-                        if now - result.captured > _RENDER_GAP:
-                            out, text = guard.select(None, False, "视频处理过慢，请切换到均衡画质", now, route)
-                        else:
-                            out, text = guard.select(result.rendered, result.miss, result.reason, now, route)
+                        out, text = guard.select(result.rendered, result.miss, result.reason, now, route)
                     elif guard.expired(now):
                         out, text = guard.select(None, False, "正在重新定位", now, route)
                     if now - then >= 1:
@@ -425,7 +453,7 @@ class VideoSession(QThread):
                     prev = text
                 if text:
                     self.last = out
-                now = time.monotonic()
+                now = last_poll = time.monotonic()
                 if now < next_send and not (previously_live and out is self.waiting):
                     continue
                 # Keep OBS fed even when the model runs below 25 FPS. Do not

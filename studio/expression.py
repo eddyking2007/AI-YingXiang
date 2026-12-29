@@ -79,12 +79,52 @@ def oral_profile(crop, live):
     return tuple(map(float, bands / light))
 
 
+def _speech_strength(gap, tone):
+    # Avoid enhancing a closed lip seam, a broad smile or bright enamel.
+    return float(ease((gap - 0.026) / 0.066) * ease((0.244 - gap) / 0.105)
+                 * ease((0.70 - min(tone)) / 0.14))
+
+
+def speech_input(crop, live, anchors, tone):
+    """Make a faint moving gap legible to the 128px generator only.
+
+    The untouched crop still drives registration, light matching and masking.
+    Work along the lip normal, tapering displacement before the patch edges.
+    """
+    geometry = _geometry(live, anchors) if live is not None else None
+    if geometry is None:
+        return crop
+    strength = _speech_strength(geometry[0][2], tone) * visibility(anchors)
+    if not strength:
+        return crop
+    center = (live[13] + live[14]) * 0.5
+    span = live[291] - live[61]
+    width = np.linalg.norm(span)
+    right = span / width
+    down = np.array([-right[1], right[0]], np.float32)
+    x, y = _grid(48, 72, 1)
+    dx, dy = x + (28 - center[0]), y + (68 - center[1])
+    across = dx * right[0] + dy * right[1]
+    pos = dx * down[0] + dy * down[1]
+    mask = ease((0.59 - abs(across) / width) / 0.28)
+    mask *= ease(np.minimum(np.minimum(x, 71 - x), np.minimum(y, 47 - y)) / 4)
+    delta = -pos * (1 - 1 / (1 + 0.48 * strength)) * mask * ease((0.57 - abs(pos) / width) / 0.37)
+    patch = cv2.remap(crop, x + 28 + delta * down[0], y + 68 + delta * down[1], cv2.INTER_CUBIC)
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    fine = gray - cv2.GaussianBlur(gray, (11, 11), 2.2)
+    lift = np.clip(fine * 1.4, -20, 35) + np.clip(95 - gray, 0, 45) * 0.48
+    lift *= strength * 0.9 * mask * ease((0.40 - abs(pos) / width) / 0.24)
+    result = crop.copy()
+    result[68:116, 28:100] = cv2.add(patch, cv2.cvtColor(lift, cv2.COLOR_GRAY2BGR), dtype=cv2.CV_8U)
+    return result
+
+
 def _ratio(live, generated, mouth, weight, tone):
     if not (-0.05 <= live <= 0.65 and 0.005 < generated <= 0.65):
         return 1.0
     if mouth:
-        # Leave matched lips alone. Do not try to invent a cavity in a
-        # fully sealed mouth or turn a speech transition into a hard cut.
+        # Do not invent a cavity in a fully sealed mouth or turn a
+        # speech transition into a hard cut.
         gain = ease((abs(live - generated) - 0.012) / 0.05)
         change = np.clip(live - generated, -0.13, 0.14) * gain
         # A near-uniform, lightly parted lip can be measured too wide.
@@ -92,6 +132,17 @@ def _ratio(live, generated, mouth, weight, tone):
         reliable = max(shadow, ease((live - 0.15) / 0.09))
         change *= 0.36 + 0.64 * reliable if change > 0 else 1
         ratio = np.clip(1 + change * 1.14 / generated, 0.32, 1.45 + 2.7 * reliable)
+        # A 128px estimate can include dark lip tissue in the gap. Allow
+        # a small measurement tolerance for faint enamel, not deep shadow.
+        faint = ease((0.78 - tone[0]) / 0.27)
+        tolerance = 0.022 * ease((tone[1] - 0.30) / 0.10) * ease((0.24 - live) / 0.07)
+        need = ease((live - generated + tolerance) / 0.04)
+        small = _speech_strength(live, tone) * (0.11 + 0.36 * faint)
+        # With visible teeth a large multiplier stretches the enamel.
+        # Limit the extra displacement and fade it out as the jaw opens.
+        medium = ease((live - 0.13) / 0.10) * ease((0.42 - live) / 0.14)
+        medium *= ease((0.78 - min(tone)) / 0.21)
+        ratio = min(4.2, ratio + need * (small * ratio + 0.19 * medium))
     else:
         # Eye shape belongs to the reference. Only restore lost closure.
         gain = ease((0.33 - live) / 0.14) * ease((generated - live - 0.017) / 0.056)
@@ -128,6 +179,9 @@ def _lip_light(patch, fraction, pos, upper, lower, scale, weight, tone):
     start = 0.25 * tooth + 0.36 * float(ease((tone[1] - 0.36) / 0.25))
     cavity = ease((row - start) / 0.25) * depth
     deficit = np.clip(gray + lift - 40, 0, 115)
+    # Preserve dim enamel when the lower band has similar luminance.
+    band = ease((tone[1] - 0.31) / 0.21) * ease((0.27 - (tone[0] - tone[1])) / 0.20)
+    cavity *= float(1 - 0.63 * band)
     shade = inside * cavity * deficit * 0.90
     adjustment -= shade[:, :, None]
     # A shadow over enamel needs to lose the blue/green tooth tint too.
