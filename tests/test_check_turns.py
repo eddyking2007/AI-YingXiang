@@ -187,6 +187,46 @@ def _mesh_output(index, aperture):
     return (points * 2 + 1).reshape(1, 1, 1, 1434), np.array([10.0])
 
 
+class CornerTests(TestCase):
+    def test_camera_grid_only_preserves_seam_and_follows_mirroring(self):
+        src = np.full((128, 128, 3), 130, np.uint8)
+        dst = src.copy()
+        # Same seam darkness at both corners, but a broad shadow at left.
+        src[93, 44:85] = 70
+        dst[91:96, 44:48] = 90
+        dst[93, 44:85] = 70
+        points = np.zeros((478, 2), np.float32)
+        points[61], points[291] = (48, 93), (80, 93)
+        anchors = np.float32([[47, 52], [79, 52], [70, 69], [50, 93], [76, 93]])
+        with (patch.object(turns, "_alignment", return_value=(anchors, src, np.eye(2, 3))),
+              patch.object(turns.expression, "measure", return_value=points) as measure):
+            self.assertEqual(turns.corner_shadows(None, None, src, dst), [[0, 0], [40, 0]])
+            measure.assert_called_once_with(None, src)
+            points[[61, 291], 0] = [47, 79]
+            self.assertEqual(turns.corner_shadows(None, None, src[:, ::-1], dst[:, ::-1]),
+                             [[0, 0], [0, 40]])
+            points[14, 1] = 4
+            self.assertIsNone(turns.corner_shadows(None, None, src, dst))
+            points[14, 1], points[61, 0] = 0, 1
+            self.assertIsNone(turns.corner_shadows(None, None, src, dst))
+
+    def test_reports_absolute_frame_and_skips_lost_or_held_samples(self):
+        def replay(*args, observe, returns):
+            for _ in range(5):
+                observe(None, None)
+            return ["new", "hold", "new", "new", "new", "new"], {}, [0, 0]
+
+        readings = [[[2, 4], [2, 6]], [[2, 4], [7, 8]], None, [[2, 4], [4, 4]], [[6, 5], [7, 8]]]
+        with (patch.object(turns, "SwapEngine"), patch.object(turns, "verify", return_value=True),
+              patch.object(turns, "_portrait"), patch.object(turns, "replay", side_effect=replay),
+              patch.object(turns, "corner_shadows", side_effect=readings),
+              redirect_stdout(StringIO()) as stdout):
+            self.assertEqual(turns.main([__file__, "--measure-corners", "--start", "50", "--count", "6"]), 0)
+        report = stdout.getvalue()
+        self.assertIn("画面左嘴角平均绝对误差 2.00，输出减原片最大值 5.00，第 52 帧", report)
+        self.assertIn("相邻 1 对画面右嘴角最大变化 3.00", report)
+
+
 class ChinTests(TestCase):
     def test_separates_shadow_from_bright_halo_and_ignores_a_dot(self):
         for width, level, expected in [(1, 0, (0, 0)), (11, 95, (15, 0)), (11, 131, (0, 21))]:

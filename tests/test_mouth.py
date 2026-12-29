@@ -42,6 +42,9 @@ class ChinLightTests(unittest.TestCase):
                 live[[91, 321]] = live[[321, 91]]
             old = _balance_lower_face(face)
             actual = _balance_lower_face(face, anchors, live)
+            rendered, geometry = _balance_lower_face(face, anchors, live, split=True)
+            np.testing.assert_array_equal(rendered, actual)
+            np.testing.assert_array_equal(geometry, old)
             x = 52 if mirror else 75
             # Reduce excessive cool lift, preserving the red channel.
             self.assertLessEqual(int(actual[100, x, 1]), int(old[100, x, 1]) - 4)
@@ -72,6 +75,12 @@ class ChinLightTests(unittest.TestCase):
             live = self.live.copy()
             live[321] = point
             np.testing.assert_array_equal(_balance_lower_face(face, self.anchors, live), expected)
+
+    def test_geometry_reuses_rendering_when_no_jaw_correction_is_needed(self):
+        face = self.scene()
+        rendered, geometry = _balance_lower_face(face, split=True)
+        self.assertIs(geometry, rendered)
+        np.testing.assert_array_equal(rendered, _balance_lower_face(face))
 
     def test_background_crossing_far_cheek_does_not_switch_off_shadow_relief(self):
         for mirror in (False, True):

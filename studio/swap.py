@@ -30,7 +30,7 @@ from .occlusion import ObscuredFace, draw_foreground, foreground
 from .profile import ProfileCheck, _reduce
 from .profile_render import (
     _far_eye, _lash_dot, _nose_motion, _profile_corner, _profile_edge, _profile_lip,
-    _photo_eye_colour, _profile_eye_colour,
+    _closed_wing, _photo_eye_colour, _profile_eye_colour,
     _photo_nose, _profile_shadow, _profile_tip, _profile_tone, _smoothstep,
 )
 from .profile_model import profile_path
@@ -183,7 +183,16 @@ def _steady_profile_gain(previous, crop, anchors, gain):
     # previous crop is used only to check motion, never to render the face.
     old = previous.rendered if previous.rendered is not None else previous.anchors
     span = max(anchors[1, 0] - anchors[0, 0], old[1, 0] - old[0, 0])
-    if span >= 15 or (old[2, 0] - old[:2, 0].mean()) * (anchors[2, 0] - anchors[:2, 0].mean()) <= 0:
+    if span >= 20 or (old[2, 0] - old[:2, 0].mean()) * (anchors[2, 0] - anchors[:2, 0].mean()) <= 0:
+        return gain
+    rigid = getattr(previous, "rigid", 0.)
+    step = abs(gain - prior)
+    # Near the end of the profile ramp a small eye-span error can push
+    # the gain past the ordinary smoothing band. Require consistent motion
+    # across the whole face and an almost unchanged nose before damping it.
+    pulse = rigid * _smoothstep((20 - span) / 2) * _smoothstep((min(gain, prior) - 1.30) / .03)
+    pulse *= _smoothstep((step - .012) / .011) * _smoothstep((.045 - step) / .015)
+    if span >= 15 and not pulse:
         return gain
     # Measure the bridge and nose between the lids and mouth. A blink or
     # a moving lip alone should not cause the identity to change.
@@ -193,10 +202,11 @@ def _steady_profile_gain(previous, crop, anchors, gain):
     stable = _smoothstep((15 - span) / 3) * _smoothstep((1.65 - change) / .8)
     # A detector-grid crossing can change the predicted nose offset
     # without a turn. Let the matched eyes, nose and mouth arbitrate.
-    rigid = getattr(previous, "rigid", 0.)
     tolerance = .12 + .06 * rigid
-    stable *= _smoothstep((tolerance - abs(gain - prior)) / .045)
-    return float(gain + (.84 + .10 * rigid) * stable * (prior - gain))
+    stable *= _smoothstep((tolerance - step) / .045)
+    pulse *= _smoothstep((.55 - change) / .28)
+    weight = max((.84 + .10 * rigid) * stable, .65 * pulse)
+    return float(gain + weight * (prior - gain))
 
 
 def _reference_input(latent, profile, gain):
@@ -440,7 +450,7 @@ def _chin_light(face, skin, left, right, mix, anchors, live):
     return skin + weight[:, :, None] * side * (inside - far), jaw
 
 
-def _balance_lower_face(face, anchors=None, live=None):
+def _balance_lower_face(face, anchors=None, live=None, *, split=False):
     """Soften dark grey stubble casts without borrowing the live mouth."""
     # Compare against lit and shadow cheeks of the *generated* face. Use
     # only broad colour statistics, never transfer texture across the lips.
@@ -463,13 +473,20 @@ def _balance_lower_face(face, anchors=None, live=None):
     # Red and green can collapse together under the bottom lip. Match
     # a fraction of the adjacent skin chroma without recolouring the lips.
     delta[:, :, 2] += np.clip((skin_red - red) * 0.52, 0, 13)
+    weight = (edge * shadow * skin_weight)[:, :, None]
+    geometry = None
     if jaw is not None:
+        # A colour-only change should not move the generated mesh or the
+        # next frame's expression residual. Keep the original light here.
+        if split and np.any(jaw):
+            geometry = face.copy()
+            geometry[72:112, 32:96] = cv2.add(region, delta * weight, dtype=cv2.CV_8U)
         # Attenuate the excess cool lift only. Never add light or pigment.
         delta[:, :, :2] *= 1 - jaw[:, :, None]
     result = face.copy()
-    result[72:112, 32:96] = cv2.add(
-        region, delta * (edge * shadow * skin_weight)[:, :, None], dtype=cv2.CV_8U
-    )
+    result[72:112, 32:96] = cv2.add(region, delta * weight, dtype=cv2.CV_8U)
+    if split:
+        return result, result if geometry is None else geometry
     return result
 
 
@@ -888,20 +905,42 @@ class SwapEngine:
         embedding = self._recognizer.run(None, {key: data})[0].reshape(1, 512)
         return _normalized(_normalized(embedding) @ self._projection)
 
+    def _photo_pair(self, photo, matrix):
+        crop = _sample(photo, matrix, 112)
+        straight = self._encode_photo(crop)
+        flipped = self._encode_photo(cv2.flip(crop, 1))
+        if (straight * flipped).sum() < .8:
+            return None
+        return _normalized(straight + flipped)
+
     def _encode_turns(self, photo, matrix):
-        """Sample both horizontal offsets once, on the selected photo only."""
+        """Build two directional descriptors once, before opening the camera."""
         views = {}
+        base = self._profile_latent
         for side in (-1, 1):
             shifted = matrix.copy()
             shifted[0, 2] += 8 * side
-            crop = _sample(photo, shifted, 112)
-            straight = self._encode_photo(crop)
-            flipped = self._encode_photo(cv2.flip(crop, 1))
-            if (straight * flipped).sum() < .8:
+            view = self._photo_pair(photo, shifted)
+            if view is not None and (view * base).sum() >= .86:
+                views[side] = _normalized(.75 * view + .25 * base)
+
+        # With the head turned, horizontal distances shorten. Sample the
+        # original photo at a second aspect ratio about the 112px crop centre.
+        # Combine features only, never stretch the video or blend old frames.
+        for side, view in views.items():
+            narrow = matrix.copy()
+            narrow[0] *= .92
+            narrow[0, 2] += 55.5 * .08 + 10 * side
+            try:
+                extra = self._photo_pair(photo, narrow)
+            except Exception:
+                _LOG.warning("额外侧脸取样失败，继续使用已验证的照片特征", exc_info=True)
                 continue
-            view = _normalized(straight + flipped)
-            if (view * self._profile_latent).sum() >= .86:
-                views[side] = _normalized(.75 * view + .25 * self._profile_latent)
+            if extra is None or (extra * base).sum() < .80 or (extra * view).sum() < .85:
+                continue
+            combined = _normalized(view + _normalized(.75 * extra + .25 * base))
+            if (combined * base).sum() >= .86:
+                views[side] = combined
         return views
 
     def _turn_reference(self, anchors, gain):
@@ -1120,9 +1159,9 @@ class SwapEngine:
                     (model_input is not crop and cv2.norm(face, model_input, cv2.NORM_INF) <= 1)):
                 raise ValueError("人脸未成功替换，已暂停输出")
             face, mask = _match_light(face, crop, anchors if obstruction is None else None)
-            face = _balance_lower_face(face, anchors, live)
+            face, geometry = _balance_lower_face(face, anchors, live, split=True)
             if live is not None:
-                generated = self._measure_expression(face)
+                generated = self._measure_expression(geometry)
             background = None
             lid_gaps = []
             if workers is not None:
@@ -1166,6 +1205,7 @@ class SwapEngine:
                 face = _profile_tip(face, crop, anchors)
                 face = _profile_shadow(face, crop, anchors)
                 face = _profile_corner(face, anchors, getattr(self, "_lip_tone", None), crop=crop)
+                face = _closed_wing(face, crop, anchors, live)
                 face = _nose_motion(face, anchors)
                 face = _profile_tone(face, crop, anchors, getattr(self, "_nose_tone", None))
                 face = _profile_eye_colour(face, crop, anchors, getattr(self, "_eye_colour", None))

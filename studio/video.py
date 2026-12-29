@@ -475,7 +475,7 @@ class VideoSession(QThread):
         device.send(frame)
         if frame is self.waiting:
             done = time.monotonic()
-            if done - started >= _HOLD_PERIOD:
+            if done >= started + _HOLD_PERIOD:
                 # Another blocked card would discard the very captures needed
                 # for recovery. Allow one in-flight job and two fresh frames.
                 return done + 3 * _RENDER_GAP
@@ -560,13 +560,14 @@ class VideoSession(QThread):
                     now = time.monotonic()
                     timing = camera.timing
                     gap = now - timing.changed
-                    if now - last_poll >= _HOLD_PERIOD:
+                    # Use the same absolute deadline as the local preview.
+                    if now >= last_poll + _HOLD_PERIOD:
                         last_poll = now
                         # A pause can occur inside the wait itself. On wake,
                         # never resend the old frame. A distinct capture after
                         # a camera gap during that wait can start confirmation.
                         cutoff = before_wait
-                        if now - before_wait >= _HOLD_PERIOD:
+                        if now >= before_wait + _HOLD_PERIOD:
                             cutoff = timing.resumed if timing.resumed > before_wait else now
                         accept_after, route_ready = max(accept_after, cutoff), False
                         out, text = guard.select(None, False, "输出停顿，正在等待新画面", now, route)
@@ -635,7 +636,7 @@ class VideoSession(QThread):
                     self.status.emit(text)
                     prev = text
                 publish_at = time.monotonic()
-                if not calibration and (publish_at - last_poll >= _HOLD_PERIOD or guard.expired(publish_at)):
+                if not calibration and (publish_at >= last_poll + _HOLD_PERIOD or guard.expired(publish_at)):
                     # A pause can straddle selection and signal delivery.
                     # Recheck the route and expiry before publishing again.
                     self._preview = (self.waiting, None)
@@ -660,11 +661,12 @@ class VideoSession(QThread):
                     try:
                         muted = held or self.hold.is_set() or released != self.hold.released_at
                         frame = self.waiting if not route_ready or muted else out
-                        # A duplicate must not interrupt a fresh confirmation
-                        # that started just before the retry deadline.
+                        # A camera repeating a frozen buffer is still reading.
+                        # Keep the slow-card backoff during a freeze or slow
+                        # render so a duplicate cannot block both fresh frames.
                         if (not calibration and frame is self.waiting and defer_card_until
                                 and now < max(defer_card_until, guard.confirm_until)
-                                and gap < _CAMERA_GAP and now - last_result < _RENDER_GAP):
+                                and now - timing.seen < _CAMERA_GAP):
                             continue
                         defer_card_until = self._write(device, frame)
                     except Exception as e:

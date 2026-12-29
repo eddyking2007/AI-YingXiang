@@ -47,6 +47,70 @@ def _photo_eye_colour(crop, anchors):
     return max(0., *values)
 
 
+def _corner_depth(image, x, y):
+    # Average the two darkest rows to avoid snapping to one JPEG sample.
+    scale = len(image) // 128
+    center = ((float(x) + .5) * scale - .5, (float(y) + .5) * scale - .5)
+    strip = cv2.getRectSubPix(image, (5 * scale, 13 * scale), center)
+    if scale != 1:
+        strip = cv2.resize(strip, (5, 13), interpolation=cv2.INTER_AREA)
+    line = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY).mean(axis=1, dtype=np.float32)
+    cheek = .5 * (line[:3].mean() + line[-3:].mean())
+    return cheek, np.sort(line[4:9])[:2].mean()
+
+
+def _closed_wing(face, crop, anchors, live):
+    """Taper a generated crease extending onto the visible cheek during a turn."""
+    if live is None or live.shape != (478, 2) or not np.isfinite(live).all():
+        return face
+    yaw = anchors[2, 0] - anchors[:2, 0].mean()
+    span = anchors[1, 0] - anchors[0, 0]
+    if not (abs(yaw) > 2 and span > 21):
+        return face
+    side = 1 if yaw > 0 else -1
+    x, y = live[61 if side == 1 else 291]
+    offset = side * (x - anchors[3 if side == 1 else 4, 0])
+    gap = live[14, 1] - live[13, 1]
+    if not (38 < x < 90 and 80 < y < 103 and -1.4 < gap < 2 and -2.75 < offset < 6):
+        return face
+    # Use the current camera image only for a local contrast bound. A crease
+    # already present on the cheek must not trigger a correction.
+    cheek, seam = _corner_depth(crop, x - 2 * side, y)
+    skin, dip = _corner_depth(face, x - 2 * side, y)
+    excess = skin * min(1., seam / max(1., cheek)) - dip
+    if excess <= .5 or skin <= 55 or cheek <= 45:
+        return face
+    confidence = _smoothstep((abs(yaw) - 2) / 11) * _smoothstep((span - 21) / 5)
+    confidence *= _smoothstep((offset + 2.75) / 3.4) * _smoothstep((6 - offset) / 2)
+    confidence *= _smoothstep((2 - gap) / 1.15) * _smoothstep((gap + 1.4) / .8)
+    confidence *= _smoothstep((excess - .5) / 5) * _smoothstep((skin - 55) / 38)
+    confidence *= _smoothstep((dip / skin - .34) / .22) * _smoothstep((cheek - 45) / 30)
+    if confidence * min(16., excess * .90) < .4:
+        return face
+    scale = len(face) // 128
+    cx, cy = round(float(x)), round(float(y))
+    box = np.s_[(cy - 6)*scale:(cy + 7)*scale, (cx - 8)*scale:(cx + 9)*scale]
+    patch = face[box]
+    u = ((np.arange(patch.shape[1], dtype=np.float32) + .5) / scale + (cx - x) - 8.5) * side
+    v = (np.arange(patch.shape[0], dtype=np.float32)[:, None] + .5) / scale + (cy - y) - 6.5
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    red = cv2.subtract(patch[:, :, 2], patch[:, :, 1], dtype=cv2.CV_32F)
+    edge = _smoothstep((u + 7) / 3.5) * _smoothstep((1.5 - u) / 2.4)
+    edge = edge * _smoothstep((4.7 - abs(v)) / 3) * _smoothstep((gray / skin - .32) / .25)
+    edge *= _smoothstep((red - 8) / 12) * _smoothstep((47 - red) / 11)
+    # Preserve the narrow dark seam. Most of the visible defect is excess
+    # thickness above and below the natural corner, not the line itself.
+    low = cv2.erode(gray, np.ones((6 * scale + 1, 1), np.uint8))
+    edge *= .15 + .85 * _smoothstep((gray - low) / 9)
+    amount = np.minimum(np.clip((skin - gray - 8) * .52, 0, 16), .90 * excess)
+    lift = edge * confidence * amount
+    if lift.max() < .5:
+        return face
+    out = face.copy()
+    out[box] = cv2.add(patch, cv2.merge((lift, lift * .93, lift * 1.16)), dtype=cv2.CV_8U)
+    return out
+
+
 def _profile_eye_colour(face, crop, anchors, photo):
     """Correct an orange eye socket paired with a blue brow, preserving luma."""
     if photo is None:

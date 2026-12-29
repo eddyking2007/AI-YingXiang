@@ -285,6 +285,19 @@ class OutputTimingTests(TestCase):
         self.assertFalse(self.errors)
         self.assertEqual(self.sent, [CARD, 110, CARD, CARD, 114])
 
+    def test_write_at_exact_preview_deadline_discards_queued_motion(self):
+        # The GUI already covered at the absolute deadline. Comparing an
+        # elapsed float instead would show 112 immediately and skip recovery.
+        self.replay([
+            (0.16, 0.15, [(0.15, 110)]),
+            (0.16 + video._HOLD_PERIOD, None, [(0.22, 111), (0.28, 112)]),
+            (0.40, 0.39, [(0.39, 113)]),
+            (0.45, 0.44, [(0.44, 114)]),
+        ], write_pause=video._HOLD_PERIOD)
+        self.assertFalse(self.errors)
+        self.assertEqual(self.sent, [CARD, 110, CARD, CARD, 114])
+        self.assertEqual(self.previews, [CARD, CARD, CARD, CARD, 114])
+
     def test_short_write_sends_only_latest_or_card_and_preserves_two_frame_reentry(self):
         self.replay([
             (0.04, 0.005, [(0.005, 110)]),

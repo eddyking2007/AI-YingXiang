@@ -79,16 +79,21 @@ class SwapTests(unittest.TestCase):
     def test_mirror_uses_aligned_photo_only_and_clears_on_failure(self):
         base = np.eye(1, 512, dtype=np.float32)
         mirror = np.roll(base, 1) * .436 + base * .9
-        self.engine._encode_photo = Mock(side_effect=[base, mirror, base, mirror, base, mirror, base, -base])
+        self.engine._encode_photo = Mock(side_effect=[base, mirror] * 5 + [base, -base])
         self.img[:, :48] = 90
         self.engine.set_source(self.img)
-        first, second, left, left_flip, right, right_flip = self.engine._encode_photo.call_args_list
+        first, second, left, left_flip, right, right_flip, *extra = self.engine._encode_photo.call_args_list
         self.engine._locate.assert_called_once()
         np.testing.assert_array_equal(second.args[0], first.args[0][:, ::-1])
         for plain, flipped in ((left, left_flip), (right, right_flip)):
             np.testing.assert_array_equal(flipped.args[0], plain.args[0][:, ::-1])
         np.testing.assert_array_equal(left.args[0][:, :-8], first.args[0][:, 8:])
         np.testing.assert_array_equal(right.args[0][:, 8:], first.args[0][:, :-8])
+        self.assertEqual(len(extra), 4)
+        for offset, primary in [(0, left), (2, right)]:
+            plain, flip = extra[offset:offset + 2]
+            np.testing.assert_array_equal(flip.args[0], plain.args[0][:, ::-1])
+            self.assertFalse(np.array_equal(plain.args[0], primary.args[0]))
         self.assertEqual(set(self.engine._turn_views), {-1, 1})
         self.assertIsNotNone(self.engine._profile_latent)
         self.assertGreater(self.engine._profile_latent[0, 1], .1)
@@ -109,7 +114,7 @@ class SwapTests(unittest.TestCase):
         base = np.eye(1, 512, dtype=np.float32)
         left = base * .96 + np.roll(base, 1) * .28
         right = base * .96 + np.roll(base, 2) * .28
-        encode = Mock(side_effect=[base, base, left, left, right, right])
+        encode = Mock(side_effect=[base, base] + [left, left, right, right] * 2)
         self.engine._encode_photo = encode
         self.engine.set_source(self.img)
         for sign, index in [(-1, 1), (1, 2)]:
@@ -127,7 +132,34 @@ class SwapTests(unittest.TestCase):
             np.testing.assert_allclose(np.linalg.norm(ramp, axis=1), 1, atol=1e-6)
             self.engine.reset_tracking()
             self.assertIs(self.engine._turn_reference(anchors, 1.42), view)
-        self.assertEqual(encode.call_count, 6)
+        self.assertEqual(encode.call_count, 10)
+
+    def test_additional_view_requires_same_side_agreement(self):
+        base = np.eye(1, 512, dtype=np.float32)
+        offset = np.roll(base, 1)
+        plain = .96 * base + .28 * offset
+        good = .8 * base + .6 * offset
+        # Both faces agree with their own reflections and with the centre,
+        # but the second contradicts the existing view for this direction.
+        opposite = .8 * base - .6 * offset
+        self.engine._encode_photo = Mock(side_effect=[base, base] + [plain] * 4 +
+                                             [good, good, opposite, opposite])
+        self.engine.set_source(self.img)
+        left, right = (self.engine._turn_views[k] for k in (-1, 1))
+        self.assertGreater(left[0, 1], right[0, 1] + .08)
+        self.assertAlmostEqual(float(np.linalg.norm(left)), 1, places=6)
+        expected = .75 * plain + .25 * base
+        np.testing.assert_allclose(right, expected / np.linalg.norm(expected), atol=1e-6)
+        np.testing.assert_array_equal(self.engine._latent, base)
+
+    def test_optional_view_failure_keeps_both_verified_views(self):
+        base = np.eye(1, 512, dtype=np.float32)
+        self.engine._encode_photo = Mock(side_effect=[base] * 6 + [ValueError("extra"), base, -base])
+        with self.assertLogs("studio.swap", level="WARNING"):
+            self.engine.set_source(self.img)
+        self.assertEqual(set(self.engine._turn_views), {-1, 1})
+        for view in self.engine._turn_views.values():
+            np.testing.assert_array_equal(view, base)
 
     def test_disagreeing_or_unavailable_offsets_fall_back_to_aligned_photo(self):
         base = np.eye(1, 512, dtype=np.float32)
@@ -282,6 +314,29 @@ class SwapTests(unittest.TestCase):
         self.assertEqual(_steady_profile_gain(previous, crop, points, 1.26), 1.26)
         crop[57:81, 52:80] = 138
         self.assertEqual(_steady_profile_gain(previous, crop, points, 1.37), 1.37)
+
+    def test_profile_gain_pulse_needs_rigid_motion_and_a_stationary_bridge(self):
+        from studio.swap import _steady_profile_gain
+
+        crop = np.full((128, 128, 3), 128, np.uint8)
+        for side in (-1, 1):
+            points = np.float32([[55, 52], [72, 52], [64 + side * 16, 71], [58, 93], [70, 93]])
+            previous = SimpleNamespace(gain=1.34, rendered=points, gray=crop[:, :, 0].copy(), rigid=1.)
+            result = _steady_profile_gain(previous, crop, points, 1.369)
+            self.assertGreater(result, previous.gain)
+            self.assertLess(result, 1.353)
+            # A new turn, an unrelated patch, or a normal ramp must pass
+            # through unchanged even with high confidence in translation.
+            changed = crop.copy()
+            changed[60:74, 64:72] = 160
+            self.assertEqual(_steady_profile_gain(previous, changed, points, 1.369), 1.369)
+            other = points.copy()
+            other[2, 0] = 64 - side * 16
+            self.assertEqual(_steady_profile_gain(previous, crop, other, 1.369), 1.369)
+            for value in (1.345, 1.39, 1.25):
+                self.assertEqual(_steady_profile_gain(previous, crop, points, value), value)
+            previous.rigid = 0.
+            self.assertEqual(_steady_profile_gain(previous, crop, points, 1.369), 1.369)
 
     def test_profile_strength_ramps_up_only_for_a_sustained_turn(self):
         for sign in (1, -1):

@@ -15,7 +15,7 @@ SIZE = (192, 108)
 
 
 class SlowOutputTests(TestCase):
-    def run_session(self, jobs, duration, latency, *, linked=False, pulse=False):
+    def run_session(self, jobs, duration, latency, *, linked=False, pulse=False, timing=None):
         """Each job has capture time, elapsed time and a token (0 reject, 1 miss)."""
         self.now, self.writes, self.errors = 0.0, [], []
         camera, renderer, device = Mock(), Mock(), Mock()
@@ -33,7 +33,7 @@ class SlowOutputTests(TestCase):
             self.now = max(self.now, wake)
             if self.now >= duration:
                 session.cancel.set()
-            camera.timing = video._CaptureTiming(self.now, self.now, 0)
+            camera.timing = timing(self.now) if timing else video._CaptureTiming(self.now, self.now, 0)
             batch = []
             while jobs and jobs[0][0] + jobs[0][1] <= self.now:
                 capture, elapsed, token = jobs.popleft()
@@ -100,6 +100,41 @@ class SlowOutputTests(TestCase):
         for (_, first), (_, second) in zip(self.writes, self.writes[1:]):
             if first:
                 self.assertEqual(second, 0)  # a stalled live write still forces protection
+
+    def slow_protection(self, index, delay=.215):
+        now, key = self.writes[index]
+        return delay if now > .1 and not key else 0.
+
+    def test_duplicate_slow_card_cannot_swallow_first_two_frames_after_a_freeze(self):
+        # Camera reads keep returning the same buffer until 720 ms. At
+        # 480 ms a safety card takes 215 ms to send. A duplicate at 695 ms
+        # would occupy the writer until after both new frames have arrived.
+        jobs = [(.01, .04, 110), (.72, .05, 111), (.82, .05, 112)]
+
+        def timing(now):
+            changed = max((t for t, _, _ in jobs if t <= now), default=0.)
+            return video._CaptureTiming(now, changed, .72 if now >= .72 else 0.)
+
+        live = self.run_session(jobs, 1.2, self.slow_protection, timing=timing)
+        self.assertEqual(set(live), {110, 112})
+        after = [(t, key) for t, key in self.writes if t > .45]
+        self.assertEqual([key for _, key in after[:2]], [0, 112])
+        self.assertLessEqual(after[1][0], .91)
+
+    def test_duplicate_slow_card_cannot_swallow_first_two_frames_after_a_stalled_render(self):
+        # Distinct captures continue while one render takes too long.
+        # Discard that job, then recover on exactly two new confirmations.
+        jobs = [(.01, .04, 110), (.08, 1.47, 109), (1.56, .05, 111), (1.66, .05, 112)]
+        live = self.run_session(jobs, 2., self.slow_protection)
+        self.assertEqual(set(live), {110, 112})
+        self.assertLessEqual(next(t for t, key in self.writes if key == 112), 1.75)
+
+    def test_card_returning_exactly_on_the_stall_deadline_also_backs_off(self):
+        # The subtraction 1.50 - 1.32 rounds below 180 ms. A fourth
+        # consecutive write would interrupt confirmation of frame 112.
+        jobs = [(.01, .04, 110), (.08, 1.425, 109), (1.80, .045, 111), (1.90, .045, 112)]
+        live = self.run_session(jobs, 2.17, lambda i: self.slow_protection(i, video._HOLD_PERIOD))
+        self.assertEqual(set(live), {110, 112})
 
     def test_recurring_stall_after_every_fourth_write_does_not_freeze_output(self):
         jobs = [(0.01 + n * 0.095, 0.095, 100 + n) for n in range(50)]
