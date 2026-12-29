@@ -100,6 +100,7 @@ class Studio(QWidget):
         self.waiting_voice = False
         self.audition_route = None
         self.resume_setup = False
+        self.resume_quality = None
         self.card_return = None
         self.local_voice = has_local_voice(self.root)
         self.voice_timeout = QTimer(self)
@@ -267,8 +268,8 @@ class Studio(QWidget):
         self.quality.addItem("均衡  ·  960×540", (960, 540))
         self.quality.addItem("高清  ·  1280×720", (1280, 720))
         self.quality.setCurrentIndex(quality_index(self.prefs))
-        self.quality.setToolTip("高清档使用硬件加速时可增强人脸细节。若画面卡顿，改选均衡，保留肤色与边缘修正。")
-        self.quality.activated.connect(lambda index: self.prefs.setValue("quality_choice", index))
+        self.quality.setToolTip("转头卡顿可试均衡。仅本机预览时切换画质，会短暂关闭并重新打开摄像头。")
+        self.quality.activated.connect(self.choose_quality)
         self.engine = Picker()
         self.engine.addItem("自动加速", "auto")
         self.engine.addItem("只用 CPU", "CPU")
@@ -379,6 +380,7 @@ class Studio(QWidget):
         self.halt.setEnabled(busy)
         self.play.setVisible(self.mode != VOICE and not self.waiting_voice and not self.shared)
         self.setup_btn.setEnabled(self.setup_available())
+        self.quality.setEnabled(self.can_change_preview() if self.video else not self.waiting_voice)
         self.setup_btn.setToolTip("将先结束本机预览，再打开安装与检测。"
                                   if self.video and self.setup_btn.isEnabled() else "")
         self.check_btn.setEnabled(not busy and not self.sound.pending)
@@ -656,6 +658,33 @@ class Studio(QWidget):
               and self.sound.pending == "stop" and not self.sound.fail_note):
             self.hint("本机试听已停止。")
 
+    def can_change_preview(self):
+        return (self.video is not None and self.video.spec is not None
+                and not self.card_return and self.setup_available()
+                and self.send.isEnabled() and self.resume_quality is None)
+
+    def preview_settings(self):
+        return (self.photo, self.camera.currentData(), self.engine.currentData(), self.quality.currentData(), self.mode)
+
+    def choose_quality(self, index):
+        if self.waiting_voice or (self.video and not self.can_change_preview()):
+            # The popup may have opened before a route change.
+            self.quality.setCurrentIndex(quality_index(self.prefs))
+            return
+        self.prefs.setValue("quality_choice", index)
+        if not self.video or self.video.size == self.quality.currentData():
+            return
+        settings = self.preview_settings()
+        if settings[:3] != (self.video.source, self.video.spec, self.video.provider):
+            self.stop_video()
+            self.hint("预览输入已变化，请确认后重新开始预览。")
+            return
+        self.stop_video()
+        self.resume_quality = settings
+        self.play.setEnabled(True)
+        self.play.setText("结束预览")
+        self.hint("正在切换画质，稍后恢复本机预览。")
+
     def toggle_preview(self):
         if self.video:
             self.stop_video()
@@ -697,8 +726,14 @@ class Studio(QWidget):
                 return
             self.prefs.setValue("camera", self.camera.currentText())
         self.prefs.setValue("engine", self.engine.currentIndex())
-        self.hint("正在准备画面…" if share else "仅本机预览。测试卡不会开启摄像头或麦克风。"
-                  if spec is None else "本机预览中，尚未对外输出。点「安装与检测」会先结束预览。")
+        if share:
+            self.hint("正在准备画面…")
+        elif spec is None:
+            self.hint("仅本机预览。测试卡不会开启摄像头或麦克风。")
+        elif self.quality.currentData()[0] >= 1280:
+            self.hint("仅本机预览。转头卡顿可直接改选「均衡」，将短暂重启预览。")
+        else:
+            self.hint("仅本机预览。可在「输出分辨率」中切换画质，预览会短暂重启。")
         self.video = VideoSession(
             self.root, self.photo, spec, self.quality.currentData(), self.engine.currentData()
         )
@@ -754,6 +789,8 @@ class Studio(QWidget):
                 self.last = frame
 
     def toggle_out(self):
+        if self.resume_quality is not None:
+            return
         if self.waiting_voice:
             return self.cancel_start()
         audition = self.local_audition()
@@ -879,8 +916,8 @@ class Studio(QWidget):
             # Do not start the microphone for a route that no longer exists.
             return
         self.shared = enabled
-        self.output_label()
         self.send.setEnabled(True)
+        self.output_label()
         restyle(self.send, "active" if enabled else "primary")
         if enabled:
             if self.linked:
@@ -923,6 +960,7 @@ class Studio(QWidget):
         self.warn(info.strip() or "视频处理失败，请检查设备并重试。")
 
     def stop_video(self):
+        self.resume_quality = None
         if self.video:
             if self.waiting_voice:
                 self.finish_preflight()
@@ -930,12 +968,15 @@ class Studio(QWidget):
             self.leave_pair()
             self.clear_preview()
             self.play.setEnabled(False)
+            self.quality.setEnabled(False)
             self.send.setEnabled(False)
             self.setup_btn.setEnabled(False)
             self.vstatus.setText("正在停止…")
             self.hint("正在停止画面。")
 
     def finished(self):
+        resume, self.resume_quality = self.resume_quality, None
+        released = bool(resume and self.video and self.video.preview_released)
         # A pending sound check belonged to this preview. Its late result
         # must never start another camera session after a disconnect.
         if self.waiting_voice:
@@ -965,6 +1006,13 @@ class Studio(QWidget):
         if self.resume_setup and not self.closing:
             self.resume_setup = False
             QTimer.singleShot(0, self.setup_components)
+        elif resume is not None and self.isVisible() and not self.closing:
+            if not released:
+                self.hint("画质已切换。摄像头或模型仍在退出，请稍后点「开始预览」。")
+            elif self.setup_available() and self.preview_settings() == resume:
+                self.begin(False)
+            else:
+                self.hint("画质已切换。设备或任务已变化，请确认后点「开始预览」。")
 
     def stop_all(self):
         if self.waiting_voice:

@@ -100,20 +100,30 @@ def _profile_slit(crop, points, index):
     return float(.35 * ease((relative - 1 / 3) * 6) * ease((signal - 8) / 4))
 
 
-def profile_blink(net, crop, face, anchors):
-    """Recover only missed closure on the visible eye of a turning face."""
+def profile_eye(net, crop, anchors):
+    """Measure only the camera eye, independently of the restoration pass."""
     shift = anchors[2, 0] - anchors[:2, 0].mean()
     span = anchors[1, 0] - anchors[0, 0]
     weight = ease((0.85 - visibility(anchors)) / 0.45)
     if not weight or abs(shift) < 9 or not 9 <= span <= 36:
-        return face
+        return None
     index = int(shift < 0)
     anchor = anchors[index]
     live = _profile_measure(net, crop, anchor, index)
     # Extreme foreshortening can make an open eye look half closed.
     threshold = 0.17 + 0.087 * ease((span - 12) / 5)
     if live is None or not -0.05 <= live[0] < threshold:
+        return None
+    return index, weight, threshold, live
+
+
+def profile_blink(net, crop, face, anchors, *, measured=None):
+    """Recover only missed closure on the visible eye of a turning face."""
+    eye = measured.result() if measured is not None else profile_eye(net, crop, anchors)
+    if eye is None:
         return face
+    index, weight, threshold, live = eye
+    anchor = anchors[index]
     # Measure after the regular expression pass, so a blink already
     # reproduced in a three-quarter view is never applied twice.
     small = cv2.resize(face, (128, 128), interpolation=cv2.INTER_AREA)
@@ -364,7 +374,6 @@ def _lip_light(patch, fraction, pos, upper, lower, scale, weight, tone):
     local = cv2.blur(gray, (10 * scale + 1, 8 * scale + 1))
     delta = np.clip(local - gray - 6, 0, 40) * corners * 0.48
     inc = delta + lift
-    adjustment = np.dstack((inc, inc - 0.10 * delta, inc + 0.22 * delta))
     # Do not stretch a narrow row of upper teeth into the shadow below.
     gap = lower - upper
     middle = ease((pos - upper) / 1.15) * ease((lower - pos) / 1.15)
@@ -379,16 +388,17 @@ def _lip_light(patch, fraction, pos, upper, lower, scale, weight, tone):
     band = ease((tone[1] - 0.31) / 0.21) * ease((0.27 - (tone[0] - tone[1])) / 0.20)
     cavity *= float(1 - 0.63 * band)
     shade = inside * cavity * deficit * 0.90
-    adjustment -= shade[:, :, None]
     # A shadow over enamel needs to lose the blue/green tooth tint too.
-    neutral = patch.astype(np.float32) - gray[:, :, None]
-    tint = np.array([-1, -6, 12], np.float32)
-    adjustment += (tint - neutral) * (inside * cavity * ease((gray - 47) / 28))[:, :, None]
-    # Keep teeth warm even when sharpening produced a green colour cast.
+    # Keep the channels separate until the final add so each operation
+    # reads contiguous planes, including on 4x restored faces.
+    mix = inside * cavity * ease((gray - 47) / 28)
     b, g, r = cv2.split(patch.astype(np.float32))
-    green = np.clip(g - (b + r) * 0.5, 0, 12) * inside * ease((gray - 61) / 40)
-    adjustment[:, :, 1] -= green * 0.8
-    adjustment[:, :, 2] += green
+    blue = inc - shade + (-1 - (b - gray)) * mix
+    green = inc - 0.10 * delta - shade + (-6 - (g - gray)) * mix
+    red = inc + 0.22 * delta - shade + (12 - (r - gray)) * mix
+    # Keep teeth warm even when sharpening produced a green colour cast.
+    cast = np.clip(g - (b + r) * 0.5, 0, 12) * inside * ease((gray - 61) / 40)
+    adjustment = cv2.merge((blue, green - cast * 0.8, red + cast))
     return cv2.add(patch, adjustment * weight, dtype=cv2.CV_8U)
 
 

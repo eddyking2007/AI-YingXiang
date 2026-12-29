@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 from itertools import groupby
+from math import ceil
 from pathlib import Path
 import time
 
@@ -130,12 +131,30 @@ def profile_eye_errors(states, observations, start):
                 false_closed=false_closed, missing=missing)
 
 
-def replay(engine, clip, start, count, fps, mirror, *, observe=None):
+def _leave(engine, frame, guard, tick, fps):
+    """Inject distinct empty frames without resetting the tracker by hand."""
+    blank = np.zeros_like(frame)
+    for _ in range(ceil(.5 * fps)):
+        blank[0, 0, 0] = tick % 255
+        if engine.process(blank) is not None:
+            raise RuntimeError("空画面被误判为人脸")
+        if getattr(engine, "_registration", None) is not None:
+            raise RuntimeError("离场后仍在沿用先前的人脸定位")
+        shown, _ = guard.select(None, engine.tracking_miss, engine.status, tick / fps, "replay")
+        tick += 1
+    if shown is not guard.waiting:
+        raise RuntimeError("离场后未切换至遮挡卡")
+    return tick
+
+
+def replay(engine, clip, start, count, fps, mirror, *, observe=None, returns=()):
     camera = cv2.VideoCapture(str(clip))
     waiting = object()
     guard = FrameGuard(waiting)
     states, times, failures = [], [], Counter()
     engine.reset_tracking()
+    tick = 0
+    confirming = False
     try:
         if not camera.isOpened() or (start and not camera.set(cv2.CAP_PROP_POS_FRAMES, start)):
             raise ValueError("无法读取视频或定位到指定帧")
@@ -146,6 +165,9 @@ def replay(engine, clip, start, count, fps, mirror, *, observe=None):
             if mirror:
                 frame = cv2.flip(frame, 1)
             frame = fit(frame, (1280, 720))
+            if start + index in returns:
+                tick = _leave(engine, frame, guard, tick, fps)
+                confirming = True
             stamp = time.monotonic()
             result = engine.process(frame)
             times.append((time.monotonic() - stamp) * 1000)
@@ -155,7 +177,12 @@ def replay(engine, clip, start, count, fps, mirror, *, observe=None):
                   or cv2.norm(result, frame, cv2.NORM_INF) <= 1):
                 raise RuntimeError("输出未成功替换")
             output = marked(result, (1280, 720)) if result is not None else None
-            shown, _ = guard.select(output, engine.tracking_miss, engine.status, index / fps, "replay")
+            shown, _ = guard.select(output, engine.tracking_miss, engine.status, tick / fps, "replay")
+            tick += 1
+            if confirming and shown is not waiting:
+                raise RuntimeError("重新入镜未等待第二次有效检测")
+            if output is not None:
+                confirming = False
             if shown is waiting:
                 states.append("cover" if output is None else "confirm")
             else:
@@ -183,9 +210,16 @@ def main(argv=None):
     metrics.add_argument("--measure-expression", action="store_true", help="report paired eye/lip aperture errors")
     metrics.add_argument("--measure-profile-eye", action="store_true",
                          help="measure the visible eye on profiles and report zero-based clip frame numbers")
+    metrics.add_argument("--return-at", type=int, action="append", default=[],
+                         help="simulate leaving for half a second before this absolute frame (repeatable)")
     args = parser.parse_args(argv)
     if not args.clip.is_file() or args.start < 0 or args.count < 1 or not 0 < args.fps <= 240:
         parser.error("需要本地视频、非负起始帧、正帧数和 0 到 240 之间的模拟帧率")
+    returns = sorted(set(args.return_at))
+    end = args.start + args.count
+    if returns and (returns[0] <= args.start or any(
+            b - a < 2 for a, b in zip(returns, returns[1:] + [end]))):
+        parser.error("首次离场前至少需要一帧，每处重新入镜后至少需要两帧")
     if not all(verify(args.models / Path(k).name, *v) for k, v in FILES.items()):
         parser.error("请先在软件中准备并校验模型")
     engine = SwapEngine(args.models, provider="CPU" if args.cpu else "auto", enhance=True)
@@ -207,12 +241,26 @@ def main(argv=None):
         measurements.append(measure(engine, mesh, frame, result))
 
     states, failures, ms = replay(engine, args.clip, args.start, args.count, args.fps, args.mirror,
-                                 observe=observe if measuring else None)
+                                 observe=observe if measuring else None, returns=returns)
     print(engine.provider, "profile", engine._profile is not None, "expression", engine._mesh is not None,
           "render ms p50/p95", ms)
     print(summarize(states), "reasons", dict(failures))
     print("new +, hold =, confirming ?, cover -")
     print("".join(dict(new="+", hold="=", confirm="?", cover="-")[x] for x in states))
+    if returns:
+        success = "new" in states[:returns[0] - args.start]
+        if not success:
+            print("首次离场前未生成有效画面")
+        for a, b in zip(returns, returns[1:] + [end]):
+            run = states[a - args.start:b - args.start]
+            if "new" not in run:
+                print(f"第 {a} 帧重新入镜，本段未恢复")
+                success = False
+                continue
+            delay = run.index("new")
+            print(f"第 {a} 帧重新入镜，第 {a + delay} 帧首次恢复，"
+                  f"间隔 {delay} 帧，恢复后新画面 {run.count('new')}/{len(run) - delay}")
+        return 0 if success else 1
     if args.measure_expression:
         pairs = [v for v in measurements if v is not None]
         print("paired", len(pairs), "of", args.count)

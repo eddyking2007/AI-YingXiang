@@ -17,6 +17,7 @@ import os
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
+from typing import NamedTuple
 
 import cv2
 import numpy as np
@@ -204,6 +205,12 @@ def _samples():
     return (forehead | cheeks).astype(np.float32)
 
 
+def _bgr_field(values):
+    # Expand the scalar field once in OpenCV. Subsequent pixel arithmetic
+    # can then stream contiguous BGR triples instead of broadcasting strides.
+    return cv2.cvtColor(values, cv2.COLOR_GRAY2BGR)
+
+
 def _match_light(face, crop):
     """Transfer only broad illumination and chroma, never live facial detail."""
     alpha = _soft_alpha()
@@ -218,18 +225,18 @@ def _match_light(face, crop):
 
     # A coarse, normalized filter keeps the lit and shadow sides distinct.
     # This field contains no high-frequency texture or previous frames.
-    field = np.dstack((delta * weights[:, :, None], weights))
+    field = cv2.merge((delta * _bgr_field(weights), weights))
     grid = cv2.resize(field, (16, 16), interpolation=cv2.INTER_AREA)
     grid = cv2.GaussianBlur(grid, (13, 13), 2.1, borderType=cv2.BORDER_REPLICATE)
     tint = grid[:, :, :3] / np.maximum(grid[:, :, 3:], 0.015)
     tint = cv2.resize(np.clip(tint, -32, 32), (128, 128), interpolation=cv2.INTER_LINEAR)
     luma = cv2.cvtColor(tint, cv2.COLOR_BGR2GRAY)
     # Match chroma closely but keep some of the model's shading in the centre.
-    tint = 0.94 * tint - (0.30 * (alpha / np.float32(255)) * luma)[:, :, None]
+    tint = 0.94 * tint - _bgr_field(0.30 * (alpha / np.float32(255)) * luma)
     # Dark brows, pupils and white teeth should not acquire a skin cast.
     gray = cv2.cvtColor(face, cv2.COLOR_BGR2GRAY).astype(np.float32)
     strength = _smoothstep((gray - 48) / 92) * _smoothstep((252 - gray) / 30)
-    toned = cv2.add(face, tint * strength[:, :, None], dtype=cv2.CV_8U)
+    toned = cv2.add(face, tint * _bgr_field(strength), dtype=cv2.CV_8U)
 
     # Let large discontinuities in the transition zone (hair, glasses, jaw
     # outline) end the fade earlier. Leave eyes, nose and mouth fully replaced.
@@ -300,19 +307,22 @@ def _protect_mouth(base, enhanced):
     # A short shadow toe also avoids crushed blacks already in the
     # generated mouth. Highlights receive no adjustment.
     toe = 10 * _smoothstep((82 - before) / 68)
-    lift = (np.clip(before - after - 2, 0, 32) + toe) * gain
+    light_change = before - after
+    lift = (np.clip(light_change - 2, 0, 32) + toe) * gain
     # Avoid washing the corners grey. Retain the chroma of the unsharpened
     # lips where the restoration model clipped one colour channel.
     change = cv2.subtract(base[region], enhanced[region], dtype=cv2.CV_32F)
-    chroma = np.clip(change - (before - after)[:, :, None], -12, 12)
-    adjustment = lift[:, :, None] + chroma * (0.8 * gain)[:, :, None]
+    chroma = np.clip(change - _bgr_field(light_change), -12, 12)
+    adjustment = _bgr_field(lift) + chroma * _bgr_field(0.8 * gain)
     enhanced[region] = cv2.add(enhanced[region], adjustment, dtype=cv2.CV_8U)
     return enhanced
 
 
 @lru_cache(maxsize=2)
 def _lip_grid(scale):
-    y, x = np.indices((40 * scale, 64 * scale), dtype=np.float32)
+    # Keep one row and one column until a term actually depends on both axes.
+    x = np.arange(64 * scale, dtype=np.float32)[None, :]
+    y = np.arange(40 * scale, dtype=np.float32)[:, None]
     return 31.5 + (x + 0.5) / scale, 71.5 + (y + 0.5) / scale
 
 
@@ -337,8 +347,9 @@ def _correct_corners(face, corners):
     # outside the lips. Averaging an area avoids anchor-dependent flicker.
     def side_light(cx, cy, direction):
         side = (x - cx) * direction
-        w = _smoothstep((side + 2) / 5) * _smoothstep((10 - side) / 4)
-        w *= _smoothstep((cy - y + 4) / 5) * _smoothstep((y - cy + 10) / 5)
+        horizontal = _smoothstep((side + 2) / 5) * _smoothstep((10 - side) / 4)
+        vertical = _smoothstep((cy - y + 4) / 5) * _smoothstep((y - cy + 10) / 5)
+        w = horizontal * vertical
         return (gray * w).sum() / max(1, w.sum())
 
     left = side_light(lx, ly, -1)
@@ -362,7 +373,7 @@ def _correct_corners(face, corners):
     extent = cv2.blur(dark, (2 * scale + 1, 8 * scale + 1))
     wide = _smoothstep((extent - 0.22) / 0.51)
     strength = 0.16 * closed + corner * (0.39 + 0.045 * closed)
-    strength *= 1 - 0.35 * wide
+    strength = strength * (1 - 0.35 * wide)
     # Compress only the shadow tail. Keep a nonzero slope in deep tones so
     # a dark wedge becomes a shaded lip crease rather than a flat grey patch.
     deficit = np.maximum(0.72 * skin - gray, 0)
@@ -373,9 +384,10 @@ def _correct_corners(face, corners):
     lift *= _smoothstep((width - 10) / 10) * _smoothstep((48 - width) / 5)
     # Warm neutral black from the synthesis model. Taper the correction for
     # naturally saturated lips. Tooth highlights receive exactly zero gain.
-    red = cv2.subtract(area[:, :, 2], area[:, :, 1], dtype=cv2.CV_32F)
+    _, green, red = cv2.split(area)
+    red = cv2.subtract(red, green, dtype=cv2.CV_32F)
     warm = lift * (1 - _smoothstep((red - 12) / 26))
-    adjustment = np.dstack((lift - 0.02 * warm, lift - 0.20 * warm, lift + 0.40 * warm))
+    adjustment = cv2.merge((lift - 0.02 * warm, lift - 0.20 * warm, lift + 0.40 * warm))
     result = face.copy()
     result[box] = cv2.add(area, adjustment, dtype=cv2.CV_8U)
     return result
@@ -396,7 +408,9 @@ def _restore(net, face):
         raise ValueError("超分模型输出异常")
     # Full-strength restoration can invent hard eyelids and waxy skin.
     # Blend back part of the model's fine detail, keeping the corrected tone.
-    restored = cv2.cvtColor(output[0].transpose(1, 2, 0), cv2.COLOR_RGB2BGR)
+    # Combine the planar RGB output directly in BGR order, avoiding a
+    # second contiguous 512x512 float image for the transposed view.
+    restored = cv2.merge((output[0, 2], output[0, 1], output[0, 0]))
     base = cv2.resize(face, (512, 512), interpolation=cv2.INTER_CUBIC)
     enhanced = cv2.addWeighted(base, 0.38, restored, 255 * 0.62, 0, dtype=cv2.CV_8U)
     return _protect_mouth(base, enhanced)
@@ -414,19 +428,35 @@ def _skin_zones():
     return np.rint(255 * np.maximum(forehead, cheek)).astype(np.uint8)
 
 
-def _grain(patch, original, transform, size):
+@lru_cache(maxsize=1)
+def _grain_gain():
+    span = np.arange(256, dtype=np.float32)
+    return _smoothstep((50 - span) / 25) * (0.86 / 255)
+
+
+def _grain_detail(original, transform, size):
     gray = cv2.cvtColor(original, cv2.COLOR_BGR2GRAY)
     low = cv2.GaussianBlur(gray, (7, 7), 1.35)
     # Preserve texture, not contours. Keep strong edges out of the band,
     # e.g. if an occluder or a raised eyebrow crosses the sample area.
     span = cv2.dilate(gray, None, iterations=2) - cv2.erode(gray, None, iterations=2)
     gain = cv2.warpAffine(_skin_zones(), transform, size).astype(np.float32)
-    gain *= _smoothstep((50 - span.astype(np.float32)) / 25) * (0.86 / 255)
+    gain *= cv2.LUT(span, _grain_gain())
     detail = np.clip(cv2.subtract(gray, low, dtype=cv2.CV_32F), -8, 8) * gain
-    return cv2.add(patch, cv2.cvtColor(detail, cv2.COLOR_GRAY2BGR), dtype=cv2.CV_8U)
+    return _bgr_field(detail)
 
 
-def _composite(frame: np.ndarray, face: np.ndarray, transform: np.ndarray, alpha=None) -> np.ndarray:
+class _Background(NamedTuple):
+    x: int
+    y: int
+    placement: np.ndarray
+    weight: np.ndarray
+    outside: np.ndarray
+    detail: np.ndarray | None
+
+
+def _background(frame, transform, alpha):
+    """The current frame's mask, skin texture and weighted background."""
     inv = cv2.invertAffineTransform(transform)
     corners = np.array([[0, 0], [128, 0], [128, 128], [0, 128]]) @ inv[:, :2].T + inv[:, 2]
     h, w = frame.shape[:2]
@@ -437,20 +467,32 @@ def _composite(frame: np.ndarray, face: np.ndarray, transform: np.ndarray, alpha
     inv[:, 2] -= [x, y]
     size = (int(right - x), int(bottom - y))
     mask = cv2.warpAffine(_soft_alpha() if alpha is None else alpha, inv, size)
-    placement = inv.copy()
+    original = frame[y:bottom, x:right]
+    detail = _grain_detail(original, inv, size) if min(size) >= 190 else None
+    weight = _bgr_field(mask)
+    outside = cv2.multiply(original, 255 - weight, scale=1 / 255)
+    return _Background(x, y, inv, weight, outside, detail)
+
+
+def _composite(frame: np.ndarray, face: np.ndarray, transform: np.ndarray, alpha=None,
+               *, prepared=None) -> np.ndarray:
+    x, y, inv, weight, outside, detail = (
+        prepared.result() if prepared is not None else _background(frame, transform, alpha)
+    )
+    height, width = weight.shape[:2]
+    size = (width, height)
+    bottom, right = y + height, x + width
     if face.shape[0] != 128:
         # Pixel-centre convention for a 4x enlarged face, same 128-space mask.
+        inv = inv.copy()
         ratio = 128 / face.shape[0]
         inv[:, 2] += inv[:, :2] @ np.full(2, (ratio - 1) / 2)
         inv[:, :2] *= ratio
     patch = cv2.warpAffine(face, inv, size, flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
     original = frame[y:bottom, x:right]
-    if min(size) >= 190:
-        patch = _grain(patch, original, placement, size)
-    weight = cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)
-    blend = cv2.add(
-        cv2.multiply(patch, weight, scale=1 / 255), cv2.multiply(original, 255 - weight, scale=1 / 255)
-    )
+    if detail is not None:
+        patch = cv2.add(patch, detail, dtype=cv2.CV_8U)
+    blend = cv2.add(cv2.multiply(patch, weight, scale=1 / 255), outside)
     if cv2.norm(original, blend, cv2.NORM_INF) <= 1:
         raise ValueError("画面未成功替换，已暂停输出")
     result = frame.copy()
@@ -566,7 +608,7 @@ class SwapEngine:
                 self._detector = live
                 self._live_side = _LIVE_GPU
                 if (os.cpu_count() or 1) >= 4:
-                    self._workers = ThreadPoolExecutor(2, thread_name_prefix="face-resize")
+                    self._workers = ThreadPoolExecutor(2, thread_name_prefix="face-cpu")
             except Exception:
                 _LOG.warning("检测加速不可用，改用 CPU", exc_info=True)
         try:
@@ -805,6 +847,14 @@ class SwapEngine:
             face = _balance_lower_face(face)
             if live is not None:
                 generated = self._measure_expression(face)
+            background = eye = None
+            workers = getattr(self, "_workers", None)
+            if self.enhancing and workers is not None:
+                # Independent CPU work for this frame only. No camera read
+                # ahead and no concurrent calls on the same model session.
+                background = workers.submit(_background, frame_bgr, matrix, mask)
+                if generated is None and getattr(self, "_mesh", None) is not None and obstruction is None:
+                    eye = workers.submit(expression.profile_eye, self._mesh, crop, anchors)
             if self.enhancing:
                 try:
                     face = _restore(self._restorer, face)
@@ -830,7 +880,7 @@ class SwapEngine:
             if obstruction is None:
                 if getattr(self, "_mesh", None) is not None:
                     try:
-                        face = expression.profile_blink(self._mesh, crop, face, anchors)
+                        face = expression.profile_blink(self._mesh, crop, face, anchors, measured=eye)
                     except Exception:
                         _LOG.warning("侧脸眨眼校正不可用，保留合成画面", exc_info=True)
                         self._mesh = None
@@ -842,7 +892,7 @@ class SwapEngine:
                 face = _nose_motion(face, anchors)
             if obstruction is not None:
                 face = draw_foreground(face, obstruction)
-            result = _composite(frame_bgr, face, matrix, mask)
+            result = _composite(frame_bgr, face, matrix, mask, prepared=background)
             if obstruction is None:
                 self._registration = Registration.remember(crop, points, matrix, frame_bgr.shape)
                 self._registration.residual = residual

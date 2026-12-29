@@ -1,0 +1,65 @@
+"""Check pixel equivalence of the fast image paths without loading a model."""
+
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+import cv2
+import numpy as np
+
+from studio import expression, swap
+
+
+class ImageArithmeticTests(TestCase):
+    def setUp(self):
+        self.rng = np.random.default_rng(59)
+
+    def test_planar_restoration_preserves_rgb_order_and_mouth_chroma(self):
+        face = self.rng.integers(0, 256, (128, 128, 3), dtype=np.uint8)
+        planes = self.rng.random((1, 3, 512, 512), dtype=np.float32)
+        net = Mock()
+        net.run.return_value = [planes]
+        bgr = cv2.cvtColor(planes[0].transpose(1, 2, 0), cv2.COLOR_RGB2BGR)
+        base = cv2.resize(face, (512, 512), interpolation=cv2.INTER_CUBIC)
+        mixed = cv2.addWeighted(base, 0.38, bgr, 255 * 0.62, 0, dtype=cv2.CV_8U)
+        with patch.object(swap, "_bgr_field", side_effect=lambda x: x[:, :, None]):
+            expected = swap._protect_mouth(base, mixed)
+        np.testing.assert_array_equal(swap._restore(net, face), expected)
+
+    def test_matching_preserves_all_channels_and_the_matte(self):
+        face = self.rng.integers(45, 195, (128, 128, 3), dtype=np.uint8)
+        crop = cv2.add(face, (37, -35, 17))
+        with patch.object(swap, "_bgr_field", side_effect=lambda x: x[:, :, None]):
+            expected = swap._match_light(face, crop)
+        self.assertFalse(np.array_equal(expected[0], face))
+        for actual, reference in zip(swap._match_light(face, crop), expected):
+            np.testing.assert_array_equal(actual, reference)
+
+    def test_separable_corners_match_dense_coordinates_on_a_tilt(self):
+        corners = [(47.63, 87.2), (80.35, 96.17)]
+        for scale in (1, 4):
+            with self.subTest(scale=scale):
+                size = 128 * scale
+                face = self.rng.integers(0, 220, (size, size, 3), dtype=np.uint8)
+                y, x = np.indices((40 * scale, 64 * scale), dtype=np.float32)
+                dense = 31.5 + (x + .5) / scale, 71.5 + (y + .5) / scale
+                with patch.object(swap, "_lip_grid", return_value=dense):
+                    expected = swap._correct_corners(face, corners)
+                self.assertFalse(np.array_equal(expected, face))
+                np.testing.assert_array_equal(swap._correct_corners(face, corners), expected)
+
+    def test_enamel_shadow_neutralizes_green_in_bgr_order(self):
+        # A uniform band with full cavity and cast weights, no edge relief.
+        patch = np.full((12, 16, 3), (120, 195, 145), dtype=np.uint8)
+        field = np.ones(patch.shape[:2], np.float32)
+        result = expression._lip_light(patch, field * .5, field * 2, -4 * field,
+                                       4 * field, 1, .8, (1., 0.))
+        gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        adjustment = gray[:, :, None] - patch - 115 * .9
+        adjustment += np.array([-1, -6 - 12 * .8, 12 + 12], np.float32)
+        expected = cv2.add(patch, adjustment * .8, dtype=cv2.CV_8U)
+        np.testing.assert_array_equal(result, expected)
+
+    def test_grain_gain_for_every_possible_eight_bit_edge(self):
+        span = np.arange(256, dtype=np.uint8).reshape(16, 16)
+        expected = swap._smoothstep((50 - span.astype(np.float32)) / 25) * (0.86 / 255)
+        np.testing.assert_array_equal(cv2.LUT(span, swap._grain_gain()), expected)

@@ -119,9 +119,14 @@ class _OutputClock:
         self.repeated = False
 
     def deadline(self, frame, live):
+        if self.previous is None:
+            return self.tick
+        target = self.tick
         if live and self.repeated and frame is not self.previous:
-            return max(self.tick - _FRAME_PERIOD / 2, self.last + _FRAME_PERIOD / 2)
-        return self.tick
+            target -= _FRAME_PERIOD / 2
+        # A delayed write may finish just before the next scheduled tick.
+        # Space catch-up writes too. Protection bypasses this deadline.
+        return max(target, self.last + _FRAME_PERIOD / 2)
 
     def sent(self, frame, now, *, restart=False):
         if restart or now - self.tick >= _FRAME_PERIOD:
@@ -164,6 +169,7 @@ class LatestCamera:
 
     def __init__(self, cap):
         self.cap = cap
+        self.released = False
         self.stop = threading.Event()
         self.changed = threading.Event()
         self.latest = None
@@ -190,6 +196,7 @@ class LatestCamera:
                 self._publish(frame, time.monotonic())
         finally:
             self.cap.release()
+            self.released = True
 
     def _publish(self, frame, now):
         timing = self.timing
@@ -375,6 +382,7 @@ class VideoSession(QThread):
         # engine warms up. Local preview keeps running independently.
         self.hold = _VoiceHold()
         self.cancel = threading.Event()
+        self.preview_released = False
         self.last = None
         self.capture_size = None
         self._last_backend = None
@@ -571,9 +579,17 @@ class VideoSession(QThread):
                 if text != prev:
                     self.status.emit(text)
                     prev = text
+                publish_at = time.monotonic()
+                if not calibration and (publish_at - now >= _HOLD_PERIOD or guard.expired(publish_at)):
+                    # The worker may have slept after selection, including
+                    # during a signal. Mask the preview and keep last_poll:
+                    # the overdue next poll must recheck the route and apply
+                    # the normal pause/expiry rules before publishing.
+                    self.last = self.waiting
+                    continue
                 if text:
                     self.last = out
-                now = last_poll = time.monotonic()
+                now = last_poll = publish_at
                 protect = previously_live and out is self.waiting
                 if not protect and now < clock.deadline(out, live and out is not self.waiting):
                     continue
@@ -605,4 +621,7 @@ class VideoSession(QThread):
                 camera.close()
             if renderer:
                 renderer.thread.join(0.5)
+                # A driver may outlive the bounded joins. Never automatically
+                # reopen that camera or load a second engine while it drains.
+                self.preview_released = camera.released and not renderer.thread.is_alive()
             self.last = None

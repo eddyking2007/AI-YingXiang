@@ -12,6 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 from PySide6.QtCore import QSettings, Qt, QThread
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QPushButton
 
 from studio.models import TERMS_KEY
@@ -108,6 +109,95 @@ class WindowRecoveryTests(TestCase):
         self.w.play.click()
         until(lambda: self.w.preview.source is not None)
         self.assertEqual(self.w.preview.source[-1, -1, 0], 110)
+
+    def choose_quality(self, index):
+        self.w.quality.setCurrentIndex(index)
+        self.w.quality.activated.emit(index)
+
+    def test_switch_quality_restarts_only_the_local_preview(self):
+        self.preview()
+        self.w.advanced.click()
+        self.assertTrue(self.w.quality.isVisible())
+        for count, index, size in ((2, 1, (960, 540)), (3, 0, (640, 480))):
+            self.assertTrue(self.w.quality.isEnabled())
+            previous = self.w.video
+            QTest.keyClick(self.w.quality, Qt.Key_Down if index else Qt.Key_Up)
+            self.assertTrue(previous.cancel.is_set())
+            self.assertIsNone(self.w.preview.source)
+            self.assertFalse(self.w.send.isEnabled())
+            self.assertFalse(self.w.quality.isEnabled())
+            until(lambda: self.w.preview.source is not None)
+            self.assertEqual(self.sessions.call_count, count)
+            self.assertEqual(self.w.video.size, size)
+            self.assertEqual(self.w.video.source, "synthetic.png")
+            self.assertEqual(self.w.video.spec, (0, 0))
+            self.assertFalse(self.w.video.sharing.is_set())
+            self.assertEqual(self.devices.sent, 0)
+            self.assertEqual(self.prefs.value("quality_choice"), index)
+            self.choose_quality(index)
+            self.assertFalse(self.w.video.cancel.is_set())
+
+    def test_switch_cancel_does_not_reopen_camera(self):
+        self.preview()
+        self.choose_quality(1)
+        self.w.play.click()
+        until(lambda: self.w.video is None)
+        self.assertEqual(self.sessions.call_count, 1)
+        self.assertTrue(self.w.quality.isEnabled())
+
+    def test_close_during_switch_does_not_reopen_camera(self):
+        self.preview()
+        self.choose_quality(1)
+        self.w.close()
+        until(lambda: not self.w.isVisible())
+        self.assertEqual(self.sessions.call_count, 1)
+
+    def test_switch_refuses_changed_source_before_reopening(self):
+        self.preview()
+        self.choose_quality(1)
+        self.w.photo = "another.png"
+        until(lambda: self.w.video is None)
+        self.assertEqual(self.sessions.call_count, 1)
+        self.assertIn("已变化", self.w.message.text())
+
+    def test_switch_never_opens_real_device_from_test_card(self):
+        self.w.try_card()
+        until(lambda: self.w.preview.source is not None)
+        self.assertFalse(self.w.quality.isEnabled())
+        self.choose_quality(1)
+        self.assertFalse(self.w.video.cancel.is_set())
+        self.w.play.click()
+        until(lambda: self.w.video is None)
+        self.assertEqual(self.sessions.call_count, 1)
+        self.assertEqual(self.w.camera.currentData(), (0, 0))
+        self.assertEqual(self.prefs.value("quality_choice"), 0)
+
+    def test_switch_locked_during_output_and_unlocked_on_return_to_preview(self):
+        self.w.select_mode(FACE)
+        self.preview()
+        self.w.send.click()
+        self.assertFalse(self.w.quality.isEnabled())
+        self.choose_quality(1)
+        until(lambda: self.w.shared)
+        self.assertFalse(self.w.quality.isEnabled())
+        self.w.send.click()
+        self.assertFalse(self.w.quality.isEnabled())
+        until(lambda: not self.w.shared)
+        self.assertTrue(self.w.quality.isEnabled())
+        self.assertEqual(self.sessions.call_count, 1)
+        self.assertEqual(self.w.quality.currentIndex(), 0)
+
+    def test_switch_waits_for_actual_camera_release(self):
+        self.preview()
+        released = Event()
+        try:
+            self.devices.release = lambda: released.wait(4)
+            self.choose_quality(1)
+            until(lambda: self.w.video is None)
+            self.assertIn("仍在退出", self.w.message.text())
+            self.assertEqual(self.sessions.call_count, 1)
+        finally:
+            released.set()
 
     def voice_engine(self, start_state="running"):
         voice = self.w.sound.worker.engine = Mock()

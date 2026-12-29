@@ -1,5 +1,6 @@
 """Synthetic expression landmarks and generated pixels only. No models or camera."""
 
+from concurrent.futures import ThreadPoolExecutor
 from unittest import TestCase
 from unittest.mock import Mock
 
@@ -448,6 +449,22 @@ class ProfileBlinkTests(TestCase):
             anchors[2, 0] = anchors[:2, 0].mean() + shift
             self.assertIs(expr.profile_blink(net, face, face, anchors), face)
         net.run.assert_not_called()
+
+    def test_prepared_profile_eye_is_exact_and_a_failed_read_is_not_retried(self):
+        anchors = self.anchors(0)
+        face, crop = generated(4), generated(1)
+        with ThreadPoolExecutor(1) as pool:
+            for score, calls in ((30, 2), (0, 1)):
+                values = [self.reading(mesh(left=0), score), self.reading(mesh())]
+                net = Mock()
+                net.run.side_effect = values
+                expected = expr.profile_blink(net, crop, face, anchors)
+                net.reset_mock()
+                net.run.side_effect = values
+                future = pool.submit(expr.profile_eye, net, crop, anchors)
+                actual = expr.profile_blink(net, crop, face, anchors, measured=future)
+                np.testing.assert_array_equal(actual, expected)
+                self.assertEqual(net.run.call_count, calls)
 
     def test_rejects_failed_geometry_and_does_not_repeat_a_blink(self):
         face = generated(1)

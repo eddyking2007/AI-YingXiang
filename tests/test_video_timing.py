@@ -39,12 +39,27 @@ class OutputClockTests(TestCase):
         clock.sent(image, 0.35)
         self.assertAlmostEqual(clock.tick, 0.39)
 
+    def test_late_wake_cannot_bunch_fresh_or_duplicate_writes(self):
+        clock, a, b = video._OutputClock(0), object(), object()
+        self.assertEqual(clock.deadline(a, False), 0)
+        clock.sent(a, 0)
+        clock.sent(a, 0.04)
+        # A 79 ms write leaves only 1 ms before the next scheduled tick.
+        clock.sent(b, 0.119)
+        self.assertAlmostEqual(clock.deadline(b, True), 0.139)
+        self.assertAlmostEqual(clock.deadline(object(), True), 0.139)
+        self.assertAlmostEqual(clock.deadline(b, False), 0.139)
+        clock.sent(b, 0.139)
+        self.assertAlmostEqual(clock.deadline(b, True), 0.16)
+        self.assertAlmostEqual(clock.deadline(object(), True), 0.159)
+
 
 class OutputTimingTests(TestCase):
-    def replay(self, polls, *, write_pause=0):
+    def replay(self, polls, *, write_pause=0, on_status=None):
         """Each poll supplies wall time, latest distinct capture and completed jobs."""
         self.now = 0.0
         self.sent, self.errors, self.statuses = [], [], []
+        self.previews = []
         camera = Mock()
         camera.timing = video._CaptureTiming(0, 0, 0)
         camera.read.return_value = None
@@ -62,6 +77,7 @@ class OutputTimingTests(TestCase):
         )
 
         def get(_timeout):
+            self.previews.append(None if session.last is None else int(session.last[-1, -1, 0]))
             step = next(polls, None)
             if step is None:
                 session.cancel.set()
@@ -89,6 +105,8 @@ class OutputTimingTests(TestCase):
         session.sharing.set()
         session.problem.connect(self.errors.append, Qt.DirectConnection)
         session.status.connect(self.statuses.append, Qt.DirectConnection)
+        if on_status:
+            session.status.connect(lambda text: on_status(text, session), Qt.DirectConnection)
         clock = SimpleNamespace(monotonic=lambda: self.now)
         with (patch.object(video, "time", clock), patch.object(video, "read_image", return_value=None),
               patch.object(video, "LatestCamera", return_value=camera),
@@ -96,6 +114,84 @@ class OutputTimingTests(TestCase):
             session.run()
         self.assertEqual(self.sent[-1], CARD)
         self.sent.pop()  # Device close always sends a final card.
+
+    def test_pause_after_selection_cannot_publish_old_or_queued_frames(self):
+        def pause(text, _session):
+            if text == "正在换脸" and self.now == 0.09:
+                self.now += 0.45
+
+        prior = [(0.04, 0.03, [(0.03, 109)]), (0.06, 0.05, [(0.05, 1)])]
+        for active in (False, True):
+            with self.subTest(active=active):
+                self.replay((prior if active else []) + [
+                    (0.09, 0.08, [(0.08, 110)]),
+                    (0.54, 0.50, [(0.10, 2), (0.40, 111), (0.50, 112)]),
+                    (0.57, 0.56, [(0.56, 113)]),
+                    (0.61, 0.60, [(0.60, 114)]),
+                ], on_status=pause)
+                self.assertFalse(self.errors)
+                self.assertEqual(self.sent, [CARD] + ([109] if active else []) + [CARD, 114])
+                self.assertEqual(self.previews[-4:], [CARD, CARD, CARD, 114])
+
+    def test_miss_that_expires_before_publication_immediately_masks_preview(self):
+        def pause(text, _session):
+            if text.startswith("正在重新定位"):
+                self.now += 0.04  # Short pause, but the earlier pose expires at 220 ms.
+
+        self.replay([
+            (0.04, 0.03, [(0.03, 110)]),
+            (0.20, 0.19, [(0.19, 1)]),
+            (0.24, 0.23, []),
+            (0.29, 0.28, [(0.28, 111)]),
+            (0.33, 0.32, [(0.32, 112)]),
+        ], on_status=pause)
+        self.assertFalse(self.errors)
+        self.assertEqual(self.sent, [CARD, 110, CARD, CARD, 112])
+        self.assertEqual(self.previews, [CARD, 110, CARD, CARD, CARD, 112])
+
+    def test_sharing_change_during_pause_rechecks_route_before_reopening(self):
+        def pause(text, session):
+            if text.startswith("正在重新定位"):
+                session.sharing.clear()
+                self.now += 0.19
+            elif text == "正在换脸" and self.now > 0.30:
+                session.sharing.set()
+
+        self.replay([
+            (0.04, 0.03, [(0.03, 110)]),
+            (0.06, 0.05, [(0.05, 1)]),
+            (0.25, 0.24, []),
+            (0.29, 0.28, [(0.28, 111)]),
+            (0.33, 0.32, [(0.32, 112)]),
+            (0.38, 0.37, [(0.325, 113)]),
+            (0.43, 0.42, [(0.42, 114)]),
+        ], on_status=pause)
+        self.assertFalse(self.errors)
+        self.assertEqual(self.sent, [CARD, 110, CARD, CARD, CARD, 114])
+        self.assertEqual(self.previews[2], CARD)
+
+    def test_calibration_can_pause_without_a_capture_clock(self):
+        self.now = 0
+        device, camera, engine = Mock(), Mock(), Mock()
+        session = video.VideoSession(Path("."), "", None, SIZE, camera_factory=camera,
+                                     virtual_factory=lambda _: device, engine_factory=engine)
+        session.sharing.set()
+        errors = []
+        session.problem.connect(errors.append, Qt.DirectConnection)
+
+        def wait(_timeout):
+            self.now += 0.45
+            if self.now >= 0.90:
+                session.cancel.set()
+
+        with (patch.object(video, "time", SimpleNamespace(monotonic=lambda: self.now)),
+              patch.object(session.cancel, "wait", side_effect=wait)):
+            session.run()
+        self.assertFalse(errors)
+        camera.assert_not_called()
+        engine.assert_not_called()
+        self.assertEqual(device.send.call_count, 3)  # open, regular send, close
+        self.assertTrue(all(call.args[0] is session.waiting for call in device.send.call_args_list))
 
     def test_pause_inside_get_cannot_resend_the_previous_frame(self):
         self.replay([
@@ -118,6 +214,17 @@ class OutputTimingTests(TestCase):
         ])
         self.assertFalse(self.errors)
         self.assertEqual(self.sent, [CARD, 110, 110, 112, CARD])
+
+    def test_late_write_coalesces_new_frames_but_cannot_delay_protection(self):
+        self.replay([
+            (0.04, 0.03, [(0.03, 110)]),
+            (0.119, 0.10, [(0.10, 111)]),
+            (0.120, 0.11, [(0.11, 112)]),
+            (0.140, 0.13, [(0.13, 113)]),
+            (0.141, 0.135, [(0.135, 2)]),
+        ], write_pause=0.079)
+        self.assertFalse(self.errors)
+        self.assertEqual(self.sent, [CARD, 110, 111, 113, CARD])
 
     def test_resume_allows_capture_to_wake_before_or_after_output(self):
         for first_poll in (4.10, 4.12):

@@ -12,7 +12,7 @@ import numpy as np
 
 from tools.self_check import _portrait
 from studio.swap import SwapEngine, _ARC, _align, _choose_provider, _landmarks, _soft_alpha
-from studio.swap import _grain, _match_light, _composite, _reference_gain, _reference_input
+from studio.swap import _background, _grain_detail, _match_light, _composite, _reference_gain, _reference_input
 
 
 class SwapTests(unittest.TestCase):
@@ -211,7 +211,8 @@ class SwapTests(unittest.TestCase):
         gray = np.indices((128, 128)).sum(axis=0) % 2
         original = np.repeat((118 + 14 * gray)[:, :, None], 3, axis=2).astype(np.uint8)
         patch = np.full_like(self.img, 145)
-        out = _grain(patch, original, np.eye(2, 3), (128, 128))
+        detail = _grain_detail(original, np.eye(2, 3), (128, 128))
+        out = cv2.add(patch, detail, dtype=cv2.CV_8U)
         self.assertLessEqual(cv2.norm(out, patch, cv2.NORM_INF), 7)
         self.assertGreater(np.std(out[66:80, 37:48]), 2)
         for x, y in ((46, 52), (82, 52), (64, 71), (64, 92)):
@@ -241,6 +242,36 @@ class SwapTests(unittest.TestCase):
             m = cv2.moments(frame[:, :, 0])
             return [m["m10"] / m["m00"], m["m01"] / m["m00"]]
         np.testing.assert_allclose(centre(low), centre(high), atol=0.1)
+
+    def test_same_frame_background_is_exact_for_both_output_resolutions(self):
+        rng = np.random.default_rng(59)
+        frame = rng.integers(0, 256, (363, 512, 3), dtype=np.uint8)
+        before = frame.copy()
+        alpha = rng.integers(0, 256, (128, 128), dtype=np.uint8)
+        with ThreadPoolExecutor(2) as pool:
+            for matrix in (np.eye(2, 3), np.array([[.4, .06, -55], [-.06, .4, 15]])):
+                prepared = pool.submit(_background, frame, matrix, alpha)
+                for size in (512, 128, 512):
+                    face = rng.integers(0, 256, (size, size, 3), dtype=np.uint8)
+                    expected = _composite(frame, face, matrix, alpha)
+                    out = _composite(frame, face, matrix, alpha, prepared=prepared)
+                    np.testing.assert_array_equal(out, expected)
+                    self.assertFalse(np.shares_memory(out, frame))
+        np.testing.assert_array_equal(frame, before)
+
+    def test_parallel_background_failure_drops_frame_and_clears_registration(self):
+        self.engine._restorer = Mock()
+        self.engine._restorer.run.return_value = [np.full((1, 3, 512, 512), .65, np.float32)]
+        self.engine._swapper.run.return_value = [np.full((1, 3, 128, 128), .6, np.float32)]
+        with ThreadPoolExecutor(2) as pool:
+            self.engine._workers = pool
+            self.assertIsNotNone(self.engine.process(self.img))
+            self.assertIsNotNone(self.engine._registration)
+            with patch("studio.swap._background", side_effect=RuntimeError("invalid field")):
+                self.assertIsNone(self.engine.process(self.img))
+            self.assertIsNone(self.engine._registration)
+            self.assertFalse(self.engine.tracking_miss)
+            self.assertIsNotNone(self.engine.process(self.img))
 
     def test_optional_expression_failure_keeps_only_the_synthesized_face(self):
         self.engine._swapper.run.return_value = [np.full((1, 3, 128, 128), 0.62, np.float32)]

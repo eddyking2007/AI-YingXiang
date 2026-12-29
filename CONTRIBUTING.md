@@ -24,6 +24,17 @@ python -m tools.check_turns /path/to/head-pose-face-detection-female.mp4 --start
 
 第二条使用完整链路，第三条仅关闭侧脸复核，仍使用同版本的防抖和合成。加 `--mirror` 可复查镜像，加 `--fps 8` 以每秒 8 帧的时钟模拟遮挡逻辑。模拟时钟与模型实际速度分开。程序不连接摄像头、不写入画面。输出的 `+` 为新画面，`=` 为停留，`?` 为重新确认，`-` 为遮挡。检测结果和人眼观感需分别验收。
 
+### 复测重新入镜
+
+在指定的原片帧之前插入半秒空画面，检查检测失败后是否清掉上一次定位，是否切换到遮挡卡，以及恢复时是否等待第二次有效检测。可以一次插入多处。下面的例子分别测左侧脸和镜像快速转头。
+
+```sh
+python -m tools.check_turns head-pose-face-detection-female.mp4 --start 1354 --count 62 --return-at 1360 --return-at 1370 --return-at 1398 --return-at 1410
+python -m tools.check_turns head-pose-face-detection-female.mp4 --start 506 --count 33 --mirror --return-at 509 --return-at 516 --return-at 524 --return-at 531
+```
+
+帧号从 0 开始，与原片一致。首次离场前没有新画面，或任一段没有恢复，命令返回非零退出码。插入的空画面不计入原片帧数和处理耗时。此处按原片顺序逐帧推理，不能推算真实摄像头或微信通话的等待时间。
+
 ### 复测眨眼和嘴型
 
 两端安装包都包含约 4.9 MB 的 Face Mesh V2。源码版可提前运行 `python -m studio.mesh_model` 缓存。运行前按上一节准备模型，以下命令不打开摄像头，不保存人脸或视频。

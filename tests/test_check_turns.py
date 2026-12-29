@@ -10,6 +10,56 @@ import numpy as np
 from tools import check_turns as turns
 
 
+class ReturnTests(TestCase):
+    def test_tracker_sees_empty_frames_before_confirmation_at_original_frame_numbers(self):
+        image = np.full((24, 32, 3), 175, np.uint8)
+        camera = Mock()
+        camera.read.return_value = True, image
+        engine = Mock(tracking_miss=True, status="missing", _registration=None)
+
+        def process(frame):
+            if frame[8, 8, 0] == 0:
+                return None
+            return frame - 60
+
+        engine.process.side_effect = process
+        with (patch.object(turns.cv2, "VideoCapture", return_value=camera),
+              patch.object(turns, "fit", side_effect=lambda frame, _: frame),
+              patch.object(turns, "marked", side_effect=lambda frame, _: frame)):
+            result, failures, _ = turns.replay(engine, "test", 101, 7, 12, True, returns=[102, 105])
+        self.assertEqual(result, ["new", "confirm", "new", "new", "confirm", "new", "new"])
+        self.assertFalse(failures)
+        self.assertEqual(camera.read.call_count, 7)
+        self.assertEqual(engine.process.call_count, 7 + 2 * 6)
+        engine.reset_tracking.assert_called_once()
+        camera.release.assert_called_once()
+
+    def test_real_loss_cannot_be_hidden_by_the_injected_one(self):
+        image = np.zeros((24, 32, 3), np.uint8)
+        engine = Mock(tracking_miss=True, status="missing", _registration=None)
+        engine.process.return_value = image
+        with self.assertRaisesRegex(RuntimeError, "误判"):
+            turns._leave(engine, image, turns.FrameGuard(object()), 2, 12)
+        engine.process.return_value = None
+        engine._registration = object()
+        with self.assertRaisesRegex(RuntimeError, "沿用"):
+            turns._leave(engine, image, turns.FrameGuard(object()), 2, 12)
+
+    def test_recovery_requires_a_new_frame_in_each_segment(self):
+        engine = Mock()
+        with (patch.object(turns, "SwapEngine", return_value=engine),
+              patch.object(turns, "verify", return_value=True), patch.object(turns, "_portrait"),
+              patch.object(turns, "replay") as replay, redirect_stdout(StringIO()) as out):
+            args = [__file__, "--start", "30", "--count", "6", "--return-at", "34", "--return-at", "31"]
+            replay.return_value = ["new", "confirm", "new", "new", "confirm", "cover"], {}, [1, 2]
+            self.assertEqual(turns.main(args), 1)
+            self.assertIn("第 34 帧重新入镜，本段未恢复", out.getvalue())
+            self.assertEqual(replay.call_args.kwargs["returns"], [31, 34])
+            replay.return_value[0][-1] = "new"
+            self.assertEqual(turns.main(args), 0)
+            self.assertIn("第 35 帧首次恢复", out.getvalue())
+
+
 def _profile(index=0):
     points = np.float32([[50, 52], [73, 52], [82, 72], [55, 91], [72, 91]])
     if index:
@@ -92,7 +142,8 @@ class ProfileEyeTests(TestCase):
         engine, mesh = Mock(), Mock()
         engine._mesh = mesh
 
-        def replay(*args, observe):
+        def replay(*args, observe, returns):
+            self.assertFalse(returns)
             self.assertIsNone(engine._mesh)
             observe("original", "output")
             return ["hold", "new"], {}, [0, 0]
