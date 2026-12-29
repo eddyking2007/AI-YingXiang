@@ -213,6 +213,44 @@ class SwapTests(unittest.TestCase):
         self.assertAlmostEqual(_reference_gain(profile, 1.28), 1.325)
         self.assertEqual(_reference_gain(_ARC + [8, 0], 1.42), 1.)
 
+    def test_stationary_narrow_profiles_dampen_reference_without_blending_pixels(self):
+        from studio.swap import _steady_profile_gain
+
+        crop = np.full((128, 128, 3), 126, np.uint8)
+        old_gray = crop[:, :, 0].copy()
+        for sign in (-1, 1):
+            points = np.float32([[59, 52], [69, 52], [64 + 13 * sign, 71], [59, 93], [69, 93]])
+            previous = SimpleNamespace(gain=1.333, rendered=points, gray=old_gray)
+            moved = points.copy()
+            moved[2, 0] -= 1.2 * sign
+            raw = _reference_gain(moved, previous.gain)
+            filtered = _steady_profile_gain(previous, crop, moved, raw)
+            self.assertLess(abs(filtered - previous.gain), .012)
+            self.assertLess(raw, filtered)
+            self.assertLess(filtered, previous.gain)
+            blink = crop.copy()
+            blink[42:54] = 40
+            blink[86:103] = 55
+            self.assertEqual(_steady_profile_gain(previous, blink, moved, raw), filtered)
+        self.assertTrue((crop == 126).all() and (old_gray == 126).all())
+
+    def test_reference_releases_on_turn_or_mismatch(self):
+        from studio.swap import _steady_profile_gain
+
+        crop = np.full((128, 128, 3), 126, np.uint8)
+        points = np.float32([[59, 52], [69, 52], [77, 71], [59, 93], [69, 93]])
+        previous = SimpleNamespace(gain=1.333, rendered=None, anchors=points, gray=crop[:, :, 0].copy())
+        other, widening = points.copy(), points.copy()
+        other[2, 0] = 51
+        widening[1, 0] = 78
+        for view in (other, widening, _ARC + [8, 0]):
+            self.assertEqual(_steady_profile_gain(previous, crop, view, 1.27), 1.27)
+        self.assertEqual(_steady_profile_gain(previous, crop, points, 1.), 1.)
+        previous.gain = 1.42
+        self.assertEqual(_steady_profile_gain(previous, crop, points, 1.26), 1.26)
+        crop[57:81, 52:80] = 138
+        self.assertEqual(_steady_profile_gain(previous, crop, points, 1.37), 1.37)
+
     def test_profile_strength_ramps_up_only_for_a_sustained_turn(self):
         for sign in (1, -1):
             profile = np.float32([[58, 52], [70, 52], [64 + 16 * sign, 71], [61, 93], [72, 93]])
@@ -391,6 +429,51 @@ class SwapTests(unittest.TestCase):
                     np.testing.assert_array_equal(out, expected)
                     self.assertFalse(np.shares_memory(out, frame))
         np.testing.assert_array_equal(frame, before)
+
+    def test_balanced_profile_mesh_overlaps_one_swap_only(self):
+        from threading import Event
+
+        self.engine._mesh = Mock()
+        anchors = np.float32([[57, 51], [70, 51], [79, 72], [58, 91], [69, 91]])
+        self.engine._live_alignment = Mock(return_value=(anchors, self.img, np.eye(2, 3)))
+        ready, started = Event(), Event()
+
+        def measure(*args):
+            ready.set()
+            started.wait(1)
+
+        def swap(*args):
+            if not ready.wait(1):
+                raise RuntimeError("Profile measurement did not start")
+            started.set()
+            return [np.full((1, 3, 128, 128), .6, np.float32)]
+
+        self.engine._swapper.run.side_effect = swap
+        with ThreadPoolExecutor(2) as pool:
+            self.engine._workers = pool
+            with patch("studio.swap.expression.profile_eye", side_effect=measure) as eye:
+                self.assertIsNotNone(self.engine.process(self.img))
+                eye.assert_called_once()
+            with patch("studio.swap.expression.profile_eye", side_effect=RuntimeError("mesh failed")):
+                with self.assertLogs("studio.swap", level="WARNING"):
+                    self.assertIsNotNone(self.engine.process(self.img))
+                self.assertIsNone(self.engine._mesh)
+
+    def test_balanced_profile_mesh_settled_even_if_swap_fails(self):
+        from concurrent.futures import Future
+
+        self.engine._mesh = Mock()
+        self.engine._workers = Mock()
+        pending = Future()
+        self.engine._workers.submit.return_value = pending
+        anchors = np.float32([[57, 51], [70, 51], [79, 72], [58, 91], [69, 91]])
+        self.engine._live_alignment = Mock(return_value=(anchors, self.img, np.eye(2, 3)))
+        self.engine._swapper.run.side_effect = RuntimeError("swap failed")
+        with patch("studio.swap.wait", side_effect=lambda tasks: tasks[0].set_result(None)):
+            self.assertIsNone(self.engine.process(self.img))
+        self.assertTrue(pending.done())
+        self.assertIsNone(self.engine._registration)
+        self.assertFalse(self.engine.tracking_miss)
 
     def test_parallel_background_failure_drops_frame_and_clears_registration(self):
         self.engine._restorer = Mock()

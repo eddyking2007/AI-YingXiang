@@ -22,11 +22,30 @@ class ReturnTests(TestCase):
             return np.full_like(frame, 55 if engine.process.call_count <= 5 else 175)
 
         engine.process.side_effect = process
-        missed, changes = turns.motion_cycle(engine, image)
+        positions = []
+        missed, changes = turns.motion_cycle(engine, image, positions=positions)
         self.assertEqual(missed, [(5, "角度过大")])
         self.assertEqual(changes, [0.] * 26)
+        self.assertEqual(positions, [*range(1, 5), *range(7, 29)])
         self.assertEqual(engine.process.call_count, 29)
         engine.reset_tracking.assert_called_once()
+
+    def test_motion_peak_after_gap_refers_to_actual_steps(self):
+        image = np.full((128, 192, 3), 114, np.uint8)
+        engine = Mock(status="角度过大")
+        engine._live_alignment.return_value = (np.float32([[640, 360]] * 5), None, None)
+
+        def process(frame):
+            step = engine.process.call_count - 1
+            if step in (3, 4, 8):
+                return None
+            return np.full_like(frame, 45 if step < 22 else 65)
+
+        engine.process.side_effect = process
+        positions = []
+        _, changes = turns.motion_cycle(engine, image, positions=positions)
+        self.assertEqual(positions[int(np.argmax(changes))], 22)
+        self.assertEqual(max(changes), 20.)
 
     def test_motion_cycle_reports_unusable_start_before_rendering(self):
         engine = Mock()

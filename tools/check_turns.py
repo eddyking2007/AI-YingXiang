@@ -242,7 +242,7 @@ def replay(engine, clip, start, count, fps, mirror, *, observe=None, returns=())
     return states, failures, np.percentile(times, [50, 95]).round(2).tolist()
 
 
-def motion_cycle(engine, frame):
+def motion_cycle(engine, frame, *, positions=None):
     """Exercise detector grid crossings with known translation, roll and zoom."""
     engine.reset_tracking()
     frame = fit(frame, (1280, 720))
@@ -276,6 +276,10 @@ def motion_cycle(engine, frame):
         sample = cv2.getRectSubPix(aligned, (108, 136), center)
         if previous is not None:
             changes.append(float(cv2.absdiff(sample, previous).mean()))
+            # A missing result removes both adjacent pairs. List indices
+            # alone no longer identify the step to replay after a gap.
+            if positions is not None:
+                positions.append(k)
         previous = sample
     return missed, changes
 
@@ -401,14 +405,18 @@ def main(argv=None):
                 parser.error("无法读取指定帧")
         finally:
             video.release()
+        positions = []
         try:
-            missed, changes = motion_cycle(engine, cv2.flip(frame, 1) if args.mirror else frame)
+            missed, changes = motion_cycle(engine, cv2.flip(frame, 1) if args.mirror else frame,
+                                            positions=positions)
         except (ValueError, RuntimeError) as error:
             parser.error(f"原片第 {args.start} 帧，{error}")
         print(f"受控运动生成 {29-len(missed)}/29，失败位置及原因", missed)
         if changes:
             print(f"补偿已知运动后的相邻帧灰度平均绝对差 {np.mean(changes):.3f}，共 {len(changes)} 对")
-            print(f"灰度差 P90 {np.percentile(changes, 90):.3f}，最大值 {max(changes):.3f}")
+            peak = positions[int(np.argmax(changes))]
+            print(f"灰度差 P90 {np.percentile(changes, 90):.3f}，最大值 {max(changes):.3f}，"
+                  f"运动位置 {peak - 1} → {peak}（从 0 开始）")
         return int(bool(missed))
     if args.sweep_edges:
         return sweep_edges(engine, args.clip, args.start, args.mirror)

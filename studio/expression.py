@@ -444,14 +444,27 @@ def _light_lips(face, points, photo, weight, closed=0.):
 
 def _lip_light(patch, fraction, pos, upper, lower, scale, weight, tone):
     """Soften short dark creases and narrow gaps bracketed by tooth highlights."""
+    full = patch
+    gray = cv2.cvtColor(full, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    local = cv2.blur(gray, (10 * scale + 1, 8 * scale + 1))
+    # Corner relief vanishes outside the centre band. Other corrections
+    # are zero outside the current lip contours. Preserve the full blur
+    # above; the horizontal closing below never crosses a row boundary.
+    rows = slice(None)
+    if scale > 1:
+        active = (np.abs(pos) < 5.2) | ((pos > upper) & (pos < lower))
+        used = np.flatnonzero(active.any(axis=1))
+        if not len(used):
+            return full.copy()
+        rows = slice(used[0], used[-1] + 1)
+        patch, gray, local = full[rows], gray[rows], local[rows]
+        fraction, pos, upper, lower = fraction[rows], pos[rows], upper[rows], lower[rows]
     edge = np.minimum(fraction, 1 - fraction)
-    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
     highlight = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, np.ones((1, 4 * scale + 1), np.uint8))
     support = ease((highlight - 100) / 58) * ease((lower - upper - 2) / 3)
     support *= ease((pos - upper) / 1.8) * ease((lower - pos) / 1.5) * ease((edge - 0.04) / 0.15)
     lift = np.clip(highlight - gray, 0, 100) * 0.55 * support
     corners = ease((0.30 - np.abs(edge)) / 0.19) * ease((5.2 - np.abs(pos)) / 3.5)
-    local = cv2.blur(gray, (10 * scale + 1, 8 * scale + 1))
     delta = np.clip(local - gray - 6, 0, 40) * corners * 0.48
     inc = delta + lift
     # Do not stretch a narrow row of upper teeth into the shadow below.
@@ -479,7 +492,9 @@ def _lip_light(patch, fraction, pos, upper, lower, scale, weight, tone):
     # Keep teeth warm even when sharpening produced a green colour cast.
     cast = np.clip(g - (b + r) * 0.5, 0, 12) * inside * ease((gray - 61) / 40)
     adjustment = cv2.merge((blue, green - cast * 0.8, red + cast))
-    return cv2.add(patch, adjustment * weight, dtype=cv2.CV_8U)
+    result = full.copy()
+    cv2.add(patch, adjustment * weight, dst=result[rows], dtype=cv2.CV_8U)
+    return result
 
 
 def _lid(patch, ratio, gap, distance, scale):

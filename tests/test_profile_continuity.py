@@ -122,6 +122,68 @@ class ProfileContinuityTests(TestCase):
             lift = _lower_lip_light(live, target, u, v, 9., 106., 106., photo)
             self.assertEqual(float(lift.max()), 0)
 
+    def test_closed_crease_trailing_onto_skin_is_relieved_only_outside_the_lip(self):
+        face = self.base.copy()
+        face[88:96, 48:53] = (80, 86, 115)
+        for scale in (1, 4):
+            for flipped in (False, True):
+                def orient(im):
+                    return cv2.flip(im, 1) if flipped else im
+
+                p = self.p if not flipped else self.p[[1, 0, 2, 4, 3]] * [-1, 1] + [127, 0]
+                f = cv2.resize(orient(face), (128 * scale,) * 2, interpolation=cv2.INTER_NEAREST)
+                args = (f, p, self.photo)
+                out = orient(_profile_corner(*args, crop=orient(self.c)))
+                with patch('studio.profile_render._cheek_shadow', return_value=0.):
+                    control = orient(_profile_corner(*args, crop=orient(self.c)))
+                diff = out.astype(int) - control
+                self.assertGreater(diff[91 * scale, 50 * scale, 1], 2)
+                self.assertGreaterEqual(diff.min(), 0)
+                self.assertLessEqual(diff.max(), 5)
+                np.testing.assert_array_equal(diff[:, :, 0], diff[:, :, 2])
+                # Exclude the actual corner, upper and lower lips, nose and distant cheek.
+                diff[87 * scale:97 * scale, 47 * scale:54 * scale] = 0
+                self.assertFalse(diff.any())
+
+    def test_outer_shadow_fades_as_the_visible_lip_widens(self):
+        face = self.base.copy()
+        face[88:96, 48:53] = (80, 86, 115)
+        levels = []
+        for width in np.arange(8., 12.125, .125):
+            p = self.p.copy()
+            p[4, 0] = p[3, 0] + width
+            image = _profile_corner(face, p, self.photo, crop=self.c)
+            levels.append(int(image[91, 50, 1]))
+        self.assertGreater(levels[0], levels[-1] + 2)
+        self.assertEqual(levels[-1], face[91, 50, 1])
+        self.assertTrue(set(np.diff(levels)) <= {-1, 0})
+
+    def test_outer_shadow_preserves_existing_folds_hair_makeup_and_speech(self):
+        face = self.base.copy()
+        face[88:96, 48:53] = (80, 86, 115)
+
+        def unchanged(generated, live, points=self.p, tone=self.photo):
+            result = _profile_corner(generated, points, tone, crop=live)
+            with patch('studio.profile_render._cheek_shadow', return_value=0.):
+                control = _profile_corner(generated, points, tone, crop=live)
+            np.testing.assert_array_equal(result, control)
+
+        for color in ((77, 79, 85), (53, 55, 123)):
+            shaded = face.copy()
+            shaded[87:97, 47:54] = color
+            unchanged(shaded, self.c)
+        wrinkle = self.c.copy()
+        wrinkle[88:96, 48:53] = (71, 77, 107)
+        unchanged(face, wrinkle)
+        unchanged(face, self.c, tone=(.43, .51))
+        wide = self.p.copy()
+        wide[4, 0] = 70
+        unchanged(face, self.c, points=wide)
+        for value in (15, 224):
+            opened = self.c.copy()
+            opened[91:96, 58:62] = value
+            unchanged(face, opened)
+
 
 class ProfileLipMeasurementTests(TestCase):
     def test_lip_contrast_changes_exclude_gaps_and_follow_real_changes(self):

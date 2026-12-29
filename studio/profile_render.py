@@ -123,6 +123,39 @@ def _lower_lip_light(live, projected, u, v, width, cheek, skin, photo):
         upper - projected, 0, amount)
 
 
+def _cheek_shadow(patch, live, projected, u, v, width, photo):
+    """Fade an overlong closed crease only on the skin behind the corner."""
+    support = _smoothstep((12 - width) / 3.5) * _smoothstep((photo[1] - .60) / .17)
+    if not support:
+        return 0.
+
+    # Compare two neighbouring strips at the same height. A fold already
+    # present in the live cheek should remain. Transfer no live detail.
+    height = _smoothstep((4.5 - abs(v + 1.5)) / 2.5)
+    strip = height * (_smoothstep((-u - 8) / 2) * _smoothstep((u + 11) / 1.))
+    edge = height * (_smoothstep((u + 9) / 2.5) * _smoothstep((-u - 2.5) / 2.5))
+    strip /= strip.sum()
+    inside = edge / edge.sum()
+    skin = float((projected * strip).sum())
+    cheek = float((live * strip).sum())
+    gain = skin / max(1., cheek)
+    deficit = min(skin, gain * float((live * inside).sum())) - float((projected * inside).sum())
+    if deficit <= 1:
+        return 0.
+
+    # A desaturated band can be stubble, a red one can be lipstick.
+    red = cv2.subtract(patch[:, :, 2], patch[:, :, 1], dtype=cv2.CV_32F)
+    pigment = float((red * strip).sum())
+    support *= _smoothstep((pigment - 6) / 8)
+    mismatch = abs(float((red * inside).sum()) - pigment) / max(1., pigment)
+    support *= _smoothstep((.27 - mismatch) / .15)
+    if not support:
+        return 0.
+    amount = min(deficit - 1, 5., .05 * skin)
+    edge *= _smoothstep((.5 - abs(red / pigment - 1)) / .25)
+    return edge * support * np.clip(skin - projected, 0, amount)
+
+
 def _profile_corner(face, anchors, photo=None, *, crop=None):
     """Relieve a dark pit at the visible end after the frontal correction fades."""
     span = anchors[1, 0] - anchors[0, 0]
@@ -203,9 +236,12 @@ def _profile_corner(face, anchors, photo=None, *, crop=None):
             lift += outer * (8 * np.tanh(remaining / 9)) * strength * confidence
             seam = _seam_support(crop, anchors)
             if seam > 0:
-                warmth = _lower_lip_light(live, gray + lift, u, v, width, cheek, light, photo)
-                warmth *= strength * confidence * seam
+                projected = gray + lift
+                closed = strength * confidence * seam
+                warmth = _lower_lip_light(live, projected, u, v, width, cheek, light, photo)
+                warmth *= closed
                 lift += warmth
+                lift += closed * _cheek_shadow(patch, live, projected, u, v, width, photo)
     if lift.max() < 0.5:
         return face
     result = face.copy()

@@ -47,6 +47,27 @@ class ImageArithmeticTests(TestCase):
                 self.assertFalse(np.array_equal(expected, face))
                 np.testing.assert_array_equal(swap._correct_corners(face, corners), expected)
 
+    def test_high_resolution_lip_rows_match_full_blur_and_preserve_input(self):
+        patch = self.rng.integers(0, 256, (192, 264, 3), dtype=np.uint8)
+        before = patch.copy()
+        y, x = np.indices(patch.shape[:2], np.float32)
+        fraction = (x - 132) / 112 + .5
+        position = (y - 96 + .15 * x) / 4
+        for aperture in (0., 8.):
+            upper = np.full_like(x, -aperture)
+            lower = np.full_like(x, aperture)
+            args = upper, lower, 4, .87, (.83, .23)
+            result = expression._lip_light(patch, fraction, position, *args)
+            # The first column is entirely outside the horizontal support.
+            # Mark it as central vertically to force computation of every row.
+            full = position.copy()
+            full[:, 0] = 0.
+            expected = expression._lip_light(patch, fraction, full, *args)
+            self.assertFalse(np.array_equal(result, patch))
+            np.testing.assert_array_equal(result, expected)
+            np.testing.assert_array_equal(patch, before)
+            self.assertFalse(np.shares_memory(result, patch))
+
     def test_enamel_shadow_neutralizes_green_in_bgr_order(self):
         # A uniform band with full cavity and cast weights, no edge relief.
         patch = np.full((12, 16, 3), (120, 195, 145), dtype=np.uint8)

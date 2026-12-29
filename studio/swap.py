@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
@@ -170,6 +170,28 @@ def _reference_gain(anchors, previous=None, *, initial_view=False):
     # Release the filter before a change reaches the normal ramp rate.
     steady *= _smoothstep((.03 - abs(difference)) / .017) * _smoothstep((1.42 - gain) / .02)
     return float(gain - .72 * steady * difference)
+
+
+def _steady_profile_gain(previous, crop, anchors, gain):
+    """Dampen changes of the reference only for matching, stationary profiles."""
+    prior = previous.gain
+    if min(prior, gain) <= 1.24 or gain == prior:
+        return gain
+    # A pixel of far-eye jitter can radically move the projected nose.
+    # Require foreshortening on the same side in both aligned crops. The
+    # previous crop is used only to check motion, never to render the face.
+    old = previous.rendered if previous.rendered is not None else previous.anchors
+    span = max(anchors[1, 0] - anchors[0, 0], old[1, 0] - old[0, 0])
+    if span >= 15 or (old[2, 0] - old[:2, 0].mean()) * (anchors[2, 0] - anchors[:2, 0].mean()) <= 0:
+        return gain
+    # Measure the bridge and nose between the lids and mouth. A blink or
+    # a moving lip alone should not cause the identity to change.
+    region = np.s_[55:83, 43:87]
+    now = cv2.cvtColor(crop[region], cv2.COLOR_BGR2GRAY)
+    change = cv2.mean(cv2.absdiff(now, previous.gray[region]))[0]
+    stable = _smoothstep((15 - span) / 3) * _smoothstep((1.65 - change) / .8)
+    stable *= _smoothstep((.12 - abs(gain - prior)) / .045)
+    return float(gain + .84 * stable * (prior - gain))
 
 
 def _reference_input(latent, profile, gain):
@@ -963,6 +985,7 @@ class SwapEngine:
             points, crop, matrix = self._live_alignment(frame_bgr)
             _check_frame_margin(frame_bgr.shape, points, matrix,
                                 previous is not None and previous.current(frame_bgr.shape))
+            refined = None
             if previous is not None:
                 refined = previous.refine(crop, points, matrix, frame_bgr.shape)
                 if refined is not None:
@@ -990,12 +1013,27 @@ class SwapEngine:
                 gain = _reference_gain(anchors, initial_view=side in self._turn_views)
             else:
                 gain = _reference_gain(anchors, last_gain)
+                if last_gain is not None and refined is not None and obstruction is None:
+                    gain = _steady_profile_gain(previous, crop, anchors, gain)
             inputs = {
                 self._image.name: data.astype(_input_type(self._image), copy=False),
                 self._identity.name: _reference_input(
                     self._latent, self._turn_reference(anchors, gain), gain),
             }
-            output = self._swapper.run(None, inputs)[0]
+            workers = getattr(self, "_workers", None)
+            eye = None
+            if (workers is not None and not self.enhancing and live is None
+                    and obstruction is None and getattr(self, "_mesh", None) is not None):
+                # In balanced mode there is no restoration pass to overlap.
+                # The side-view mesh reads only the current aligned crop.
+                eye = workers.submit(expression.profile_eye, self._mesh, crop, anchors)
+            try:
+                output = self._swapper.run(None, inputs)[0]
+            finally:
+                # Even a failed swap cannot leave a mesh call running into
+                # the next frame. Optional errors stay with profile_blink.
+                if eye is not None and not eye.done():
+                    wait([eye])
             if output.shape != (1, 3, 128, 128) or not np.isfinite(output).all():
                 raise ValueError("换脸模型输出异常")
             rgb = np.clip(output[0].transpose(1, 2, 0) * 255, 0, 255).astype(np.uint8)
@@ -1007,14 +1045,14 @@ class SwapEngine:
             face = _balance_lower_face(face)
             if live is not None:
                 generated = self._measure_expression(face)
-            background = eye = None
+            background = None
             lid_gaps = []
-            workers = getattr(self, "_workers", None)
-            if self.enhancing and workers is not None:
+            if workers is not None:
                 # Independent CPU work for this frame only. No camera read
                 # ahead and no concurrent calls on the same model session.
                 background = workers.submit(_background, frame_bgr, matrix, mask)
-                if generated is None and getattr(self, "_mesh", None) is not None and obstruction is None:
+                if (self.enhancing and generated is None and obstruction is None
+                        and getattr(self, "_mesh", None) is not None):
                     eye = workers.submit(expression.profile_eye, self._mesh, crop, anchors)
             if self.enhancing:
                 try:
