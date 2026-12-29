@@ -48,7 +48,7 @@ def prepare(folder: Path, report=print, cancelled=lambda: False):
             try:
                 msg = f"正在下载视频模型 {i}/3"
                 report(msg)
-                req = urllib.request.Request(BASE + key, headers={"User-Agent": "AI-YingXiang/0.2"})
+                req = urllib.request.Request(BASE + key, headers={"User-Agent": "AI-YingXiang/0.3"})
                 with urllib.request.urlopen(req, timeout=30) as src, tmp.open("wb") as f:
                     last = 0
                     while chunk := src.read(1024 * 512):

@@ -14,4 +14,6 @@
 | pyvirtualcam、cv2-enumerate-cameras | 设备输出和识别 | [pyvirtualcam](https://github.com/letmaik/pyvirtualcam)、[cv2-enumerate-cameras](https://github.com/lukehugh/cv2_enumerate_cameras)，pyvirtualcam 标注 GPL-2.0，组合分发前需核对版本兼容性与相关条款。其他组件详见各发行包许可 |
 | CPython | Windows 与 Mac 运行环境 | [CPython](https://www.python.org/psf/license/) 和 [Astral 独立运行时](https://github.com/astral-sh/python-build-standalone) |
 
-[OBS](https://obsproject.com/download)、[BlackHole](https://github.com/ExistentialAudio/BlackHole) 与 [VB-CABLE](https://vb-audio.com/Cable/) 由用户从各自官网单独安装。AI映像不分发微信，不修改微信程序，也不读取聊天记录。
+[OBS](https://obsproject.com/download)、[BlackHole](https://github.com/ExistentialAudio/BlackHole) 与 [VB-CABLE](https://vb-audio.com/Cable/) 可由组件向导从官方源下载并校验，再由用户通过官方界面安装。AI映像不分发微信，不修改微信程序，也不读取聊天记录。
+
+安装向导中可选的示例音色「つくよみちゃん」来自 VCClient 的音色库。作者为夢前黎，使用前请阅读[模型条款](https://huggingface.co/wok000/vcclient_model/resolve/c46962577db8cf3fba2b3fc3526af98eb6611840/v2.1/sample/tsukuyomi/terms_of_use.txt)及[语料库说明](https://tyc.rei-yumesaki.net/material/corpus/)。该音色只能在 VCClient 中使用，不随本仓库分发。

@@ -11,6 +11,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 APP_ID = "io.github.eddyking2007.ai-yingxiang"
+VERSION = "0.3.0"
 
 PY = "python3.11"
 SITE = Path("lib") / PY / "site-packages"
@@ -60,8 +61,8 @@ def package():
     info = plistlib.loads(plist.read_bytes())
     info.update(
         {
-            "CFBundleShortVersionString": "0.2.0",
-            "CFBundleVersion": "0.2.0",
+            "CFBundleShortVersionString": VERSION,
+            "CFBundleVersion": VERSION,
             "LSMinimumSystemVersion": "14.0",
             "CFBundleDevelopmentRegion": "zh_CN",
             "NSCameraUsageDescription": "AI映像使用摄像头在本机预览和生成经处理的视频画面。",
@@ -98,9 +99,48 @@ def package():
                 previous.rename(destination)
             raise
     print(destination)
+    return destination
+
+
+def installer(app):
+    """Build a per-user Installer package without privileged or postinstall scripts."""
+    with tempfile.TemporaryDirectory(dir=ROOT / ".work") as td:
+        folder = Path(td)
+        root = folder / "payload"
+        root.mkdir()
+        shutil.copytree(app, root / app.name, symlinks=True)
+        props = folder / "components.plist"
+        run("/usr/bin/pkgbuild", "--analyze", "--root", root, props)
+        components = plistlib.loads(props.read_bytes())
+        for component in components:
+            component.update(BundleIsRelocatable=False, BundleOverwriteAction="upgrade",
+                             BundleHasStrictIdentifier=True, BundleIsVersionChecked=True)
+        props.write_bytes(plistlib.dumps(components))
+        ident = APP_ID + ".user"
+        run("/usr/bin/pkgbuild", "--root", root, "--install-location", "/Applications",
+            "--identifier", ident, "--version", VERSION, "--component-plist", props,
+            folder / "Client.pkg")
+        distribution = folder / "Distribution.xml"
+        distribution.write_text(f"""<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+  <title>AI映像 {VERSION}</title>
+  <domains enable_currentUserHome="true" enable_anywhere="false" enable_localSystem="false"/>
+  <options customize="never" require-scripts="false" hostArchitectures="arm64"/>
+  <volume-check><allowed-os-versions><os-version min="14.0"/></allowed-os-versions></volume-check>
+  <choices-outline><line choice="app"/></choices-outline>
+  <choice id="app" visible="false" title="AI映像"><pkg-ref id="{ident}"/></choice>
+  <pkg-ref id="{ident}" version="{VERSION}" auth="none">Client.pkg</pkg-ref>
+</installer-gui-script>
+""", encoding="utf-8")
+        target = ROOT / "dist" / f"AI映像-{VERSION}-macOS-arm64.pkg"
+        run("/usr/bin/productbuild", "--distribution", distribution, "--package-path", folder,
+            folder / "Installer.pkg")
+        (folder / "Installer.pkg").replace(target)
+        print(target)
+        return target
 
 
 if __name__ == "__main__":
     if sys.platform != "darwin" or platform.machine() != "arm64":
         raise SystemExit("需要 Apple 芯片 Mac。")
-    package()
+    installer(package())

@@ -2,35 +2,39 @@
 
 本地运行的桌面音视频工具。可单独预览单人换脸、单独使用 AI 变声，或同时将两路效果送到虚拟设备，供电脑版微信等通话软件选用。
 
-**开发预览版 · 0.2.0**　面向 Windows 11 x64 和 macOS 14 以上的 Apple 芯片 Mac。已在 Mac 验证界面和合成素材处理。Windows 真机、虚拟驱动与微信对端通话仍待验证。使用前请确认素材和模型的使用权限，并告知对方使用了 AI 效果。
+**安装测试版 · 0.3.0**　面向 Windows 11 x64 和 macOS 14 以上的 Apple 芯片 Mac。已在 Mac 验证界面和合成素材处理。Windows 真机、虚拟驱动与微信对端通话仍待验证。使用前请确认素材和模型的使用权限，并告知对方使用了 AI 效果。
 
 ![AI映像桌面客户端，模拟无摄像头环境](assets/preview.png)
 
-## 先试用，不用填配置
+## 安装和首次使用
 
-[下载源码 ZIP](https://github.com/eddyking2007/AI-YingXiang/archive/refs/heads/main.zip) 并完整解压到可写目录。首次准备需要联网，启动脚本在项目内准备 Python 3.11 和依赖，不修改系统默认 Python。
+| 平台 | 安装文件 | 安装后打开 |
+| --- | --- | --- |
+| Apple 芯片 Mac，macOS 14+ | `AI映像-0.3.0-macOS-arm64.pkg` | 个人「应用程序」中的 AI映像 |
+| Windows 11 x64 | `AI映像-0.3.0-Windows-x64-Setup.exe` | 开始菜单中的 AI映像 |
 
-| 电脑 | 启动方法 |
-| --- | --- |
-| Windows 11 x64 | 双击 `Windows启动.bat`，等待窗口出现。使用时保留启动窗口。 |
-| Apple 芯片 Mac | 双击 `Mac启动.command`。若解压后没有执行权限，在项目目录运行 `bash Mac启动.command`。 |
+安装版包含 Python 与应用依赖。测试构建尚未使用发行商证书签名，Mac 版未经 Apple 公证。系统可能拦截下载的程序。当前仓库提供源码与构建脚本，安装文件在本地构建输出中，GitHub 的 Download ZIP 是源码。
 
-打开「画面」并点 **试用测试卡**。无需照片、音色、模型、摄像头或虚拟驱动即可检查本机预览。不会自动接听微信，也不会修改微信设置。
+1. **打开 AI映像**。首次会显示「准备通话组件」。想先看本机画面可点「试用测试卡」，这一步不依赖照片、音色、模型、虚拟设备或联网。
+2. **点「一键准备」**。只勾选需要的功能，阅读适用的模型和示例音色条款。程序会检查已有组件、下载缺失文件并校验。预留约 2 GB 可用空间。无本地音色时可通过 VCClient 获取示例音色，或稍后在声音页自行导入。
+3. **完成系统安装**。需要虚拟设备时，在标为「待安装」的项目旁点「打开安装包」。按官方界面完成安装、授权和必要的重启，再点「安装与检测」重新检查。检测到设备只表示系统能列出它。
+
+若从源码运行，请[下载并完整解压源码](https://github.com/eddyking2007/AI-YingXiang/archive/refs/heads/main.zip)，双击 `Windows启动.bat` 或 `Mac启动.command`，首次联网准备环境。程序不更改默认设备，不代接微信通话。
 
 ## 只开启需要的功能
 
 - **只用画面**　选择一张获准使用的单人正脸照和实体摄像头，点「开始预览」。首次使用会显示人脸模型条款，确认适用后按需下载约 469 MB。建议从流畅模式开始。
-- **只用声音**　打开「声音」，等待语音引擎和共享组件准备完成。核对所选音色条款后下载，或导入可信的 RVC v2 `.pth`。输入选实体麦克风，输出选耳机试听，或选下表的虚拟声卡，再点「开启变声」。
+- **只用声音**　打开「声音」，使用已准备的音色。也可核对其他音色条款后下载，或导入可信的 RVC v2 `.pth`。输入选实体麦克风，输出选耳机试听，或选下表的虚拟声卡，再点「开启变声」。
 - **两路一起用**　选好音色与虚拟声卡，回到「画面」，勾选「开启虚拟摄像头时同时变声」，点「开启双路输出」。等待变声运行时，虚拟摄像头显示遮挡卡。结束通话后点「全部停止」。
 
 ## 接入电脑版微信
 
-只为需要的通路安装驱动。视频安装 [OBS Studio](https://obsproject.com/download)，Mac 使用 OBS 30 或更新版并按提示批准[摄像头扩展](https://obsproject.com/kb/virtual-camera-troubleshooting)。首次启用后停止 OBS 的虚拟摄像头并退出 OBS，让 AI映像使用发送端。音频按系统安装下表所列驱动。程序内也有「微信接入指南」。
+只为需要的通路安装驱动。视频安装 [OBS Studio](https://obsproject.com/download)，Mac 使用 OBS 30 或更新版并按提示批准[摄像头扩展](https://obsproject.com/kb/virtual-camera-troubleshooting)。Mac 安装 OBS 时将应用拖入「应用程序」。首次启用后停止 OBS 的虚拟摄像头并退出 OBS，让 AI映像使用发送端。音频按系统安装下表所列驱动。程序内也有「微信接入指南」。
 
 | 系统 | 音频驱动 | AI映像的变声输出 | 微信的麦克风 |
 | --- | --- | --- | --- |
 | Windows | [VB-CABLE](https://vb-audio.com/Cable/) | CABLE Input | CABLE Output |
-| Mac | [BlackHole 2ch](https://existential.audio/blackhole/) | BlackHole 2ch | BlackHole 2ch |
+| Mac | [VB-Cable](https://vb-audio.com/Cable/) 或 [BlackHole 2ch](https://existential.audio/blackhole/) | 选择已安装的虚拟声卡 | 与 AI映像的输出同名 |
 
 微信摄像头选 **OBS Virtual Camera**，扬声器选耳机。首次测试先遮住实体镜头、将实体麦克风硬件静音，用测试卡和知情朋友确认设备。微信可能先开默认设备，每次通话请复核。单路模式下，另一路需在微信内自行关闭。
 
@@ -46,6 +50,7 @@ Python 3.11 和 PySide6 负责同一套界面与会话逻辑。图像用 OpenCV 
 
 | 目录 | 内容 |
 | --- | --- |
+| `studio/setup.py`、`studio/drivers.py` | 准备组件、检查设备、校验官方安装包 |
 | `studio/window.py`、`studio/sound.py` | 窗口、设备建议、联动启停 |
 | `studio/video.py`、`studio/swap.py`、`studio/models.py` | 摄像头、推理、合成、模型校验与输出 |
 | `studio/voice.py`、`studio/vcclient.py` | 音色、变声服务及音频设备 |

@@ -20,11 +20,12 @@ from .visuals import Screen, Picker, Meter, brand, button, label
 from .sound import Sound, call_output
 from .video import cameras, VideoSession
 from .models import TERMS, TERMS_KEY
+from .setup import Setup, WIZARD_KEY
 
 MAC = sys.platform == "darwin"
 MIC = "BlackHole 2ch" if MAC else "CABLE Output"
 LINE = "BlackHole 2ch" if MAC else "CABLE Input"
-LINE_LINK = "https://existential.audio/blackhole/" if MAC else "https://vb-audio.com/Cable/"
+LINE_LINK = "https://vb-audio.com/Cable/"
 OBS = "https://obsproject.com/download"
 
 
@@ -97,6 +98,7 @@ class Studio(QWidget):
             label("  视频替身", "dim"),
             None,
             label("●   本机处理", "badge"),
+            button("安装与检测", self.setup_components, "regular", 35),
             button("微信接入指南", self.guide, "quiet", 35),
         )
         page.addLayout(head)
@@ -248,6 +250,11 @@ class Studio(QWidget):
         else:
             self.send.setText("停止虚拟摄像头" if self.shared else "开启虚拟摄像头")
 
+    def wechat_mic(self):
+        if MAC and "vb-cable" in self.sound.sink.currentText().lower():
+            return "VB-Cable"
+        return MIC
+
     def paired_ready(self):
         if not self.sync.isChecked():
             return True
@@ -262,7 +269,7 @@ class Studio(QWidget):
         ):
             return True
         self.tab(1)
-        self.warn("联动变声需要可用的音色、麦克风和 " + LINE + "。请先在声音面板完成设置。")
+        self.warn("联动变声需要可用的音色、麦克风和 " + ("VB-Cable 或 " if MAC else "") + LINE + "。请先在声音面板完成设置。")
         return False
 
     def leave_pair(self):
@@ -382,7 +389,7 @@ class Studio(QWidget):
         if self.joined and self.video and self.video.sharing.is_set():
             if state == "running" and self.video.hold.is_set():
                 self.video.hold.clear()
-                self.hint(f"本机双路输出中。请在微信选择 OBS Virtual Camera 和 {MIC}。")
+                self.hint(f"本机双路输出中。请在微信选择 OBS Virtual Camera 和 {self.wechat_mic()}。")
             elif state == "error" or (state == "stopped" and self.sound.pending != "start"):
                 self.video.hold.set()
                 self.video.sharing.clear()
@@ -524,7 +531,7 @@ class Studio(QWidget):
                 self.joined = True
                 if self.sound.state == "running":
                     self.video.hold.clear()
-                    self.hint(f"本机双路输出中。请在微信选择 OBS Virtual Camera 和 {MIC}。")
+                    self.hint(f"本机双路输出中。请在微信选择 OBS Virtual Camera 和 {self.wechat_mic()}。")
                 else:
                     self.hint("正在准备变声，虚拟摄像头暂时显示遮挡卡。")
                     self.sound.toggle()
@@ -588,6 +595,19 @@ class Studio(QWidget):
         else:
             e.accept()
 
+    def setup_components(self):
+        if self.video or self.sound.pending or self.sound.wanted_sample or self.sound.state in ("running", "loading", "starting"):
+            self.hint("请先停止预览、输出或音色下载，再打开安装与检测。")
+            return
+        wizard = Setup(self)
+        wizard.exec()
+        self.prefs.setValue(WIZARD_KEY, True)
+        wizard.deleteLater()
+        if not self.video and not self.closing:
+            self.refresh_cams()
+            if self.sound.activated and not self.sound.pending and self.sound.ready:
+                self.sound.reload()
+
     def guide(self):
         dialog = QDialog(self)
         dialog.setWindowTitle("微信接入指南")
@@ -596,7 +616,7 @@ class Studio(QWidget):
         col.setContentsMargins(26, 24, 26, 24)
         col.setSpacing(13)
         col.addWidget(label("连接电脑版微信", "main"))
-        col.addWidget(label("首次使用需要安装系统虚拟设备，之后在AI映像中控制画面和声音。", "dim", True))
+        col.addWidget(label("点主窗口的「安装与检测」准备虚拟设备，按提示完成系统授权。", "dim", True))
         for title, body, link, caption in [
             (
                 "1   安装 OBS Studio",
@@ -606,14 +626,14 @@ class Studio(QWidget):
             ),
             (
                 "2   安装虚拟声卡",
-                "在「声音」里选择自己的麦克风和音色，变声输出选 " + LINE + "。安装后重启AI映像和微信。",
+                "在「声音」里选择自己的麦克风和音色，变声输出选 " + ("VB-Cable 或 " if MAC else "") + LINE + "。安装后重启AI映像和微信。",
                 LINE_LINK,
-                "获取 " + ("BlackHole" if MAC else "VB-CABLE"),
+                "获取 VB-CABLE",
             ),
             (
                 "3   在通话窗口选择设备",
                 "先在AI映像开启需要的功能。接通后，在微信的摄像头菜单选择 OBS Virtual Camera，麦克风选择 "
-                + MIC
+                + ("与变声输出同名的虚拟声卡" if MAC else MIC)
                 + "。扬声器仍选耳机。",
                 None,
                 None,

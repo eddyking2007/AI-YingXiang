@@ -129,6 +129,7 @@ class DesktopTests(TestCase):
             self.assertFalse(call_output("CABLE Output (VB-Audio Virtual Cable)"))
         with patch("studio.sound.sys.platform", "darwin"):
             self.assertTrue(call_output("BlackHole 2ch"))
+            self.assertTrue(call_output("VB-Cable"))
             self.assertFalse(call_output("BlackHole 16ch"))
 
     def linked_engine(self):

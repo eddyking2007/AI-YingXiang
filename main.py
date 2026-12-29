@@ -13,13 +13,14 @@ from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QApplication, QMessageBox
 from studio.visuals import STYLE
 from studio.window import Studio
+from studio.setup import WIZARD_KEY
 
 ROOT = Path(__file__).resolve().parent
 
 
 def data_root() -> Path:
     """Keep writable caches outside a frozen application bundle."""
-    if getattr(sys, "frozen", False) and sys.platform == "darwin":
+    if getattr(sys, "frozen", False) or (ROOT / ".installed").is_file():
         return Path(QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation))
     return ROOT
 
@@ -28,6 +29,7 @@ def run():
     app = QApplication(sys.argv)
     app.setApplicationName("AI映像")
     app.setOrganizationName("AIYingXiang")
+    app.setApplicationVersion("0.3.0")
     app.setStyle("Fusion")
     app.setFont(QFont("PingFang SC" if sys.platform == "darwin" else "Microsoft YaHei UI", 11))
     app.setStyleSheet(STYLE)
@@ -56,6 +58,8 @@ def run():
     window.show()
     smoke = "--check-ui" in sys.argv
     result = 0
+    if not smoke and not window.prefs.value(WIZARD_KEY, False, type=bool):
+        QTimer.singleShot(0, window.setup_components)
     if smoke:
         import pyvirtualcam
         from studio.swap import SwapEngine

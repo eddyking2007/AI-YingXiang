@@ -23,7 +23,7 @@ def virtual_audio(name):
 
 def call_output(name):
     """Suggest only the playback side documented in the setup guide."""
-    pattern = r"\bblackhole\s+2ch\b" if sys.platform == "darwin" else r"\bcable input\b"
+    pattern = r"\b(?:blackhole\s+2ch|vb-cable)\b" if sys.platform == "darwin" else r"\bcable input\b"
     return bool(re.search(pattern, name, re.IGNORECASE))
 
 
@@ -352,7 +352,7 @@ class Sound(QWidget):
             if self.state == "error":
                 self.notice.setText("变声失败，请检查设备或重新选择音色。")
             elif self.ready and self.state == "stopped":
-                dev = "BlackHole 2ch" if sys.platform == "darwin" else "CABLE Input"
+                dev = "VB-Cable 或 BlackHole 2ch" if sys.platform == "darwin" else "CABLE Input"
                 self.notice.setText("微信通话请输出到 " + dev + "。耳机仅供本机试听。")
             else:
                 self.notice.setText(info["message"])

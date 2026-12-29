@@ -43,3 +43,50 @@ jobs:
           if-no-files-found: error
           compression-level: 1
           retention-days: 7
+      - name: Compile the per-user NSIS installer
+        shell: pwsh
+        run: |
+          $env:Path = "${env:ProgramFiles(x86)}\NSIS;$env:Path"
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            choco install nsis --yes --no-progress
+            if ($LASTEXITCODE) { throw 'NSIS installation failed.' }
+          }
+          & './runtime/win-x64/python/python.exe' -IB tools/build_windows_installer.py dist/AIYingXiang
+          if ($LASTEXITCODE) { throw 'Installer build failed.' }
+      - name: Verify offline install, upgrade, startup and uninstall
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $setup = (Get-Item './dist/*-Windows-x64-Setup.exe').FullName
+          $app = "$env:LOCALAPPDATA\Programs\AIYingXiang\app"
+          $profileFile = "$env:LOCALAPPDATA\AIYingXiang\AI映像\preserve.txt"
+          $desktop = [Environment]::GetFolderPath('DesktopDirectory')
+          $programs = [Environment]::GetFolderPath('Programs')
+          $reg = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\AIYingXiang'
+          foreach ($attempt in 1..2) {
+            $job = Start-Process $setup -ArgumentList '/S' -Wait -PassThru
+            if ($job.ExitCode -ne 0) { throw "Setup failed: $($job.ExitCode)" }
+            foreach ($path in "$app\.installed","$app\python\pythonw.exe","$app\Uninstall.exe","$desktop\AI映像.lnk","$programs\AI映像.lnk",$reg) {
+              if (-not (Test-Path -LiteralPath $path)) { throw "Missing: $path" }
+            }
+            & "$app\python\python.exe" -E -s -B -X utf8 "$app\main.py" --check-ui
+            if ($LASTEXITCODE) { throw 'Installed application could not display the test card.' }
+            if ($attempt -eq 1) {
+              New-Item -ItemType File -Path $profileFile -Force | Out-Null
+            }
+          }
+          $job = Start-Process "$app\Uninstall.exe" -ArgumentList '/S' -Wait -PassThru
+          if ($job.ExitCode -ne 0) { throw 'Uninstaller failed.' }
+          foreach ($path in $app,"$desktop\AI映像.lnk","$programs\AI映像.lnk",$reg) {
+            if (Test-Path -LiteralPath $path) { throw "Uninstall left behind: $path" }
+          }
+          if (-not (Test-Path -LiteralPath $profileFile)) { throw 'User profile was lost.' }
+      - name: Save Windows setup
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: AIYingXiang-Windows-x64-Setup
+          path: dist/*-Windows-x64-Setup.exe
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
