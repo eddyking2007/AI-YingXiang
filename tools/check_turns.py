@@ -291,11 +291,20 @@ def _leave(engine, frame, guard, tick, fps):
     return tick
 
 
-def replay(engine, clip, start, count, fps, mirror, *, observe=None, returns=()):
+def _vary_exposure(image, index, rng):
+    """Simulate a small periodic exposure change and common-channel sensor noise."""
+    t = index * np.pi / 8
+    changed = cv2.convertScaleAbs(image, alpha=.95 + .055 * np.cos(1.5 * t))
+    noise = rng.normal(0, 1.6, image.shape[:2]).round().astype(np.int16)
+    return cv2.add(changed, cv2.merge((noise, noise, noise)), dtype=cv2.CV_8U)
+
+
+def replay(engine, clip, start, count, fps, mirror, *, observe=None, returns=(), exposure_seed=None):
     camera = cv2.VideoCapture(str(clip))
     waiting = object()
     guard = FrameGuard(waiting)
     states, times, failures = [], [], Counter()
+    rng = np.random.default_rng(exposure_seed) if exposure_seed is not None else None
     engine.reset_tracking()
     tick = 0
     confirming = False
@@ -309,6 +318,8 @@ def replay(engine, clip, start, count, fps, mirror, *, observe=None, returns=())
             if mirror:
                 frame = cv2.flip(frame, 1)
             frame = fit(frame, (1280, 720))
+            if rng is not None:
+                frame = _vary_exposure(frame, index, rng)
             if start + index in returns:
                 tick = _leave(engine, frame, guard, tick, fps)
                 confirming = True
@@ -368,9 +379,7 @@ def motion_cycle(engine, frame, *, positions=None, exposure_seed=None):
             matrix[:, 2] += (52 * np.cos(t), 20 * np.sin(2 * t))
         image = cv2.warpAffine(frame, matrix, (1280, 720), borderMode=cv2.BORDER_REPLICATE)
         if rng is not None:
-            image = cv2.convertScaleAbs(image, alpha=.95 + .055 * np.cos(1.5 * t))
-            noise = rng.normal(0, 1.6, image.shape[:2]).round().astype(np.int16)
-            image = cv2.add(image, cv2.merge((noise, noise, noise)), dtype=cv2.CV_8U)
+            image = _vary_exposure(image, k, rng)
         result = engine.process(image)
         if result is None:
             missed.append((k, engine.status))
@@ -466,6 +475,8 @@ def main(argv=None):
     parser.add_argument("--count", type=int)
     parser.add_argument("--fps", type=float, default=12, help="simulated clock for the output guard")
     parser.add_argument("--mirror", action="store_true")
+    parser.add_argument("--exposure-seed", type=int,
+                        help="add reproducible exposure changes and noise to replay, or reseed --motion-exposure")
     parser.add_argument("--cpu", action="store_true")
     parser.add_argument("--primary-only", action="store_true")
     parser.add_argument("--without-expression", action="store_true", help="render without expression correction")
@@ -490,6 +501,8 @@ def main(argv=None):
     metrics.add_argument("--motion-exposure", action="store_true",
                          help="move one frame through 17 positions with exposure changes and seeded noise")
     args = parser.parse_args(argv)
+    if args.exposure_seed is not None and (args.exposure_seed < 0 or args.motion_cycle or args.sweep_edges):
+        parser.error("--exposure-seed 需要非负整数，只适用于视频回放或 --motion-exposure")
     if (args.motion_cycle or args.motion_exposure) and (args.count is not None or args.fps != 12):
         parser.error("受控运动使用一帧原片，不需要 --count 或 --fps")
     if args.sweep_edges and (args.count not in (None, 35) or args.fps != 12):
@@ -528,7 +541,9 @@ def main(argv=None):
         finally:
             video.release()
         positions = []
-        seed = 19431 + args.start + int(args.mirror) if args.motion_exposure else None
+        seed = args.exposure_seed
+        if seed is None and args.motion_exposure:
+            seed = 19431 + args.start + int(args.mirror)
         steps = 17 if args.motion_exposure else 29
         try:
             missed, changes = motion_cycle(engine, cv2.flip(frame, 1) if args.mirror else frame,
@@ -561,8 +576,11 @@ def main(argv=None):
         else:
             measurements.append(measure(engine, mesh, frame, result))
 
+    if args.exposure_seed is not None:
+        print(f"原视频逐帧叠加模拟曝光与噪声，随机种子 {args.exposure_seed}")
     states, failures, ms = replay(engine, args.clip, args.start, args.count, args.fps, args.mirror,
-                                 observe=observe if measuring or contrast else None, returns=returns)
+                                 observe=observe if measuring or contrast else None, returns=returns,
+                                 exposure_seed=args.exposure_seed)
     print(engine.provider, "profile", engine._profile is not None, "expression", engine._mesh is not None,
           "render ms p50/p95", ms)
     print(summarize(states), "reasons", dict(failures))

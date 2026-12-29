@@ -1,7 +1,7 @@
 """Synthetic sensor and geometry cases. No external images, camera or network."""
 from concurrent.futures import ThreadPoolExecutor
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
@@ -164,6 +164,15 @@ class ProfileTests(TestCase):
         first, second = model.detector.detect.call_args_list
         np.testing.assert_array_equal(first.args[0], second.args[0])
         np.testing.assert_array_equal(frame, before)
+
+    def test_six_way_resize_is_exact_across_high_contrast_seams(self):
+        # Exercise the larger pool even on a two-core CI runner.
+        y, x = np.indices((720, 1280), dtype=np.uint16)
+        frame = np.stack((y % 2, x % 2, (x + y) % 2), axis=2).astype(np.uint8) * 255
+        with patch("studio.profile._RESIZE_STRIPS", 6), ThreadPoolExecutor(5) as workers:
+            for size in ((416, 234), (356, 200), (359, 202), (354, 199)):
+                expected = cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
+                np.testing.assert_array_equal(_reduce(frame, *size, workers), expected)
 
     def test_fractional_area_resize_matches_full_frame_even_at_joins(self):
         rng = np.random.default_rng(2)

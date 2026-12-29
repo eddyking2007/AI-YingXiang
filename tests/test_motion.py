@@ -86,6 +86,47 @@ class MotionTests(TestCase):
                                 self.unit, self.shape)
             self.assertEqual(self.history.rigid, 0)
 
+    def test_lighting_with_an_edge_crossing_a_detector_block(self):
+        rng = np.random.default_rng(123)
+        _, x = np.indices((128, 128))
+        texture = cv2.GaussianBlur(rng.normal(0, 100, x.shape), (13, 13), 1.5)
+        old = np.clip(texture + np.where(x < 57, 90, 180), 0, 255).astype(np.uint8)
+        matrix = self.unit.copy()
+        matrix[:, 2] = (2, -1)
+        for ratio in (1.03, .97):
+            shifted = cv2.warpAffine(old, matrix, (128, 128))
+            noisy = shifted * ratio + rng.normal(0, 1.1, old.shape)
+            current = np.clip(noisy.round(), 0, 255).astype(np.uint8)
+            # The block test alone rejects both. Aligned neighbourhoods
+            # agree once the position of the bright edge is factored out.
+            self.assertIs(match_exposure(old, current), current)
+            history = Registration.remember(cv2.cvtColor(old, cv2.COLOR_GRAY2BGR),
+                                            self.points, self.unit, self.shape)
+            crop = cv2.cvtColor(current, cv2.COLOR_GRAY2BGR)
+            correction = history.refine(crop, self.points, matrix, self.shape)
+            self.assertGreater(history.rigid, .9)
+            points = self.points @ correction[:, :2].T + correction[:, 2]
+            np.testing.assert_allclose(points, self.points, atol=.22)
+            np.testing.assert_array_equal(current, crop[:, :, 0])
+            for cx, cy in ((44, 53), (82, 53), (65, 71), (68, 91)):
+                changed = crop.copy()
+                changed[cy-4:cy+4, cx-6:cx+6] = 19
+                history.refine(changed, self.points, matrix, self.shape)
+                self.assertEqual(history.rigid, 0.)
+
+    def test_conflicting_exposure_alignment_cannot_override_fresh_motion(self):
+        from studio.motion import _aligned_exposure
+
+        old = self.history.gray
+        first = self.unit.copy()
+        first[:, 2] = [2, 0]
+        old = old.copy()
+        old[:, 94:96] = 215
+        current = cv2.warpAffine(cv2.convertScaleAbs(old, alpha=1.03), first, (128, 128))
+        with patch("studio.motion._registration", side_effect=[(first, .1, .3), (self.unit, .1, .3)]) as fit:
+            self.assertIsNone(_aligned_exposure(old, current, 2.))
+            self.assertEqual(fit.call_count, 2)
+
     def test_previous_render_anchor_is_only_used_with_fresh_support(self):
         self.history.rendered = self.points + [1, 0]
         self.history.refine(self.crop, self.points, self.unit, self.shape)

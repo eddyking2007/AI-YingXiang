@@ -27,7 +27,7 @@ from . import expression, mesh_model
 from .glints import remove_glints
 from .motion import Registration, match_exposure, side_view
 from .occlusion import ObscuredFace, draw_foreground, foreground
-from .profile import ProfileCheck, _reduce
+from .profile import ProfileCheck, _RESIZE_STRIPS, _reduce
 from .profile_render import (
     _far_eye, _lash_dot, _nose_motion, _profile_corner, _profile_edge, _profile_lip,
     _closed_wing, _photo_eye_colour, _profile_eye_colour,
@@ -609,7 +609,48 @@ def _detail(face):
     return _protect_mouth(face, sharp)
 
 
-def _restore(net, face):
+def _lip_gloss(base, enhanced, live):
+    """Taper a pale ridge added to the lower lip by detail restoration."""
+    if live is None or live.shape != (478, 2) or not np.isfinite(live).all():
+        return enhanced
+    x, y = live[14]
+    gap = y - live[13, 1]
+    depth = live[17, 1] - y
+    if not (42 < x < 86 and 79 < y < 104 and -1 < gap < 1.8 and 2 < depth < 10):
+        return enhanced
+    if base.shape != (512, 512, 3) or enhanced.shape != base.shape:
+        return enhanced
+    scale = 4
+    cx, cy = round(float(x)), round(float(y))
+    # Restrict the correction to the generated lip. Leave a margin for
+    # the neighbourhood average and reuse the existing cubic interpolation.
+    region = np.s_[(cy - 3) * scale:(cy + 12) * scale, (cx - 14) * scale:(cx + 15) * scale]
+    patch, plain = enhanced[region], base[region]
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    light = gray - cv2.cvtColor(plain, cv2.COLOR_BGR2GRAY)
+    red = cv2.subtract(patch[:, :, 2], patch[:, :, 1], dtype=cv2.CV_32F)
+    tint = cv2.subtract(plain[:, :, 2], plain[:, :, 1], dtype=cv2.CV_32F)
+    # Keep existing gloss, enamel and saturated lip colour. Blend back only
+    # where restoration both brightened the lip and removed its colour.
+    # A horizontal average avoids isolated specks in low-saturation gloss.
+    signal = np.maximum(0, np.minimum(light, 2 * (tint - red)))
+    signal = cv2.blur(signal, (6 * scale + 1, 2 * scale + 1))
+    if signal.max() <= .5:
+        return enhanced
+    pale = _smoothstep((signal - .5) / 4.5)
+    pale *= _smoothstep((gray - 124) / 20) * _smoothstep(light / 3)
+    pale *= _smoothstep((red - 9) / 10) * _smoothstep((42 - red) / 10)
+    u = (np.arange(patch.shape[1], dtype=np.float32) + .5) / scale + (cx - x) - 14.5
+    v = (np.arange(patch.shape[0], dtype=np.float32)[:, None] + .5) / scale + (cy - y) - 3.5
+    band = _smoothstep((11 - abs(u)) / 5) * _smoothstep((v - .15) / 1.4)
+    band *= _smoothstep((depth - v) / 1.5) * _smoothstep((1.8 - gap) / 1.2)
+    weight = .88 * band * pale * _smoothstep((gap + 1) / .8)
+    change = np.minimum(cv2.subtract(patch, plain), 20)
+    patch[:] = cv2.subtract(patch, change * weight[:, :, None], dtype=cv2.CV_8U)
+    return enhanced
+
+
+def _restore(net, face, live=None):
     blob = cv2.dnn.blobFromImage(face, 1 / 255, swapRB=True)
     output = net.run(None, {"image": blob})[0]
     if output.shape != (1, 3, 512, 512) or not np.isfinite(output).all():
@@ -621,7 +662,7 @@ def _restore(net, face):
     restored = cv2.merge((output[0, 2], output[0, 1], output[0, 0]))
     base = cv2.resize(face, (512, 512), interpolation=cv2.INTER_CUBIC)
     enhanced = cv2.addWeighted(base, 0.38, restored, 255 * 0.62, 0, dtype=cv2.CV_8U)
-    return _protect_mouth(base, enhanced)
+    return _lip_gloss(base, _protect_mouth(base, enhanced), live)
 
 
 @lru_cache(maxsize=1)
@@ -801,7 +842,7 @@ class SwapEngine:
                 self._detector = live
                 self._live_side = _LIVE_GPU
                 if (os.cpu_count() or 1) >= 4:
-                    self._workers = ThreadPoolExecutor(2, thread_name_prefix="face-cpu")
+                    self._workers = ThreadPoolExecutor(_RESIZE_STRIPS - 1, thread_name_prefix="face-cpu")
             except Exception:
                 _LOG.warning("检测加速不可用，改用 CPU", exc_info=True)
         try:
@@ -1170,7 +1211,7 @@ class SwapEngine:
                 background = workers.submit(_background, frame_bgr, matrix, mask)
             if self.enhancing:
                 try:
-                    face = _restore(self._restorer, face)
+                    face = _restore(self._restorer, face, live)
                 except Exception:
                     _LOG.warning("细节增强已停用，继续使用基础融合", exc_info=True)
                     self._restorer = None

@@ -11,6 +11,30 @@ from tools import check_turns as turns
 
 
 class ReturnTests(TestCase):
+    def test_custom_exposure_applies_to_video_and_preserves_return_timing(self):
+        camera = Mock()
+        frames = [np.full((20, 20, 3), v, np.uint8) for v in (110, 165, 190)]
+        camera.read.side_effect = [(True, f) for f in frames]
+        engine = Mock(tracking_miss=True, status="lost", _registration=None)
+        engine.process.side_effect = lambda x: x - 20 if x[5, 5, 0] else None
+        observed = []
+        with (patch.object(turns.cv2, "VideoCapture", return_value=camera),
+              patch.object(turns, "fit", side_effect=lambda frame, _: frame),
+              patch.object(turns, "marked", side_effect=lambda frame, _: frame)):
+            states, _, _ = turns.replay(engine, "clip", 5, 3, 12, False, returns=[6],
+                                        exposure_seed=0, observe=lambda x, _: observed.append(x))
+        self.assertEqual(states, ["new", "confirm", "new"])
+        rng = np.random.default_rng(0)
+        expected = [turns._vary_exposure(x, i, rng) for i, x in enumerate(frames)]
+        np.testing.assert_array_equal(observed, [expected[0], expected[2]])
+        self.assertEqual(engine.process.call_count, 9)
+
+    def test_exposure_seed_rejects_unknown_combinations(self):
+        for flags in (["-1"], ["0", "--motion-cycle"], ["2", "--sweep-edges"]):
+            with self.assertRaises(SystemExit), redirect_stderr(StringIO()) as error:
+                turns.main([__file__, "--exposure-seed", *flags])
+            self.assertIn("--exposure-seed 需要", error.getvalue())
+
     def test_exposure_motion_repeats_noise_and_compares_signed_changes_only(self):
         image = np.full((128, 192, 3), 114, np.uint8)
 
@@ -211,7 +235,7 @@ class CornerTests(TestCase):
             self.assertIsNone(turns.corner_shadows(None, None, src, dst))
 
     def test_reports_absolute_frame_and_skips_lost_or_held_samples(self):
-        def replay(*args, observe, returns):
+        def replay(*args, observe, returns, exposure_seed):
             for _ in range(5):
                 observe(None, None)
             return ["new", "hold", "new", "new", "new", "new"], {}, [0, 0]
@@ -250,7 +274,7 @@ class ChinTests(TestCase):
             self.assertIsNone(turns.chin_edges(None, None, image, output))
 
     def test_holds_and_lost_mesh_break_continuity(self):
-        def replay(*args, observe, returns):
+        def replay(*args, observe, returns, exposure_seed):
             for _ in range(5):
                 observe("input", "output")
             return ["new", "hold", "new", "new", "new", "new"], {}, [0, 0]
@@ -298,7 +322,7 @@ class ProfileColourTests(TestCase):
             self.assertIsNone(turns.profile_colour(engine, image[:, :114], image[:, :114]))
 
     def test_colour_cli_uses_new_frames_and_adjacent_pairs_only(self):
-        def replay(*args, observe, returns):
+        def replay(*args, observe, returns, exposure_seed):
             for _ in range(3):
                 observe("input", "output")
             return ["new", "hold", "new", "new"], {}, [0, 0]
@@ -377,7 +401,7 @@ class ProfileEyeTests(TestCase):
         engine, mesh = Mock(), Mock()
         engine._mesh = mesh
 
-        def replay(*args, observe, returns):
+        def replay(*args, observe, returns, exposure_seed):
             self.assertFalse(returns)
             self.assertIsNone(engine._mesh)
             observe("original", "output")

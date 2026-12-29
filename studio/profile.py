@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 from math import gcd
+import os
 
 import cv2
 import numpy as np
+
+
+# The 720p/1080p to 416x234 live detector scale permits six equal
+# strips. Leave the smaller pool alone on machines with fewer cores.
+_RESIZE_STRIPS = 6 if (os.cpu_count() or 1) >= 8 else 3
 
 
 def _reduce(frame, width, height, workers):
@@ -16,7 +22,7 @@ def _reduce(frame, width, height, workers):
             or (w % width == 0 and h % height == 0)):
         return cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
     result = np.empty((height, width, 3), np.uint8)
-    parts = min(steps, 3)
+    parts = min(steps, _RESIZE_STRIPS)
 
     def strip(image, i):
         unit = image.shape[0] // steps

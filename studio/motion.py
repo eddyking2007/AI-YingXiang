@@ -113,6 +113,58 @@ def _rigid_support(old, new, flow, scatter, lip_error, change):
     return float(t * t * (3 - 2 * t))
 
 
+def _aligned_exposure(old, new, change):
+    """Estimate a small gain *after* aligning two nearly rigid observations.
+
+    A detector grid change can move a bright cheek across the boundaries
+    of the 16 blocks in match_exposure. The initial ratio below is just
+    a search hint. Only use it if the moved eyes, nose and lips agree.
+    """
+    area = np.s_[36:100, 32:96]
+    before, now = cv2.mean(old[area])[0], cv2.mean(new[area])[0]
+    if min(before, now) < 50 or not .25 <= abs(before - now) <= min(9., .067 * now):
+        return None
+    guess = cv2.convertScaleAbs(new, alpha=before / now)
+    result = _registration(old, guess)
+    if result is None:
+        return None
+    flow, scatter, _ = result
+    if scatter >= .47:
+        return None
+    moved = cv2.warpAffine(new, flow, (128, 128), flags=cv2.WARP_INVERSE_MAP | cv2.INTER_LINEAR)
+    level = cv2.mean(moved[area])[0]
+    if level < 50 or not .4 <= abs(before - level) <= min(7.5, .055 * level):
+        return None
+    ratio = before / level
+    aligned = cv2.convertScaleAbs(moved, alpha=ratio)
+    if cv2.mean(cv2.absdiff(old[area], aligned[area]))[0] > 1.22:
+        return None
+    # Small uncorrelated sensor noise should not count as a blink.
+    # Check each feature separately and veto local shadows or movement.
+    def low_pass(image):
+        return cv2.GaussianBlur(image[36:107, 27:101], (5, 5), 1.)
+
+    error = cv2.absdiff(low_pass(old), low_pass(aligned))
+    worst = max(cv2.mean(region)[0] for region in (
+        error[4:28, :37], error[4:28, 37:], error[28:47, 18:56], error[47:67, 16:58]))
+    if worst >= 1.2 or cv2.minMaxLoc(cv2.blur(error, (7, 7)))[1] > 7:
+        return None
+    weight = min(1., (1.2 - worst) / .35, (.47 - scatter) / .12, (4 - change) / .35)
+    # Refine the fit if the initial ratio was biased by a moving edge.
+    # Never carry support across a disagreement between the two fits.
+    if abs(now - level) > .15:
+        corrected = cv2.convertScaleAbs(new, alpha=ratio)
+        refined = _registration(old, corrected)
+        if refined is None or refined[1] >= .47 or refined[2] >= 2.:
+            return None
+        delta = refined[0] - flow
+        shift = delta[:, :2] @ ((32, 96, 32, 96), (40, 40, 104, 104)) + delta[:, 2:]
+        if np.abs(shift).max() >= .45:
+            return None
+        guess, result = corrected, refined
+    return guess, result, weight * weight * (3 - 2 * weight)
+
+
 @dataclass
 class Registration:
     """Keep only the preceding successful 128px grey crop and geometry."""
@@ -151,7 +203,7 @@ class Registration:
         old = self.anchors if self.rendered is None else self.rendered
         delta = old - anchors
         distance = np.max(np.linalg.norm(delta, axis=1))
-        t = np.clip((4 - distance) / 2, 0., 1.)
+        t = np.clip((4 - distance) / 1.25, 0., 1.)
         return anchors + .75 * self.rigid * (t * t * (3 - 2 * t)) * delta
 
     def refine(self, crop, points, matrix, shape):
@@ -164,8 +216,12 @@ class Registration:
             return None
         gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
         try:
-            gray = match_exposure(self.gray, gray)
-            result = _registration(self.gray, gray)
+            light = _aligned_exposure(self.gray, gray, change)
+            if light is None:
+                gray, support = match_exposure(self.gray, gray), 0.
+                result = _registration(self.gray, gray)
+            else:
+                gray, result, support = light
         except cv2.error:
             return None
         if result is None:
@@ -200,7 +256,7 @@ class Registration:
         # A new detector grid cell can shift the fit despite nearly exact
         # optical correspondence. Keep some current-frame correction to
         # bound drift, even on a long, perfectly rigid pan.
-        self.rigid = _rigid_support(self.gray, gray, flow, scatter, lip_error, change)
+        self.rigid = max(support, _rigid_support(self.gray, gray, flow, scatter, lip_error, change))
         gain += self.rigid * max(0., .94 - gain)
         transform = np.eye(2, 3) * (1 - gain) + gain * flow
         inverse = cv2.invertAffineTransform(transform)
