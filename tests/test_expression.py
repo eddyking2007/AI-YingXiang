@@ -405,6 +405,60 @@ class ExpressionTests(TestCase):
             np.testing.assert_array_equal(result, current)
 
 
+class EyeWidthTransitionTests(TestCase):
+    @staticmethod
+    def turning(far, width, mouth, *, wink=False):
+        sign = 2 * far - 1
+        anchors = ANCHORS.copy()
+        anchors[far, 0] -= sign * 5
+        anchors[2, 0] += sign * 9.5
+        gaps = [0 if wink else 6] * 2
+        gaps[far] = 4
+        points = mesh(*gaps, mouth=mouth)
+        ids = np.unique(expr._CURVES[far])
+        points[ids, 0] = anchors[far, 0] + (points[ids, 0] - ANCHORS[far, 0]) * width / 16
+        points[1] = anchors[2]
+        return points, anchors
+
+    def test_narrow_far_eye_does_not_toggle_near_blink_or_mouth(self):
+        history = np.ones((5, 2), np.float32), 1.
+        for scale in (1, 4):
+            face = generated(scale)
+            for far in (0, 1):
+                for narrow_live in (True, False):
+                    with self.subTest(scale=scale, far=far, narrow_live=narrow_live):
+                        outputs = []
+                        for width in (7.99, 8.01, 9., 10.):
+                            live, anchors = self.turning(far, width if narrow_live else 16, 0, wink=True)
+                            target, _ = self.turning(far, 16 if narrow_live else width, 8)
+                            out, state = expr.retarget(face, live, target, anchors, (.62, .38), history)
+                            if width < 8:
+                                self.assertIsNone(state)
+                                self.assertIs(out, face)
+                            outputs.append(out)
+                        self.assertLessEqual(cv2.norm(outputs[0], outputs[1], cv2.NORM_INF), 1)
+                        # Both corrections must recover as the eye widens.
+                        x = int(ANCHORS[1 - far, 0])
+                        near = np.s_[44*scale:60*scale, (x-8)*scale:(x+8)*scale]
+                        for box in (near, np.s_[82*scale:102*scale, 45*scale:84*scale]):
+                            changes = [cv2.norm(frame[box], face[box], cv2.NORM_L1) for frame in outputs]
+                            self.assertTrue(changes[1] < changes[2] < changes[3])
+
+    def test_speech_conditioning_fades_only_at_the_eye_width_limit(self):
+        crop = generated(1, mouth=4)
+        tone = (.42, .35)
+        for far in (0, 1):
+            outputs = []
+            for width in (7.99, 8.01, 9., 10., 16.):
+                live, anchors = self.turning(far, width, 4)
+                outputs.append(expr.speech_input(crop, live, anchors, tone))
+            self.assertIs(outputs[0], crop)
+            self.assertLessEqual(cv2.norm(outputs[0], outputs[1], cv2.NORM_INF), 1)
+            partial = cv2.norm(outputs[2], crop, cv2.NORM_L1)
+            self.assertTrue(0 < partial < cv2.norm(outputs[3], crop, cv2.NORM_L1))
+            np.testing.assert_array_equal(outputs[3], outputs[4])
+
+
 class ProfileBlinkTests(TestCase):
     @staticmethod
     def anchors(index, span=22):

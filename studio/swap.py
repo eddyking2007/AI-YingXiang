@@ -652,7 +652,7 @@ class SwapEngine:
     def enhancing(self):
         return getattr(self, "_restorer", None) is not None
 
-    def _locate(self, frame: np.ndarray, side: int, *, inset=False) -> np.ndarray:
+    def _locate(self, frame: np.ndarray, side: int, *, inset=False, phase=0) -> np.ndarray:
         if (
             not isinstance(frame, np.ndarray)
             or frame.ndim != 3
@@ -684,7 +684,7 @@ class SwapEngine:
             if inset:
                 # Keep the whole field centred in the smaller square, using
                 # the already compiled 416px graph instead of a CPU session.
-                points = locate((extent - rw) // 2, (extent - rh) // 2)
+                points = locate((extent - rw) // 2 + phase, (extent - rh) // 2 + phase)
             else:
                 points = locate(0, 0)
         except DetectionMiss:
@@ -787,18 +787,43 @@ class SwapEngine:
             raise DetectionMiss("面部角度过大或被遮挡，请正对镜头")
         # Use the same canonical direction on mirrored camera streams.
         view = cv2.flip(frame, 1) if nose > 0 else frame
-        secondary = self._locate(view, self._live_side, inset=True)
-        if nose > 0:
-            secondary = secondary[[1, 0, 2, 4, 3]]
-            secondary[:, 0] = frame.shape[1] - 1 - secondary[:, 0]
-        if np.max(np.linalg.norm(secondary - primary, axis=1)) > 0.12 * height:
-            raise DetectionMiss("侧脸位置不稳定，请稍微转向镜头")
-        fused = self._profile.confirm(frame, secondary)
-        if (fused is None or np.linalg.norm(fused[1] - fused[0]) < 10
-                or np.max(np.linalg.norm(fused - primary, axis=1)) > 0.16 * height):
-            raise DetectionMiss("侧脸位置不稳定，请稍微转向镜头")
-        crop, matrix = _align(frame, fused, 128)
-        return fused, crop, matrix
+        # A well-sized side view can move between detector grid cells. When
+        # only the geometry fails, try one shifted placement in the padding.
+        # Never retry a miss, a disagreement, or a multi-person detection.
+        can_shift = self._live_side >= _LIVE_CPU + 8
+        for phase in (0, 8):
+            narrow = None
+            try:
+                secondary = self._locate(view, self._live_side, inset=True, phase=phase)
+            except _NarrowEyes as error:
+                if phase or not can_shift or np.linalg.norm(primary[1] - primary[0]) < 10:
+                    raise
+                secondary, narrow = error.points, error
+            if nose > 0:
+                secondary = secondary[[1, 0, 2, 4, 3]]
+                secondary[:, 0] = frame.shape[1] - 1 - secondary[:, 0]
+            if np.max(np.linalg.norm(secondary - primary, axis=1)) > 0.12 * height:
+                if narrow is not None:
+                    # Preserve immediate cover for an invalid narrow hint.
+                    # DetectionMiss would permit a hold of the previous frame.
+                    raise narrow
+                raise DetectionMiss("侧脸位置不稳定，请稍微转向镜头")
+            if narrow is not None:
+                if ((secondary[1] - secondary[0]) @ across <= 0.05 * height**2
+                        or (secondary[4] - secondary[3]) @ across <= 0.02 * height**2):
+                    raise narrow
+                continue
+            fused = self._profile.confirm(frame, secondary)
+            if (fused is None or np.linalg.norm(fused[1] - fused[0]) < 10
+                    or np.max(np.linalg.norm(fused - primary, axis=1)) > 0.16 * height):
+                raise DetectionMiss("侧脸位置不稳定，请稍微转向镜头")
+            try:
+                crop, matrix = _align(frame, fused, 128)
+            except DetectionMiss:
+                if phase or not can_shift:
+                    raise
+                continue
+            return fused, crop, matrix
 
     def _measure_expression(self, crop):
         # Overlap generated-face measurement with restoration of this frame.
@@ -889,7 +914,7 @@ class SwapEngine:
                 except Exception:
                     _LOG.warning("表情校正已停用，继续使用基础融合", exc_info=True)
                     self._mesh = None
-            face = _profile_lip(face, crop, anchors)
+            face = _profile_lip(face, crop, anchors, getattr(self, "_lip_tone", None))
             face = _profile_edge(face, crop, anchors)
             if obstruction is None:
                 if getattr(self, "_mesh", None) is not None:
@@ -902,7 +927,7 @@ class SwapEngine:
                 face = _lash_dot(face, crop, anchors)
                 face = _profile_tip(face, crop, anchors)
                 face = _profile_shadow(face, crop, anchors)
-                face = _profile_corner(face, anchors, getattr(self, "_lip_tone", None))
+                face = _profile_corner(face, anchors, getattr(self, "_lip_tone", None), crop=crop)
                 face = _nose_motion(face, anchors)
             if obstruction is not None:
                 face = draw_foreground(face, obstruction)

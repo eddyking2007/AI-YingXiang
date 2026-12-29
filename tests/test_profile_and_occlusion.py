@@ -97,6 +97,49 @@ class ProfileTests(TestCase):
         with self.assertRaises(DetectionMiss):
             self.engine._live_alignment(self.fr)
 
+    def test_shifted_grid_needs_a_fresh_confirmation_and_valid_alignment(self):
+        self.engine._locate.side_effect = [self.uncertain, self.side]
+        check = self.engine._profile.confirm
+        check.side_effect = [self.uncertain, self.side]
+        points, _, _ = self.engine._inset_alignment(self.fr, self.side)
+        self.assertIs(points, self.side)
+        self.assertEqual([c.kwargs["phase"] for c in self.engine._locate.call_args_list], [0, 8])
+        self.assertEqual(check.call_count, 2)
+        self.assertIs(check.call_args.args[1], self.side)
+
+    def test_shifted_grid_never_uses_narrow_landmarks_to_render(self):
+        narrow = self.side.copy()
+        narrow[[0, 1], 0] = [129, 137]
+        self.engine._locate.side_effect = [_NarrowEyes(narrow), self.side]
+        check = self.engine._profile.confirm
+        check.return_value = self.side
+        points, _, _ = self.engine._inset_alignment(self.fr, self.side)
+        self.assertIs(points, self.side)
+        check.assert_called_once()
+        self.assertIs(check.call_args.args[1], self.side)
+        for rejected in (narrow + [14, 0], narrow[[1, 0, 2, 3, 4]]):
+            self.engine._locate.reset_mock()
+            self.engine._locate.side_effect = [_NarrowEyes(rejected)]
+            with self.assertRaises(_NarrowEyes):
+                self.engine._inset_alignment(self.fr, self.side)
+            self.engine._locate.assert_called_once()
+
+    def test_shift_cannot_retry_a_miss_disagreement_or_multi_face_frame(self):
+        for err in (DetectionMiss("失检"), ValueError("多人")):
+            for stage in (0, 1):
+                self.engine._locate.reset_mock()
+                self.engine._locate.side_effect = [self.uncertain] * stage + [err]
+                self.engine._profile.confirm.return_value = self.uncertain
+                with self.assertRaisesRegex(type(err), str(err)):
+                    self.engine._inset_alignment(self.fr, self.side)
+                self.assertEqual(self.engine._locate.call_count, 1 + stage)
+        self.engine._locate.reset_mock()
+        self.engine._locate.side_effect = [self.side]
+        self.engine._profile.confirm.return_value = None
+        with self.assertRaises(DetectionMiss):
+            self.engine._inset_alignment(self.fr, self.side)
+        self.engine._locate.assert_called_once()
+
     def test_tiny_or_crossed_hints_and_disagreeing_results_are_rejected(self):
         self.engine._profile.confirm.return_value = self.side + [16, 0]
         self.engine._locate.return_value = self.side
@@ -190,6 +233,39 @@ class LipTests(TestCase):
             self.assertIs(_profile_lip(self.face, image, self.anchors), self.face)
         self.assertIs(_profile_lip(self.face, self.crop, _ARC + [8, 0]), self.face)
 
+    def test_fractional_motion_past_a_single_highlight_never_flashes_the_whole_lip(self):
+        from studio.profile_render import _profile_lip
+        for scale in (1, 4):
+            for mirror in (False, True):
+                for dot in (12, 230):
+                    source = self.crop.copy()
+                    source[93, 66] = dot
+                    points = self.anchors.astype(np.float64)
+                    generated = cv2.resize(self.face, (128 * scale, 128 * scale))
+                    if mirror:
+                        points = points[[1, 0, 2, 4, 3]]
+                        points[:, 0] = 127 - points[:, 0]
+                        source, generated = cv2.flip(source, 1), cv2.flip(generated, 1)
+                    prior = None
+                    for x in np.arange(61.15, 62.32, .02):
+                        points[4 if mirror else 3, 0] = 127 - x if mirror else x
+                        result = _profile_lip(generated, source, points, (.76, .83))
+                        if prior is not None:
+                            self.assertLessEqual(cv2.norm(result, prior, cv2.NORM_INF), 5)
+                        prior = result
+
+    def test_photo_limits_dark_extension_into_a_closed_lip_not_open_mouth(self):
+        from studio.profile_render import _profile_lip
+        face = self.face.copy()
+        face[:, 63:67] = (80, 84, 119)
+        legacy = _profile_lip(face, self.crop, self.anchors)
+        protected = _profile_lip(face, self.crop, self.anchors, (.84, .87))
+        self.assertGreater(int(protected[94, 59, 0]), int(legacy[94, 59, 0]))
+        for tone in (12, 240):
+            source = self.crop.copy()
+            source[91:95, 62:65] = tone
+            self.assertIs(_profile_lip(face, source, self.anchors, (.84, .87)), face)
+
     def test_returning_from_profile_only_softens_an_isolated_closed_lip_glint(self):
         from studio.profile_render import _profile_lip
         pts = self.anchors.copy()
@@ -215,6 +291,32 @@ class LipTests(TestCase):
 
 
 class ProfileDetailTests(TestCase):
+    def test_foreshortened_corner_relief_requires_closed_lips_and_photo(self):
+        from studio.profile_render import _profile_corner
+        anchors = np.float32([[60, 53], [70, 53], [50, 72], [62, 93], [70, 93]])
+        crop = np.full((128, 128, 3), (134, 145, 177), np.uint8)
+        crop[88:99, 60:73] = (108, 115, 151)
+        face = np.full_like(crop, 150)
+        face[91:94, 63:73] = (72, 76, 100)
+        face[94:96, 63:71] = 16
+        tone = (.79, .82)
+        for scale in (1, 4):
+            for mirrored in (True, False):
+                p, f, c = anchors, face, crop
+                if mirrored:
+                    p = anchors[[1, 0, 2, 4, 3]] * [-1, 1] + [127, 0]
+                    f, c = cv2.flip(face, 1), cv2.flip(crop, 1)
+                f = cv2.resize(f, (128 * scale,) * 2, interpolation=cv2.INTER_NEAREST)
+                base = _profile_corner(f, p, tone)
+                fixed = _profile_corner(f, p, tone, crop=c)
+                self.assertGreater(cv2.norm(base, fixed, cv2.NORM_INF), 4)
+                np.testing.assert_array_equal(fixed[94*scale:96*scale], base[94*scale:96*scale])
+                for value in (8, 224):
+                    opened = c.copy()
+                    opened[92:95, 60:69] = value
+                    np.testing.assert_array_equal(_profile_corner(f, p, tone, crop=opened), base)
+                np.testing.assert_array_equal(_profile_corner(f, p, crop=c), base)
+
     def test_reference_guides_visible_profile_shade_but_not_the_cavity(self):
         from studio.profile_render import _profile_corner
         points = np.float32([[52, 51], [69, 50], [77, 72], [54, 93], [68, 93]])

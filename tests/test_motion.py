@@ -30,6 +30,29 @@ class MotionTests(TestCase):
         expected = self.points + [160, 0]
         np.testing.assert_allclose(expected @ corrected[:, :2].T + corrected[:, 2], self.points, atol=0.16)
 
+    def test_detector_roll_can_exceed_translation_limit_during_a_real_pan(self):
+        # The image itself moved by 80px. Only the detector's choice of
+        # orientation was wrong. The pan must survive the correction.
+        for degrees in (-6.5, 6.5):
+            matrix = cv2.getRotationMatrix2D((64, 72), degrees, 1.)
+            current = cv2.warpAffine(self.crop, matrix, (128, 128))
+            matrix[:, 2] -= matrix[:, 0] * 80
+            inv = cv2.invertAffineTransform(matrix)
+            observed = self.points @ inv[:, :2].T + inv[:, 2]
+            corrected = self.history.refine(current, observed, matrix, self.shape)
+            self.assertIsNotNone(corrected)
+            result = (self.points + [80, 0]) @ corrected[:, :2].T + corrected[:, 2]
+            self.assertLess(np.linalg.norm(result - self.points, axis=1).max(), 1.4)
+
+    def test_large_roll_needs_coherent_flow_and_lips(self):
+        roll = cv2.getRotationMatrix2D((64, 72), -7, 1.)
+        for motion, scatter, lip_error in (
+                (roll, .81, 1), (roll, .1, 10),
+                (cv2.getRotationMatrix2D((64, 72), -13, 1.), .15, 2),
+                (np.float32([[1, 0, 3.3], [0, 1, 0]]), .15, 2)):
+            with patch("studio.motion._registration", return_value=(motion, scatter, lip_error)):
+                self.assertIsNone(self.history.refine(self.crop, self.points, self.unit, self.shape))
+
     def test_abrupt_expression_or_view_change_uses_only_current_geometry(self):
         lip = self.crop.copy()
         lip[85:100, 48:80] = 16

@@ -51,7 +51,28 @@ def _nose_motion(face, anchors):
     return result
 
 
-def _profile_corner(face, anchors, photo=None):
+def _closed_corner(crop, cx, cy, dx, dy, sign, width):
+    """Use the current, visible lip only to veto relighting during speech."""
+    patch = crop[cy - 9:cy + 9, cx - 12:cx + 12]
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    red = cv2.subtract(patch[:, :, 2], patch[:, :, 1], dtype=cv2.CV_32F)
+    u = (np.arange(-12, 12, dtype=np.float32) + dx) * sign
+    v = np.arange(-9, 9, dtype=np.float32)[:, None] + dy
+    side = _smoothstep((-u - 2) / 3) * _smoothstep((11 - abs(u)) / 2)
+    side = side * _smoothstep((7 - abs(v)) / 3)
+    skin = float((gray * side).sum() / max(1., side.sum()))
+    if skin < 40:
+        return 0.
+    # Continuous support around the crease. A dark cavity or a light,
+    # desaturated tooth anywhere in the centre is sufficient to opt out.
+    inside = _smoothstep((u + 2) / 2) * _smoothstep((min(width, 11.) - u) / 2)
+    inside = inside * _smoothstep((4 - abs(v)) / 2)
+    reliable = _smoothstep((gray / skin - .45) / .20) * _smoothstep((red - 5) / 9)
+    reliable *= _smoothstep((1.17 - gray / skin) / .15)
+    return float(1 - (inside * (1 - reliable)).max())
+
+
+def _profile_corner(face, anchors, photo=None, *, crop=None):
     """Relieve a dark pit at the visible end after the frontal correction fades."""
     span = anchors[1, 0] - anchors[0, 0]
     shift = anchors[2, 0] - anchors[:2, 0].mean()
@@ -59,6 +80,7 @@ def _profile_corner(face, anchors, photo=None):
     width = anchors[4, 0] - anchors[3, 0]
     if not strength or width < 6:
         return face
+    strength *= _smoothstep((width - 6) / 2)
     sign = 1 if shift > 0 else -1
     x, y = anchors[3 if sign == 1 else 4]
     if not (38 <= x <= 90 and 80 <= y <= 103):
@@ -72,7 +94,9 @@ def _profile_corner(face, anchors, photo=None):
     v = (np.arange(gray.shape[0], dtype=np.float32)[:, None] + 0.5) / scale + (cy - y) - 9.5
     # Use the skin just behind the generated corner. Keep the far corner,
     # highlights and deep interior of the mouth unchanged.
-    skin = max(1., gray[(u < -2) & (u > -9) & (abs(v) < 5)].mean())
+    side = _smoothstep((-u - 1) / 3) * _smoothstep((11 - abs(u)) / 3)
+    side = side * _smoothstep((6 - abs(v)) / 2)
+    skin = max(1., (gray * side).sum() / side.sum())
     radius = min(7.8, float(width) * 0.57)
     mask = _smoothstep((u + 3.5) / 4.5) * _smoothstep((radius - u) / 4.1)
     mask = mask * _smoothstep((5.8 - abs(v)) / 3.5) * _smoothstep((gray / skin - 0.23) / 0.25)
@@ -86,6 +110,25 @@ def _profile_corner(face, anchors, photo=None):
         region *= _smoothstep((gray / skin - .39) / .20) * _smoothstep((width - 9) / 3.5)
         deficit = float(photo[0]) * skin - gray
         lift += region * np.clip(deficit * .58, 0, 11) * strength
+    if photo is not None and crop is not None:
+        # In full profile the projected lip can be narrower than the
+        # generated crease. Protect the visible end as the far end vanishes.
+        confidence = _closed_corner(crop, cx, cy, cx - x, cy - y, sign, width)
+        if confidence > 0:
+            # A long generated crease can contaminate the nearest skin
+            # sample. A second strip, farther out on the cheek, bounds it.
+            flank = _smoothstep((-u - 4) / 4) * _smoothstep((11 - abs(u)) / 2)
+            flank = flank * _smoothstep((7 - abs(v)) / 3)
+            light = (gray * flank).sum() / flank.sum()
+            # A foreshortened crease spans both lips. Limit the
+            # influence of a much brighter lower lip (e.g. glossy makeup).
+            tone = float(photo[0]) + np.clip((photo[1] - photo[0]) / 3, -.03, .03)
+            target = tone * np.clip(light, skin, 1.12 * skin)
+            deficit = np.maximum(0, target - gray - lift)
+            region = _smoothstep((u + 6) / 4) * _smoothstep((min(width + 3, 11) - u) / 3)
+            region = region * _smoothstep((6 - abs(v)) / 3)
+            region *= _smoothstep((gray / skin - .41) / .16)
+            lift += region * (16 * np.tanh(deficit * .05)) * strength * confidence
     if lift.max() < 0.5:
         return face
     result = face.copy()
@@ -206,7 +249,7 @@ def _lash_dot(face, crop, anchors):
     return result
 
 
-def _profile_lip(face, crop, anchors):
+def _profile_lip(face, crop, anchors, photo=None):
     """Reduce bright gaps at the silhouette of a visibly closed profile lip.
 
     The camera sets confidence only. The corrective colour comes from the
@@ -223,8 +266,8 @@ def _profile_lip(face, crop, anchors):
         return face
     x0, y0 = round(x - 14), round(y - 10)
     v, u = np.indices((20, 28), dtype=np.float32)
-    u = (u + x0 - x) * inward
-    v = v + y0 - y
+    u = (u + np.float32(x0 - x)) * inward
+    v = v + np.float32(y0 - y)
 
     def colour(patch):
         light = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
@@ -234,13 +277,23 @@ def _profile_lip(face, crop, anchors):
     # Use only a continuous band of lip colour, without a dark cavity
     # or a desaturated tooth. Ambiguous, open or shadowed mouths pass unchanged.
     light, red = colour(crop[y0:y0 + 20, x0:x0 + 28])
-    core = (abs(u) < 3.8) & (abs(v) < 2.7)
-    above = (abs(u) < 3.8) & (abs(v + 7) < 1.8)
-    skin = max(light[above].mean(), 1)
-    relative = light[core] / skin
-    confidence = _smoothstep((red[core].mean() - red[above].mean() - 1) / 5)
-    confidence *= _smoothstep((red[core].min() - 8) / 10)
-    confidence *= _smoothstep((relative.min() - 0.30) / 0.24) * _smoothstep((relative.mean() - 0.45) / 0.18)
+    # A tooth at the edge of a moving hard rectangle can switch the
+    # entire correction on and off. Keep full veto power in the core and
+    # taper only the contribution of samples just outside it.
+    across = _smoothstep(4.8 - abs(u))
+    core = across * _smoothstep(3.7 - abs(v))
+    above = across * _smoothstep(2.3 - abs(v + 7))
+    above /= above.sum()
+    skin = max((light * above).sum(), 1)
+    relative = light / skin
+    # Average inside the lip. The larger tooth veto region can include
+    # background at large yaw and would make the lip appear desaturated.
+    mean = _smoothstep(4.1 - abs(u)) * _smoothstep(3.0 - abs(v))
+    mean /= mean.sum()
+    confidence = _smoothstep(((red * (mean - above)).sum() - 1) / 5)
+    quality = _smoothstep((red - 8) / 10) * _smoothstep((relative - .30) / .24)
+    confidence *= 1 - (core * (1 - quality)).max()
+    confidence *= _smoothstep(((relative * mean).sum() - .45) / .18)
     if confidence < 0.02:
         return face
 
@@ -253,9 +306,12 @@ def _profile_lip(face, crop, anchors):
     # outline paints the background on rapid turns. A real notch has lip
     # colour above and below it in this generated frame.
     field = cv2.resize(support * _smoothstep((red - 12) / 18), (28 * scale, 20 * scale))
-    a, b = sorted(round((x - x0 + inward * i) * scale) for i in (1.2, 4.5))
+    # Fractional coverage in the generated image, symmetric under reflection.
+    columns = ((np.arange(patch.shape[1], dtype=np.float32) + .5) / scale
+               - .5 + np.float32(x0 - x)) * inward
+    overlap = np.clip((np.minimum(columns - 1.2, 4.5 - columns) * scale) + .5, 0, 1)
     kernel = 2 * scale + 1
-    ref = patch[:, a:b].mean(axis=1, keepdims=True, dtype=np.float32)
+    ref = (patch * (overlap / overlap.sum())[None, :, None]).sum(axis=1, keepdims=True)
     ref = cv2.GaussianBlur(ref, (1, kernel), scale * 0.55)
     gray, tint = colour(patch)
     desired, warmth = colour(ref)
@@ -284,6 +340,16 @@ def _profile_lip(face, crop, anchors):
     low = cv2.erode(ref, np.ones((kernel, 1), np.uint8))
     correction = np.clip(.55 * ref + .45 * low - patch, -108, 30)
     shift = base + extra[:, :, None] * (correction - base)
+    if photo is not None:
+        # A synthesized seam is often much darker than the upper lip.
+        # Don't extend that shade out to the silhouette when filling a notch.
+        edge = _smoothstep((columns - 9) / 3) * _smoothstep((14 - columns) / 2)
+        cheek = (gray * edge[None, :]).sum() / max(1., edge.sum() * len(gray))
+        floor = min(float(photo[0]), .87) * cheek
+        darken = -cv2.cvtColor(shift, cv2.COLOR_BGR2GRAY)
+        room = np.maximum(gray - floor, 0)
+        amount = np.maximum(0, darken - room)
+        shift *= (1 - .85 * amount / np.maximum(darken, 1))[:, :, None]
     peak *= (1 - gain) * (1 - extra)
     excess = cv2.subtract(patch, local) * np.minimum(1, 35 / np.maximum(crest, 1))[:, :, None]
     result[box] = cv2.add(patch, shift - peak[:, :, None] * excess, dtype=cv2.CV_8U)
@@ -411,20 +477,24 @@ def _profile_shadow(face, crop, anchors):
         return face
     side = -1 if yaw > 0 else 1
     x, y = anchors[2]
-    left = round(x if side > 0 else 127 - x) - 16
-    top = round(y) + 7
+    x = x if side > 0 else 127 - x
+    left, top = round(x) - 16, round(y) + 7
     height, width = 12, 32
-    lip = anchors[4 if yaw > 0 else 3, 1] - top
+    lip = anchors[4 if yaw > 0 else 3, 1] - (y + 7)
     if left < 0 or top < 0 or left + width > 128 or top + height > 128 or lip < 10:
         return face
     original = crop[:, ::side][top:top + height, left:left + width].astype(np.float32)
     delta = np.abs(original - original[:, :8].mean(axis=1, keepdims=True)).max(axis=2)
     edge = np.maximum.accumulate(delta, axis=1)
     v, u = np.indices(edge.shape, dtype=np.float32)
+    # Round only the crop. Keep the falloff tied to the subpixel nose position.
+    u += left - (x - 16)
+    v += top - (y + 7)
     # Require a connected, uniform exterior less than three pixels away.
     confidence = _smoothstep((16 - np.roll(edge, 3, axis=1)) / 10)
     confidence *= _smoothstep((edge - 5) / 12) * _smoothstep((u - 12) / 5) * _smoothstep((27 - u) / 4)
     confidence *= _smoothstep((v - 1) / 3) * _smoothstep((min(11, lip - 5) - v) / 3)
+    confidence *= _smoothstep(lip - 10)  # Fade in just inside the lip safety margin.
     if confidence.max() < 0.02:
         return face
     scale = len(face) // 128

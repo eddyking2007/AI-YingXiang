@@ -194,6 +194,44 @@ def replay(engine, clip, start, count, fps, mirror, *, observe=None, returns=())
     return states, failures, np.percentile(times, [50, 95]).round(2).tolist()
 
 
+def motion_cycle(engine, frame):
+    """Exercise detector grid crossings with known translation, roll and zoom."""
+    engine.reset_tracking()
+    frame = fit(frame, (1280, 720))
+    try:
+        landmarks = engine._live_alignment(frame)[0]
+    except ValueError as error:
+        raise ValueError(f"原片起始帧定位失败，未开始运动测试。{error}") from error
+    center = tuple(landmarks.mean(0).astype(float))
+    previous = None
+    missed, changes = [], []
+    for k in range(29):
+        t = k * np.pi / 14
+        matrix = cv2.getRotationMatrix2D(center, 9 * np.sin(t), 1 + .04 * np.sin(2 * t))
+        matrix[:, 2] += (105 * np.sin(t), 31 * np.sin(2 * t))
+        image = cv2.warpAffine(frame, matrix, (1280, 720), borderMode=cv2.BORDER_REPLICATE)
+        result = engine.process(image)
+        if result is None:
+            missed.append((k, engine.status))
+            previous = None
+            continue
+        reference = landmarks @ matrix[:, :2].T + matrix[:, 2]
+        if np.any(reference < 0) or np.any(reference >= (1280, 720)):
+            raise RuntimeError(f"运动位置 {k} 的原片关键点已出界，仍生成了画面")
+        if (result.shape != image.shape or np.shares_memory(image, result)
+                or cv2.norm(result, image, cv2.NORM_INF) <= 1):
+            raise RuntimeError("输出未成功替换")
+        # Undo only the known movement, never the algorithm's own tracking.
+        gray = cv2.cvtColor(result, cv2.COLOR_BGR2GRAY)
+        aligned = cv2.warpAffine(gray, matrix, (1280, 720),
+                                 flags=cv2.WARP_INVERSE_MAP | cv2.INTER_LINEAR)
+        sample = cv2.getRectSubPix(aligned, (108, 136), center)
+        if previous is not None:
+            changes.append(float(cv2.absdiff(sample, previous).mean()))
+        previous = sample
+    return missed, changes
+
+
 def edge_path(engine, frames, landmarks, direction):
     """Move 35 consecutive frames out of view, then return along the same axis."""
     axis, positive = divmod(direction, 2)
@@ -273,7 +311,11 @@ def main(argv=None):
                          help="simulate leaving for half a second before this absolute frame (repeatable)")
     metrics.add_argument("--sweep-edges", action="store_true",
                          help="move out and back from all four sides using 35 frames at 12 fps")
+    metrics.add_argument("--motion-cycle", action="store_true",
+                         help="move one frame through 29 known positions to check detector stability")
     args = parser.parse_args(argv)
+    if args.motion_cycle and (args.count is not None or args.fps != 12):
+        parser.error("受控运动使用一帧原片，不需要 --count 或 --fps")
     if args.sweep_edges and (args.count not in (None, 35) or args.fps != 12):
         parser.error("四边离场测试固定使用 35 帧，每秒 12 帧")
     if args.count is None:
@@ -299,6 +341,24 @@ def main(argv=None):
     elif engine._profile is None:
         parser.error("未加载侧脸复核模型，请先运行 python -m studio.profile_model")
     engine.set_source(read_image(args.source) if args.source else _portrait(1))
+    if args.motion_cycle:
+        video = cv2.VideoCapture(str(args.clip))
+        try:
+            if not video.isOpened() or (args.start and not video.set(cv2.CAP_PROP_POS_FRAMES, args.start)):
+                parser.error("无法读取原片或定位到指定帧")
+            ok, frame = video.read()
+            if not ok:
+                parser.error("无法读取指定帧")
+        finally:
+            video.release()
+        try:
+            missed, changes = motion_cycle(engine, cv2.flip(frame, 1) if args.mirror else frame)
+        except (ValueError, RuntimeError) as error:
+            parser.error(f"原片第 {args.start} 帧，{error}")
+        print(f"受控运动生成 {29-len(missed)}/29，失败位置及原因", missed)
+        if changes:
+            print(f"补偿已知运动后的相邻帧灰度平均绝对差 {np.mean(changes):.3f}，共 {len(changes)} 对")
+        return int(bool(missed))
     if args.sweep_edges:
         return sweep_edges(engine, args.clip, args.start, args.mirror)
     measurements = []

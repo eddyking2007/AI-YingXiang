@@ -166,6 +166,15 @@ def _geometry(points, anchors):
     return (normal * gaps).sum(axis=1) / width**2, centers
 
 
+def _eye_support(points):
+    # Keep the hard geometry rejection below 8px. Taper the last two
+    # valid pixels so a foreshortened far eye cannot abruptly switch off
+    # the visible blink, speech conditioning and mouth correction together.
+    spans = points[_ENDS[:2, 1]] - points[_ENDS[:2, 0]]
+    width = np.linalg.norm(spans, axis=1).min()
+    return float(ease((width - 8) / 2))
+
+
 def _mouth_light(face, points):
     """Two local light estimates, behind the corners in the plane of the lips."""
     left, right = points[[61, 291]]
@@ -246,7 +255,7 @@ def speech_input(crop, live, anchors, tone):
     geometry = _geometry(live, anchors) if live is not None else None
     if geometry is None:
         return crop
-    strength = _speech_strength(geometry[0][2], tone) * visibility(anchors)
+    strength = _speech_strength(geometry[0][2], tone) * visibility(anchors) * _eye_support(live)
     if not strength:
         return crop
     center = (live[13] + live[14]) * 0.5
@@ -523,6 +532,9 @@ def retarget(face, live, generated, anchors, tone, previous=None, photo=None):
         return face, None
     source, target = _geometry(live, anchors), _geometry(generated, anchors)
     if source is None or target is None:
+        return face, None
+    weight *= min(_eye_support(live), _eye_support(generated))
+    if not weight:
         return face, None
     result = face.copy()
     closed = ease((.069 - max(source[0][2], target[0][2])) / .045)

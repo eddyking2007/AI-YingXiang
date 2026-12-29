@@ -24,6 +24,17 @@ python -m tools.check_turns /path/to/head-pose-face-detection-female.mp4 --start
 
 第二条使用完整链路，第三条仅关闭侧脸复核，仍使用同版本的防抖和合成。加 `--mirror` 可复查镜像，加 `--fps 8` 以每秒 8 帧的时钟模拟遮挡逻辑。模拟时钟与模型实际速度分开。程序不连接摄像头、不写入画面。输出的 `+` 为新画面，`=` 为停留，`?` 为重新确认，`-` 为遮挡。检测结果和人眼观感需分别验收。
 
+### 复测移动中的侧脸
+
+取原片的一帧，生成 29 个已知位置。用平移、平面旋转和缩放检查同一张脸经过不同检测位置时会不会突然丢失。可加 `--source` 指定同一张测试照片。
+
+```sh
+python -m tools.check_turns head-pose-face-detection-female.mp4 --start 1371 --motion-cycle
+python -m tools.check_turns head-pose-face-detection-female.mp4 --start 1371 --motion-cycle --mirror
+```
+
+此项固定使用一帧原片，请省略 `--count` 和 `--fps`。任一位置未生成会打印序号和原因并返回非零退出码。程序逆向补偿已知移动，计算中心 108×136 区域相邻有效帧的灰度平均绝对差。缺帧两侧不配对。结果包含插值误差，仍须用真实转头、眨眼和说话的视频复测。参考[0.5.10 测试记录](docs/turn-0.5.10.md)。
+
 ### 复测重新入镜
 
 在指定的原片帧之前插入半秒空画面，检查检测失败后是否清掉上一次定位，是否切换到遮挡卡，以及恢复时是否等待第二次有效检测。可以一次插入多处。下面的例子分别测左侧脸和镜像快速转头。

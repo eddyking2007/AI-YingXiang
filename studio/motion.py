@@ -119,6 +119,15 @@ class Registration:
         # changing expression or an inconsistent set of optical flow tracks.
         uncertainty = max((excursion / 3.0) ** 4, (change / 4.0) ** 3,
                           (scatter / 0.85) ** 3, (lip_error / 15) ** 3)
+        # An abrupt change in the estimated roll moves the mouth and the
+        # eyes in opposite directions. Such a rotation can exceed the
+        # translation limit even when local tracks agree across the face.
+        # Follow the measured motion only when the fit and lips agree.
+        rotation = np.clip((abs(flow[1, 0]) - .02) / .04, 0., 1.) ** 2
+        if rotation:
+            risk = max((excursion / 5.) ** 4, (change / 4.) ** 3,
+                       (scatter / .79) ** 3, (lip_error / 8.) ** 3)
+            uncertainty = min(uncertainty, 1 - rotation * (1 - risk))
         if not uncertainty < 1:
             return None
         # In a frontal view a coherent flow corrects detector-grid changes

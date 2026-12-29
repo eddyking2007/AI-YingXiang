@@ -11,6 +11,45 @@ from tools import check_turns as turns
 
 
 class ReturnTests(TestCase):
+    def test_motion_cycle_reports_drop_without_comparing_across_it(self):
+        image = np.full((128, 192, 3), 114, np.uint8)
+        engine = Mock(status="角度过大")
+        engine._live_alignment.return_value = (np.float32([[640, 360]] * 5), None, None)
+
+        def process(frame):
+            if engine.process.call_count == 6:
+                return None
+            return np.full_like(frame, 55 if engine.process.call_count <= 5 else 175)
+
+        engine.process.side_effect = process
+        missed, changes = turns.motion_cycle(engine, image)
+        self.assertEqual(missed, [(5, "角度过大")])
+        self.assertEqual(changes, [0.] * 26)
+        self.assertEqual(engine.process.call_count, 29)
+        engine.reset_tracking.assert_called_once()
+
+    def test_motion_cycle_reports_unusable_start_before_rendering(self):
+        engine = Mock()
+        engine._live_alignment.side_effect = ValueError("未找到人脸")
+        with self.assertRaisesRegex(ValueError, "起始帧定位失败.*未找到人脸"):
+            turns.motion_cycle(engine, np.full((128, 192, 3), 128, np.uint8))
+        engine.process.assert_not_called()
+
+    def test_motion_cycle_rejects_render_beyond_known_bounds(self):
+        engine = Mock()
+        engine._live_alignment.return_value = (np.float32([[1260, 360]] * 5), None, None)
+        engine.process.side_effect = lambda image: np.zeros_like(image)
+        with self.assertRaisesRegex(RuntimeError, "位置 1 .*已出界"):
+            turns.motion_cycle(engine, np.full((128, 192, 3), 128, np.uint8))
+        self.assertEqual(engine.process.call_count, 2)
+
+    def test_motion_cycle_rejects_copied_camera_output(self):
+        engine = Mock()
+        engine._live_alignment.return_value = (np.float32([[640, 360]] * 5), None, None)
+        engine.process.side_effect = lambda image: image.copy()
+        with self.assertRaisesRegex(RuntimeError, "未成功替换"):
+            turns.motion_cycle(engine, np.full((128, 192, 3), 128, np.uint8))
+
     def test_sweep_flags_detection_when_reference_features_have_left_the_frame(self):
         frames = [np.full((120, 160, 3), 52, np.uint8)] * 35
         points = [np.float32([[50, 40], [110, 40], [80, 60], [55, 80], [105, 80]])] * 35
