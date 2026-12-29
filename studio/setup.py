@@ -2,23 +2,48 @@
 
 from pathlib import Path
 import sys
+import time
 
-from PySide6.QtCore import Qt, QThread, Signal, QTimer, QUrl
+from PySide6.QtCore import Qt, QSignalBlocker, QThread, Signal, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QCheckBox, QDialog, QHBoxLayout, QVBoxLayout, QMessageBox, QProgressBar
+from PySide6.QtWidgets import QCheckBox, QDialog, QHBoxLayout, QVBoxLayout, QMessageBox, QProgressBar, QFrame, QWidget
 
-from . import drivers, models
+from . import drivers, models, vcclient
+from .modes import BOTH, FACE, VOICE, MODE_KEY, MODES, mode_index
 from .visuals import Picker, button, label
 
 MAC = sys.platform == "darwin"
-CABLE = "VB-Cable 或 BlackHole 2ch" if MAC else "VB-CABLE"
 SAMPLE = "tsukuyomi"
 VOICE_TERMS = (
     "https://huggingface.co/wok000/vcclient_model/resolve/"
     "c46962577db8cf3fba2b3fc3526af98eb6611840/v2.1/sample/tsukuyomi/terms_of_use.txt"
 )
 VOICE_KEY = "tsukuyomi_terms_c4696257"
-WIZARD_KEY = "setup_03_seen"
+WIZARD_KEY = "setup_04_seen"
+REQUIRED = {
+    BOTH: ("face", "voice", "obs", "cable"),
+    FACE: ("face", "obs"),
+    VOICE: ("voice", "cable"),
+}
+DRIVER_NAMES = {"obs": "摄像头", "cable": "声卡"}
+
+
+def has_local_voice(root):
+    """Only check for local files. VCClient must validate the actual model on use."""
+    try:
+        folder = Path(root) / "runtime/voice"
+        tag = vcclient.system_tag()
+        engine = folder / tag / Path(vcclient.ARTIFACTS[tag][2]).name
+        data = folder / "data"
+        needed = [engine, data / "shared/hubert_base.pt", data / "shared/astraf0.pt"]
+        if not all(file.is_file() and file.stat().st_size for file in needed):
+            return False
+        return any(
+            (file.parent / "meta.json").is_file() and file.is_file() and file.stat().st_size
+            for file in (data / "models").glob("*/*.pth")
+        )
+    except (OSError, RuntimeError):
+        return False
 
 
 class Preparation(QThread):
@@ -26,18 +51,21 @@ class Preparation(QThread):
     update = Signal(str, str)
     result = Signal(str, str, str)
 
-    def __init__(self, root, tasks=(), audio_key="cable"):
+    def __init__(self, root, tasks=(), audio_key="cable", scan=True):
         super().__init__()
         self.root = Path(root) / "runtime"
         self.tasks = tuple(tasks)
         self.audio_key = audio_key
+        self.scan = scan
 
     def run(self):
         try:
-            devices = drivers.detect()
+            devices = drivers.detect() if self.scan or any(k in DRIVER_NAMES for k in self.tasks) else {}
         except Exception:
             devices = {}
         for key in ("obs", "cable"):
+            if not self.scan and key not in self.tasks:
+                continue
             if devices.get(key):
                 self.result.emit(key, "detected", "")
                 continue
@@ -50,13 +78,13 @@ class Preparation(QThread):
             try:
                 saved = drivers.fetch(
                     self.audio_key if key == "cable" else key, self.root / "installers",
-                    lambda text: self.update.emit(key, text), self.isInterruptionRequested, offline=True,
+                    lambda text, k=key: self.update.emit(k, text), self.isInterruptionRequested, offline=True,
                 )
             except (OSError, ValueError, RuntimeError):
                 saved = None
             self.result.emit(key, "installer" if saved else "missing", str(saved or ""))
         folder = self.root / "models"
-        if "face" not in self.tasks:
+        if self.scan and "face" not in self.tasks:
             try:
                 ok = all(models.verify(folder / Path(k).name, *v) for k, v in models.FILES.items())
                 self.result.emit("face", "cached" if ok else "missing", "")
@@ -67,7 +95,9 @@ class Preparation(QThread):
                 return
             if devices.get(key):
                 continue
-            progress = lambda text, k=key: self.update.emit(k, str(text))
+            def progress(text, k=key):
+                self.update.emit(k, str(text))
+
             try:
                 if key == "face":
                     models.prepare(folder, progress, self.isInterruptionRequested)
@@ -100,45 +130,76 @@ class Setup(QDialog):
         self.audio_driver = None
         self.pending_voice = False
         self.requested = set()
-        self.setWindowTitle("AI映像 · 首次设置")
-        self.setFixedWidth(610)
+        self.opened = set()
+        self.skipped = set()
+        self.sample_requested = False
+        self.setWindowTitle("AI映像 · 微信通话设置")
+        self.setFixedWidth(560)
         layout = QVBoxLayout(self)
-        layout.setSpacing(13)
-        layout.setContentsMargins(26, 24, 26, 22)
-        layout.addWidget(label("准备通话组件", "main"))
-        layout.addWidget(label("选择要用的功能。准备过程中不会开启摄像头或麦克风。", "dim", True))
-        for key, title, tip in [
-            ("face", "AI 换脸", "人脸模型约 469 MB，仅限非商业研究"),
-            ("voice", "AI 变声", "VCClient 和共享模型，首次可获取示例音色"),
-            ("obs", "微信视频", "OBS 虚拟摄像头，按系统提示启用组件"),
-            ("cable", "微信语音", CABLE + " 虚拟声卡，安装后可能需要重启"),
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(12)
+        layout.addWidget(label("微信通话想用什么效果？", "main"))
+        layout.addWidget(label("只准备所选功能。设置时不会开启摄像头或麦克风。", "dim"))
+        self.mode = Picker()
+        self.mode.setAccessibleName("微信通话效果")
+        self.mode.addItems(MODES)
+        self.mode.setCurrentIndex(mode_index(self.prefs))
+        self.mode.currentIndexChanged.connect(self.change_mode)
+        layout.addWidget(self.mode)
+
+        panel = QFrame()
+        panel.setObjectName("panel")
+        col = QVBoxLayout(panel)
+        col.setContentsMargins(16, 10, 16, 12)
+        col.setSpacing(7)
+        top = QHBoxLayout()
+        top.addWidget(label("需要准备的项目", "key"))
+        top.addStretch()
+        self.customize = button("自定义", self.refresh, "link", 27)
+        self.customize.setCheckable(True)
+        self.customize.setAutoDefault(False)
+        top.addWidget(self.customize)
+        col.addLayout(top)
+        self.rows, self.titles = {}, {}
+        for key, title in [
+            ("face", "换脸模型"),
+            ("voice", "变声引擎和音色"),
+            ("obs", "虚拟摄像头"),
+            ("cable", "虚拟声卡"),
         ]:
-            row = QHBoxLayout()
-            check = QCheckBox(title)
-            check.setChecked(True)
-            check.toggled.connect(self.refresh)
-            self.boxes[key] = check
+            self.rows[key] = item = QWidget()
+            row = QHBoxLayout(item)
+            row.setContentsMargins(0, 0, 0, 0)
+            item.setMinimumHeight(35)
+            self.titles[key] = label(title)
+            row.addWidget(self.titles[key])
+            self.boxes[key] = check = QCheckBox(title)
+            check.toggled.connect(lambda checked, k=key: self.toggle_item(k, checked))
             row.addWidget(check)
             if MAC and key == "cable":
                 self.audio_driver = Picker()
+                self.audio_driver.setFixedHeight(32)
+                self.audio_driver.setAccessibleName("声卡类型")
                 self.audio_driver.addItem("VB-Cable", "vbmac")
                 self.audio_driver.addItem("BlackHole 2ch", "cable")
+                self.audio_driver.setCurrentIndex(1 if self.prefs.value("setup_cable") == "cable" else 0)
                 self.audio_driver.currentIndexChanged.connect(self.audio_changed)
                 row.addWidget(self.audio_driver)
             row.addStretch()
-            status = label("待检查" if key != "voice" else "按需准备", "value")
-            self.states[key] = status
-            row.addWidget(status)
-            if key in ("obs", "cable"):
-                action = button("打开安装包", lambda checked=False, k=key: self.open_file(k), "regular", 31)
+            self.states[key] = label("正在检查", "dim")
+            row.addWidget(self.states[key])
+            if key in DRIVER_NAMES:
+                action = button("打开安装包", lambda checked=False, k=key: self.open_file(k), "regular", 32)
+                action.setAccessibleName("打开" + title + "安装包")
+                action.setAutoDefault(False)
                 action.hide()
                 self.actions[key] = action
                 row.addWidget(action)
-            layout.addLayout(row)
-            layout.addWidget(label(tip, "small", True))
-        self.note = label("驱动安装需要系统确认。只想先看画面，可以直接试用测试卡。", "dim", True)
-        self.note.setMinimumHeight(44)
-        self.note.setMaximumHeight(76)
+            col.addWidget(item)
+        layout.addWidget(panel)
+        self.note = label("", "dim", True)
+        self.note.setMinimumHeight(48)
+        self.note.setMaximumHeight(78)
         layout.addWidget(self.note)
         self.bar = QProgressBar()
         self.bar.setRange(0, 0)
@@ -147,10 +208,12 @@ class Setup(QDialog):
         self.bar.setStyleSheet("QProgressBar {background:#22313d;border:0;} QProgressBar::chunk{background:#7ae7c9}")
         layout.addWidget(self.bar)
         row = QHBoxLayout()
-        self.rescan = button("重新检测", self.scan, "link", 39)
-        self.demo = button("试用测试卡", self.test_card, "quiet", 39)
-        self.skip = button("稍后设置", self.reject, "quiet", 39)
-        self.start = button("一键准备", self.prepare, "primary", 39)
+        self.rescan = button("重新检测", self.scan, "link", 40)
+        self.demo = button("试用测试卡", self.test_card, "quiet", 40)
+        self.skip = button("稍后设置", self.reject, "quiet", 40)
+        self.start = button("开始准备", self.prepare, "primary", 40)
+        self.start.setMinimumWidth(128)
+        self.rescan.setAutoDefault(False)
         row.addWidget(self.rescan)
         row.addStretch()
         for btn in (self.demo, self.skip, self.start):
@@ -162,65 +225,176 @@ class Setup(QDialog):
         self.pulse.timeout.connect(self.voice_step)
         self.scan()
 
-    def audio_changed(self):
-        self.paths.pop("cable", None)
-        self.receive("cable", "missing", "")
-        self.boxes["cable"].setChecked(True)
+    @property
+    def required(self):
+        return REQUIRED[self.mode.currentIndex()]
+
+    def change_mode(self, index):
+        self.prefs.setValue(MODE_KEY, index)
+        self.skipped.clear()
+        self.customize.setChecked(False)
         self.refresh()
+        self.adjustSize()
+
+    def toggle_item(self, key, checked):
+        if checked:
+            self.skipped.discard(key)
+        else:
+            self.skipped.add(key)
+        self.refresh()
+
+    def audio_changed(self):
+        self.prefs.setValue("setup_cable", self.audio_driver.currentData())
+        self.opened.discard("cable")
+        self.skipped.discard("cable")
+        self.scan()
 
     def show_status(self, key, text):
         obj = self.states[key]
-        obj.setText(obj.fontMetrics().elidedText(text, Qt.ElideRight, 230))
+        limit = 155 if key == "cable" and self.customize.isChecked() else 235
+        obj.setText(obj.fontMetrics().elidedText(text, Qt.ElideRight, limit))
         obj.setToolTip(text)
 
     def receive(self, key, state, detail):
         self.outcome[key] = state
-        labels = {
-            "detected": "已检测到设备", "missing": "未检测到", "installer": "待安装",
-            "cached": "已校验", "error": "失败，可重试", "ready": "已准备好",
-        }
-        self.show_status(key, labels[state])
+        self.states[key].setToolTip(detail)
         if state == "installer":
             self.paths[key] = Path(detail)
         else:
             self.paths.pop(key, None)
+            self.opened.discard(key)
+        self.display(key)
+
+    def display(self, key):
+        state = self.outcome.get(key)
+        if not state:
+            return
+        labels = {
+            "detected": "已检测到设备", "missing": "待下载", "installer": "已下载，待安装",
+            "cached": "已校验", "error": "准备失败", "ready": "音色已就绪", "local": "已有本地音色",
+        }
+        if key in self.skipped and self.needs_work(key):
+            text = "本次跳过"
+        elif state == "cached" and self.needs_work(key):
+            text = "已下载，待确认条款"
+        elif key in self.opened:
+            text = "待重新检测"
+        elif state == "missing":
+            cable = self.audio_driver.currentText() if self.audio_driver else "VB-CABLE"
+            text = {
+                "face": "待下载 · 469 MB", "voice": "待准备",
+                "obs": "待下载 · OBS", "cable": "待下载 · " + cable,
+            }[key]
+        else:
+            text = labels[state]
+        obj = self.states[key]
+        obj.setText(text)
+        if state != "error":
+            obj.setToolTip(text)
+        color = "dim" if self.needs_work(key) else "value"
+        if state in ("error", "installer") and key not in self.skipped:
+            color = "warning"
+        if obj.objectName() != color:
+            obj.setObjectName(color)
+            obj.style().unpolish(obj)
+            obj.style().polish(obj)
         if key in self.actions:
-            self.actions[key].setVisible(state == "installer")
-        if state == "error":
-            self.states[key].setToolTip(detail)
-            self.note.setText("准备失败，请检查网络并重试。" + detail[:70])
-        if state == "detected" or (state == "cached" and self.prefs.value(models.TERMS_KEY, False, type=bool)):
-            self.boxes[key].setChecked(False)
+            self.actions[key].setVisible(state == "installer" and key in self.required)
 
     def scan(self):
         self.requested.clear()
-        self.note.setText("正在检测本机设备与模型…")
+        self.opened.clear()
+        self.paths.clear()
+        for action in self.actions.values():
+            action.hide()
+        self.note.setText("正在检查本机已有的文件和设备…")
+        if self.sound.ready and self.sound.current_model() and not self.sound.fail_note and self.sound.state != "error":
+            self.receive("voice", "ready", "")
+        elif not self.sound.activated and has_local_voice(self.studio.root):
+            self.receive("voice", "local", "")
+        else:
+            self.receive("voice", "missing", "")
         self.run_tasks([])
 
     def run_tasks(self, tasks):
         key = self.audio_driver.currentData() if self.audio_driver else "cable"
-        self.job = Preparation(self.studio.root, tasks, key)
+        self.job = Preparation(self.studio.root, tasks, key, scan=not self.requested)
         self.job.result.connect(self.receive)
         self.job.update.connect(self.show_status)
         self.job.finished.connect(self.finish)
         self.job.start()
         self.refresh()
 
+    def needs_work(self, key):
+        state = self.outcome.get(key)
+        if state == "cached":
+            return not self.prefs.value(models.TERMS_KEY, False, type=bool)
+        return state not in ("detected", "ready", "local", "installer")
+
+    def selected(self):
+        return {k for k in self.required if k not in self.skipped and self.needs_work(k)}
+
+    def waiting(self):
+        return [k for k in self.required if self.outcome.get(k) == "installer"]
+
     def refresh(self, *_):
         busy = self.job is not None or self.pending_voice
+        custom = self.customize.isChecked()
+        self.mode.setEnabled(not busy)
+        can_choose_cable = MAC and "cable" in self.required and self.outcome.get("cable") != "detected"
+        self.customize.setVisible(can_choose_cable or any(self.needs_work(k) for k in self.required))
+        self.customize.setEnabled(not busy)
+        self.customize.setText("收起自定义" if custom else "自定义")
         if self.audio_driver:
-            found = self.outcome.get("cable") == "detected"
-            self.audio_driver.setVisible(not found)
+            self.audio_driver.setVisible(custom and can_choose_cable)
             self.audio_driver.setEnabled(not busy)
         self.bar.setVisible(busy)
         self.rescan.setEnabled(not busy)
         self.demo.setEnabled(not busy)
         self.skip.setText("停止准备" if busy else "稍后设置")
+        selected = self.selected()
         for key, check in self.boxes.items():
-            check.setEnabled(not busy and self.outcome.get(key) not in ("detected", "ready"))
-        selected = any(c.isChecked() and c.isEnabled() for c in self.boxes.values())
+            self.rows[key].setVisible(key in self.required)
+            editable = custom and self.needs_work(key)
+            self.titles[key].setVisible(not editable)
+            check.setVisible(editable)
+            check.setEnabled(not busy and key in self.required and self.needs_work(key))
+            with QSignalBlocker(check):
+                check.setChecked(key in selected)
+            if not busy:
+                self.display(key)
         self.start.setEnabled(not busy)
-        self.start.setText("一键准备" if selected or busy else "进入主界面")
+        self.rescan.setVisible(True)
+        if busy:
+            self.start.setText("准备中…" if self.requested else "检查中…")
+            return
+        failed = [key for key in self.required if key in selected and self.outcome.get(key) == "error"]
+        waiting = self.waiting()
+        unopened = [k for k in waiting if k not in self.opened]
+        if failed:
+            self.note.setText(self.titles[failed[0]].text() + "准备失败。" + self.states[failed[0]].toolTip()[:74])
+            self.start.setText("重新准备")
+        elif selected:
+            self.start.setText("开始准备")
+            text = "只下载所需文件。"
+            if selected & {"obs", "cable"} or waiting:
+                text += "请按系统提示安装虚拟设备。"
+            if "face" in selected:
+                text += "人脸模型仅限非商业研究。"
+            self.note.setText(text)
+        elif unopened:
+            self.start.setText("打开" + DRIVER_NAMES[unopened[0]] + "安装包")
+            self.note.setText("安装包已下载。按系统提示完成安装和授权，再点「重新检测」。")
+        elif waiting:
+            self.start.setText("重新检测")
+            self.rescan.hide()
+            self.note.setText("安装后请重新检测。若系统提示重启，重启后再打开 AI映像。")
+        else:
+            self.start.setText("进入主界面")
+            if self.skipped:
+                self.note.setText("已跳过部分项目。需要时可以在主界面的「安装与检测」继续。")
+            else:
+                self.note.setText("本机准备完成。请先预览或试听，通话时仍需确认微信使用的设备。")
 
     def consent(self, selected):
         face = "face" in selected and not self.prefs.value(models.TERMS_KEY, False, type=bool)
@@ -253,8 +427,15 @@ class Setup(QDialog):
         return True
 
     def prepare(self):
-        selected = {k for k, b in self.boxes.items() if b.isEnabled() and b.isChecked()}
+        if self.job or self.pending_voice:
+            return
+        selected = self.selected()
         if not selected:
+            for key in self.waiting():
+                if key not in self.opened:
+                    return self.open_file(key)
+            if self.waiting():
+                return self.scan()
             return self.accept()
         if not self.consent(selected):
             return
@@ -263,6 +444,8 @@ class Setup(QDialog):
             self.outcome.pop(key, None)
         self.note.setText("正在准备已选组件。已校验的文件可重复使用，驱动下载后请点「打开安装包」。")
         if "voice" in selected:
+            self.sample_requested = False
+            self.voice_started = time.monotonic()
             self.pending_voice = True
             self.show_status("voice", "准备引擎…")
             if self.sound.activated:
@@ -274,24 +457,35 @@ class Setup(QDialog):
 
     def voice_step(self):
         sound = self.sound
-        if sound.pending:
+        if self.pending_voice and time.monotonic() - self.voice_started > 600:
+            self.cancel_sample()
+            self.receive("voice", "error", "准备音色超时，请检查网络后重试。")
+        elif sound.pending:
             return
-        if sound.fail_note or sound.state == "error":
+        elif sound.fail_note or sound.state == "error":
             self.receive("voice", "error", sound.fail_note or sound.notice.text())
         elif not sound.ready:
             self.show_status("voice", sound.notice.text())
             return
         elif sound.current_model():
             self.receive("voice", "ready", "")
-            self.boxes["voice"].setChecked(False)
+        elif sound.missing_model():
+            self.receive("voice", "error", "上次的音色已不可用，请到「声音」重新选择。")
         elif sound.wanted_sample:
-            self.show_status("voice", sound.download.text().split("·")[0].strip())
-            return
+            if not any(x["id"] == sound.wanted_sample for x in sound.samples):
+                sound.wanted_sample = None
+                self.receive("voice", "error", "找不到示例音色，请到「声音」选择可用的音色。")
+            else:
+                self.show_status("voice", sound.download.text().split("·")[0].strip())
+                return
+        elif self.sample_requested:
+            self.receive("voice", "error", "音色未能加载，请到「声音」重新选择。")
         else:
             sample = next((x for x in sound.samples if x["id"] == SAMPLE), None)
             if not sample or sample.get("terms_url") != VOICE_TERMS or not self.prefs.value(VOICE_KEY, False, type=bool):
                 self.receive("voice", "error", "请在声音页手动选择或导入可信音色。")
             else:
+                self.sample_requested = True
                 sound.wanted_sample = SAMPLE
                 sound.action("download_sample", SAMPLE)
                 self.show_status("voice", "正在下载示例音色…")
@@ -304,35 +498,30 @@ class Setup(QDialog):
         self.job.deleteLater()
         self.job = None
         self.summary()
+        if not self.requested and not self.property("stopping"):
+            self.mode.setFocus(Qt.OtherFocusReason)
 
     def summary(self):
         self.refresh()
         if self.job or self.pending_voice:
             if self.job is None and self.pending_voice:
-                self.note.setText("语音组件仍在准备。可先打开已校验的驱动安装包。")
+                text = "正在准备变声引擎和音色。"
+                if self.waiting():
+                    text += "可先打开已下载的安装包。"
+                self.note.setText(text)
             return
         if self.property("stopping"):
             return super().reject()
-        if "error" in self.outcome.values():
-            errors = [self.states[k].toolTip() for k, s in self.outcome.items() if s == "error"]
-            self.note.setText("部分组件未就绪。可重试或稍后设置。" + errors[0][:64])
-            return
-        for key in ("obs", "cable"):
-            if self.outcome.get(key) == "installer":
-                self.boxes[key].setChecked(False)
-        if "installer" in self.outcome.values():
-            self.note.setText("点「打开安装包」完成虚拟设备安装，再点「重新检测」。其余勾选的组件可点「一键准备」。")
-        elif not self.requested:
-            self.note.setText("按需勾选组件。只在本机预览和试听时，可取消微信视频和语音。")
-        else:
-            self.note.setText("已选组件准备完成。先预览再通话，微信内仍需自行确认设备。")
-        self.refresh()
 
     def open_file(self, key):
         path = self.paths.get(key)
         if not path or not path.is_file() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
-            self.note.setText("系统没有打开安装器，请检查下载文件并重试。")
-        elif key == "cable":
+            self.receive(key, "error", "未能打开安装器，请重新准备。")
+            self.refresh()
+            return
+        self.opened.add(key)
+        self.refresh()
+        if key == "cable":
             if MAC and path.suffix == ".dmg":
                 self.note.setText("在打开的磁盘中双击 .pkg 安装虚拟声卡。按提示重启后，请在「安装与检测」里重新检测。")
             else:
@@ -345,13 +534,16 @@ class Setup(QDialog):
         self.accept()
         self.studio.try_card()
 
+    def cancel_sample(self):
+        if self.sound.wanted_sample:
+            self.sound.action("cancel_sample", self.sound.wanted_sample)
+            self.sound.wanted_sample = None
+
     def reject(self):
         if self.pending_voice:
             self.pending_voice = False
             self.pulse.stop()
-            if self.sound.wanted_sample:
-                self.sound.action("cancel_sample", self.sound.wanted_sample)
-                self.sound.wanted_sample = None
+            self.cancel_sample()
         if self.job:
             self.setProperty("stopping", True)
             self.job.requestInterruption()

@@ -21,17 +21,14 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "AIYingXiang contributors"
 SetCompressor zlib
 ShowInstDetails nevershow
 ShowUninstDetails nevershow
+AutoCloseWindow true
 !define MUI_ICON "app\AIYingXiang.ico"
 !define MUI_UNICON "app\AIYingXiang.ico"
 !define MUI_WELCOMEPAGE_TITLE "安装 ${PRODUCT}"
-!define MUI_WELCOMEPAGE_TEXT "将为当前用户安装 ${PRODUCT}，并创建桌面和开始菜单快捷方式。$\r$\n$\r$\n安装不需要管理员权限，也不会更改系统 Python。首次使用时，可在应用内按需获取模型和查看虚拟设备安装说明。"
-!define MUI_WELCOMEPAGE_BUTTON "安装"
+!define MUI_WELCOMEPAGE_TEXT "将在桌面和开始菜单创建快捷方式。更新前请先退出 ${PRODUCT}，你的设置和模型将保留。$\r$\n$\r$\n安装完成后自动打开应用，不会开启摄像头或麦克风。首次接入微信时，按提示准备模型并安装虚拟设备。"
+InstallButtonText "安装并打开"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_FINISHPAGE_RUN
-!define MUI_FINISHPAGE_RUN_FUNCTION Launch
-!define MUI_FINISHPAGE_RUN_TEXT "打开 ${PRODUCT}"
-!insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
@@ -50,9 +47,14 @@ Function .onInit
     ${EndUnless}
 FunctionEnd
 
-Function Launch
+Function .onInstSuccess
+    IfSilent done
     SetOutPath "$INSTDIR\app"
+    ClearErrors
     Exec '"$INSTDIR\app\python\pythonw.exe" -E -s -B -X utf8 "$INSTDIR\app\main.py"'
+    IfErrors 0 done
+    MessageBox MB_OK|MB_ICONEXCLAMATION "安装已完成。无法自动打开应用，请从桌面或开始菜单打开 AI映像。"
+done:
 FunctionEnd
 
 Section
@@ -61,6 +63,7 @@ Section
     ReadRegStr $0 HKCU "${KEY}" "InstallLocation"
     StrCmp $0 $INSTDIR 0 conflict
     IfFileExists "$INSTDIR\app\.installed" 0 conflict
+    IfFileExists "$INSTDIR\app\runtime\*.*" conflict
     IfFileExists "$INSTDIR\previous\*.*" conflict
     StrCpy $Old "$INSTDIR\previous"
     Goto ready
@@ -77,21 +80,12 @@ ready:
     CreateDirectory "$Stage"
     IfErrors failed
     SetOutPath "$Stage"
-    DetailPrint "正在准备应用和独立运行环境…"
+    DetailPrint "正在安装 AI映像和音视频组件…"
     File /r "app\*.*"
-    InitPluginsDir
-    SetOutPath "$PLUGINSDIR\wheels"
-    SetCompress off
-    File "wheels\*.whl"
-    SetCompress auto
     SetOutPath "$Stage"
-    DetailPrint "正在离线安装音视频组件…"
-    nsExec::ExecToLog /TIMEOUT=360000 '"$Stage\python\python.exe" -IB -m pip --isolated --disable-pip-version-check install --no-index --no-input --no-cache-dir --no-compile --no-warn-script-location --only-binary=:all: --find-links "$PLUGINSDIR\wheels" -r "$Stage\requirements.txt"'
-    Pop $0
-    StrCmp $0 "0" 0 cleanup
     DetailPrint "正在检查启动环境…"
     StrCpy $Failure "音视频组件无法加载。请检查 Microsoft Visual C++ x64 运行库。若使用 Windows N，请先在系统可选功能中安装媒体功能包并重启。"
-    nsExec::ExecToLog /TIMEOUT=90000 '"$Stage\python\python.exe" -IB -c "from PySide6 import QtWidgets; import cv2, numpy, onnx, onnxruntime, pyvirtualcam, cv2_enumerate_cameras"'
+    nsExec::ExecToLog /TIMEOUT=90000 '"$Stage\python\python.exe" -IB -c "import os, sys; sys.path.insert(0, os.getcwd()); import main, cv2, numpy, onnx, onnxruntime, pyvirtualcam, cv2_enumerate_cameras"'
     Pop $0
     StrCmp $0 "0" 0 cleanup
     StrCpy $Failure "无法更新应用。请退出正在运行的 AI映像，检查安装目录的写入权限后重试。"
@@ -142,6 +136,7 @@ Function un.onInit
     StrCpy $INSTDIR "${HOME}"
     ReadRegStr $0 HKCU "${KEY}" "InstallLocation"
     StrCmp $0 $INSTDIR 0 refuse
+    IfFileExists "$INSTDIR\app\runtime\*.*" refuse
     IfFileExists "$INSTDIR\app\.installed" verified
 refuse:
     MessageBox MB_OK|MB_ICONSTOP "找不到本用户的安装标记，已停止卸载。" /SD IDOK

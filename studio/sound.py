@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 from queue import Queue, Empty
 import threading
-from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import Qt, QSignalBlocker, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QSlider, QFileDialog, QMessageBox, QDialog
 from .visuals import label, button, Picker
@@ -61,6 +61,7 @@ class AudioWorker(QThread):
                 if not ready and name == "poll":
                     continue
                 try:
+                    imported = None
                     if name == "refresh" or (not ready and name != "stop"):
                         info = self.engine.prepare()
                         if name == "refresh" and info.get("error") and not info.get("ready"):
@@ -70,16 +71,20 @@ class AudioWorker(QThread):
                     if self.quit_flag.is_set():
                         break
                     if name not in ("poll", "refresh"):
-                        getattr(self.engine, name)(*args)
-                        if name == "download_sample":
+                        result = getattr(self.engine, name)(*args)
+                        if name == "import_model":
+                            imported = result
+                        elif name == "download_sample":
                             downloading = args[0]
-                        if name == "cancel_sample":
+                        elif name == "cancel_sample":
                             downloading = None
                     info = self.engine.status()
                     if name == "start" and info["state"] == "stopped":
                         raise RuntimeError("变声未启动，请重新检查音色和设备。")
                     if info["models_rev"] != last_rev or name == "import_model" or downloading:
                         inv = self.engine.inventory()
+                        if imported:
+                            inv["imported"] = imported
                         self.inventory.emit(inv)
                         last_rev = info["models_rev"]
                         if downloading:
@@ -87,17 +92,19 @@ class AudioWorker(QThread):
                             progress = (row or {}).get("progress") or {}
                             if not row or row.get("model_id") or progress.get("error"):
                                 downloading = None
-                            if progress.get("error"):
+                            if not row:
+                                self.failure.emit("音色已从列表移除。请刷新后重新选择。")
+                            elif progress.get("error"):
                                 self.failure.emit("音色下载失败。" + progress["error"])
                     if info["error"] and not info["ready"] and not info["total"]:
                         ready = False
                     self.status.emit(info)
                 except Exception as exc:
+                    if name in ("refresh", "poll"):
+                        ready = False
+                    downloading = None
                     if name in ("poll", "start", "set_pitch"):
                         self.engine.stop()
-                        if name == "poll":
-                            ready = False
-                        downloading = None
                     self.failure.emit(str(exc))
                 finally:
                     if name != "poll":
@@ -125,17 +132,24 @@ class Sound(QWidget):
         self.samples = []
         self.wanted_sample = None
         self.fail_note = ""
+        self._missing_devices = {}
+        self._unselected = set()
+        self._progress = ""
         l = QVBoxLayout(self)
         l.setContentsMargins(0, 0, 0, 0)
         l.setSpacing(8)
         row = QHBoxLayout()
         row.addWidget(label("AI 音色", "title"))
         row.addStretch()
-        self.importer = button("导入 .pth", self.import_model, "link", 25)
+        self.importer = button("导入本地音色", self.import_model, "link", 25)
+        self.importer.setToolTip("选择可信来源的 RVC v2 音色文件（.pth）")
         row.addWidget(self.importer)
         l.addLayout(row)
+        self.load = button("加载音色和设备", self.reload, "regular", 40)
+        l.addWidget(self.load)
         self.models = Picker()
-        self.models.addItem("等待加载音色列表")
+        self.models.setAccessibleName("AI 音色")
+        self.models.addItem("等待音色列表")
         self.models.currentIndexChanged.connect(self.reflect)
         l.addWidget(self.models)
         self.download = button("下载音色", self.download_model, "regular", 33)
@@ -147,6 +161,7 @@ class Sound(QWidget):
         row.addWidget(self.pitch_value)
         l.addLayout(row)
         self.pitch = QSlider(Qt.Horizontal)
+        self.pitch.setAccessibleName("调节音调，单位为半音")
         self.pitch.setRange(-12, 12)
         self.pitch.setFixedHeight(19)
         self.pitch.valueChanged.connect(self.tune)
@@ -163,13 +178,18 @@ class Sound(QWidget):
         l.addLayout(row)
         self.source = Picker()
         self.sink = Picker()
-        self.source.currentIndexChanged.connect(self.reflect)
-        self.sink.currentIndexChanged.connect(self.reflect)
+        self.source.addItem("尚未检测麦克风")
+        self.sink.addItem("尚未检测输出设备")
+        self.source.setAccessibleName("麦克风输入")
+        self.sink.setAccessibleName("变声输出")
+        self.source.currentIndexChanged.connect(lambda i: self._device_changed("inputs", i))
+        self.sink.currentIndexChanged.connect(lambda i: self._device_changed("outputs", i))
         l.addWidget(self.source)
         l.addWidget(label("变声输出", "key"))
         l.addWidget(self.sink)
-        self.notice = label("准备就绪后可选择音色。", "dim", True)
-        self.notice.setMaximumHeight(49)
+        self.notice = label("", "key", True)
+        self.notice.setAccessibleName("变声设置提示")
+        self.notice.setMinimumHeight(38)
         l.addWidget(self.notice)
         self.run_btn = button("开启变声", self.toggle, "primary", 42)
         l.addWidget(self.run_btn)
@@ -178,18 +198,22 @@ class Sound(QWidget):
 
     def activate(self):
         if not self.activated:
-            self.activated = True
-            self.worker.start()
             self.reload()
 
     def action(self, cmd, *args):
+        if not self.activated:
+            if cmd in ("stop", "cancel_sample"):
+                return
+            self.activated = True
+            self.worker.start()
         self.pending = cmd
         self.fail_note = ""
         self.reflect()
         self.worker.post(cmd, *args)
 
     def reload(self):
-        self.notice.setText("正在连接本机语音引擎…")
+        if self.pending or self.wanted_sample or self.state in ("running", "loading", "starting"):
+            return
         self.action("refresh")
 
     def tune(self, n):
@@ -202,11 +226,9 @@ class Sound(QWidget):
             self.worker.post("set_pitch", self.pitch.value())
 
     def import_model(self):
-        file, _ = QFileDialog.getOpenFileName(self, "导入可信的 RVC v2 音色", "", "RVC v2 (*.pth)")
+        file, _ = QFileDialog.getOpenFileName(self, "导入可信来源的本地音色", "", "RVC v2 音色文件 (*.pth)")
         if file:
-            self.models.setCurrentIndex(-1)
             self.wanted_sample = None
-            self.notice.setText("正在导入音色…")
             self.action("import_model", Path(file))
 
     def select_sample(self):
@@ -253,87 +275,192 @@ class Sound(QWidget):
         data = self.models.currentData()
         return data[1] if data and data[0] == "local" else None
 
+    def missing_model(self):
+        data = self.models.currentData()
+        return bool(data and data[0] == "missing")
+
     def valid_route(self):
         source, target = self.source.currentData(), self.sink.currentData()
         return bool(source and target and source != target and not virtual_audio(self.source.currentText()))
 
+    def route_problem(self, *, wechat=True) -> str:
+        """First actionable blocker, evaluated only from local UI state."""
+        if self.pending:
+            return {
+                "refresh": "正在准备变声组件和音频设备…",
+                "import_model": "正在导入音色…",
+                "start": "正在启动变声…",
+                "stop": "正在停止变声…",
+                "download_sample": "正在下载音色…",
+                "cancel_sample": "正在取消下载…",
+            }.get(self.pending, "正在更新声音设置…")
+        if self.fail_note or self.state == "error":
+            return "变声遇到问题。请点「重新检测」，再检查音色和设备。"
+        if not self.ready:
+            if not self.activated:
+                return "点击「加载音色和设备」或导入本地音色。首次准备需联网。"
+            return self._progress or "变声组件尚未就绪，请刷新设备。"
+        if self.wanted_sample:
+            return "正在下载音色。完成后会自动选中。"
+        if self.missing_model():
+            return "上次音色已不可用。请重新选择或导入本地音色。"
+        if not self.current_model():
+            if self.select_sample():
+                return "请先下载所选音色，或导入本地音色。"
+            return "请先选择音色，或点「导入本地音色」。"
+        if not self.source.currentData() or virtual_audio(self.source.currentText()):
+            if "inputs" in self._missing_devices:
+                return "上次的麦克风已断开。请重新选择或连接后刷新设备。"
+            if self.source.count() <= 1:
+                return "未检测到麦克风。请检查连接和系统权限，再刷新设备。"
+            return "请选择要使用的实体麦克风。"
+        if self.source.currentData() == self.sink.currentData():
+            return "输入和输出是同一设备。请更换变声输出。"
+        output = self.sink.currentText()
+        if self.sink.currentData() and virtual_audio(output) and not call_output(output):
+            return "请选择支持的虚拟声卡，或选择耳机试听。"
+        if not self.sink.currentData() and "outputs" in self._missing_devices:
+            return "上次的输出设备已断开。请重新选择或连接后刷新设备。"
+        if wechat and not call_output(output):
+            available = [
+                self.sink.itemText(i)
+                for i in range(1, self.sink.count())
+                if call_output(self.sink.itemText(i)) and self.sink.itemData(i) != self.source.currentData()
+            ]
+            if not available:
+                return "未找到虚拟声卡。请在「安装与检测」中准备微信语音。"
+            device = "虚拟声卡" if len(available) > 1 else (
+                "CABLE Input" if sys.platform == "win32" else available[0]
+            )
+            return f"微信通话请将变声输出选为 {device}。"
+        if not self.sink.currentData():
+            return "请选择输出设备。使用耳机可在本机试听。"
+        return ""
+
+    def _guidance(self) -> str:
+        problem = self.route_problem()
+        if self.state in ("loading", "starting") and not self.pending and not self.fail_note:
+            return "正在加载音色，请稍候…"
+        if not self.route_problem(wechat=False):
+            if not call_output(self.sink.currentText()):
+                return "仅供本机试听，请戴耳机。" + ("试听结束后再切换到虚拟声卡。" if self.state == "running" else problem)
+            mic = "CABLE Output" if sys.platform == "win32" else self.sink.currentText()
+            prefix = "正在变声。" if self.state == "running" else "开启变声后，"
+            return f"{prefix}微信麦克风请选 {mic}。"
+        return problem
+
     def reflect(self, *_):
         stopped = self.state not in ("running", "loading", "starting")
         edit = stopped and not self.pending
-        for ctrl in [self.source, self.sink, self.importer, self.models]:
+        init = not self.activated and not self.ready
+        self.load.setVisible(init)
+        self.models.setVisible(not init)
+        self.refresh.setVisible(not init)
+        for ctrl in [self.source, self.sink, self.models]:
             ctrl.setEnabled(edit and self.activated and not self.wanted_sample)
+        self.importer.setEnabled(edit and not self.wanted_sample)
         self.refresh.setEnabled(edit and not self.wanted_sample)
+        if self.fail_note or self.state == "error":
+            self.refresh.setText("重新检测")
+        else:
+            self.refresh.setText("刷新设备")
         self.download.setVisible(bool(self.select_sample()))
         self.download.setEnabled(edit)
         row = self.select_sample()
         if row:
             if self.wanted_sample == row["id"]:
-                p = row["progress"]
-                self.download.setText(f"已下载 {100 * p['bytes'] / max(1, p['total']):.0f}%    ·    取消")
+                p = row.get("progress") or {}
+                total = p.get("total") or row.get("bytes") or 1
+                self.download.setText(f"已下载 {100 * (p.get('bytes') or 0) / total:.0f}%    ·    取消")
             else:
-                self.download.setText(f"下载此音色   ·   {row['bytes'] / 1e6:.0f} MB")
-        self.run_btn.setText("开启变声" if stopped else "停止变声")
-        self.run_btn.setEnabled(
-            not self.pending
-            and (
-                not stopped
-                or (
-                    self.ready
-                    and bool(self.current_model())
-                    and self.valid_route()
-                )
-            )
-        )
+                size = f"   ·   {row['bytes'] / 1e6:.0f} MB" if row.get("bytes") else ""
+                self.download.setText("下载此音色" + size)
+        self.notice.setText(self._guidance())
+        self.notice.setToolTip(self.fail_note or self.notice.text())
+        preview = self.sink.currentData() and not call_output(self.sink.currentText())
+        self.run_btn.setText(("耳机试听" if preview else "开启变声") if stopped else "停止变声")
+        self.run_btn.setEnabled(not self.pending and (not stopped or not self.route_problem(wechat=False)))
         self.pitch.setEnabled(self.state != "loading")
 
     def update_list(self, data):
         for key, ctrl in [("inputs", self.source), ("outputs", self.sink)]:
-            wanted = ctrl.currentData() or self.prefs.value(key)
-            ctrl.clear()
-            ctrl.addItem("请选择麦克风" if key == "inputs" else "请选择虚拟声卡或耳机", None)
-            candidates = []
-            for obj in data[key]:
-                if key == "inputs" and virtual_audio(obj["name"]):
-                    continue
-                ctrl.addItem(obj["name"], obj["id"])
-                if (key == "inputs" and obj["default"]) or (
-                    key == "outputs" and call_output(obj["name"])
-                ):
-                    candidates.append(ctrl.count() - 1)
-            idx = ctrl.findData(wanted) if wanted else -1
-            # Never silently replace a previous device if it has disappeared.
-            suggestion = candidates[0] if not wanted and len(candidates) == 1 else 0
-            ctrl.setCurrentIndex(idx if idx > 0 else suggestion)
+            with QSignalBlocker(ctrl):
+                self._fill_devices(key, ctrl, data[key])
         self.samples = data["samples"]
         old = self.models.currentData()
+        if old and old[0] == "missing":
+            old = ("local", old[1])
         if self.wanted_sample:
             sample = next((i for i in self.samples if i["id"] == self.wanted_sample), {})
             if sample.get("model_id"):
                 old = ("local", sample["model_id"])
                 self.wanted_sample = None
+        if data.get("imported"):
+            old = ("local", data["imported"])
         if not old:
-            old = ("local", data.get("selected") or self.prefs.value("model"))
-        self.models.blockSignals(True)
-        self.models.clear()
-        for r in data["models"]:
-            self.models.addItem(r.get("name") or r["id"], ("local", r["id"]))
-        for r in self.samples:
-            if not r.get("model_id"):
-                self.models.addItem("在线  ·  " + r["name"], ("sample", r["id"]))
-        for i in range(self.models.count()):
-            if old == self.models.itemData(i):
-                self.models.setCurrentIndex(i)
-        self.models.blockSignals(False)
+            old = ("local", self.prefs.value("model") or data.get("selected"))
+        with QSignalBlocker(self.models):
+            self.models.clear()
+            for r in data["models"]:
+                self.models.addItem(r.get("name") or r["id"], ("local", r["id"]))
+            for r in self.samples:
+                if not r.get("model_id"):
+                    self.models.addItem("在线  ·  " + r["name"], ("sample", r["id"]))
+            for i in range(self.models.count()):
+                if old == self.models.itemData(i):
+                    self.models.setCurrentIndex(i)
+                    break
+            else:
+                if old[0] == "local" and old[1]:
+                    self.models.insertItem(0, "上次音色不可用，请重新选择", ("missing", old[1]))
+                    self.models.setCurrentIndex(0)
+                elif not self.models.count():
+                    self.models.addItem("没有可选音色")
         self.reflect()
 
+    def _device_changed(self, key, index):
+        # Programmatic repopulation blocks signals. Respect a manual reset to
+        # the empty row when the main action refreshes devices before a call.
+        self._missing_devices.pop(key, None)
+        if index <= 0:
+            self._unselected.add(key)
+        else:
+            self._unselected.discard(key)
+        self.reflect()
+
+    def _fill_devices(self, key, ctrl, devices):
+        # Keep the lost ID even across repeated scans. A newly attached device
+        # with a different ID must never silently take over a previous route.
+        wanted = ctrl.currentData() or self._missing_devices.get(key) or self.prefs.value(key)
+        is_mic = key == "inputs"
+        ctrl.clear()
+        ctrl.addItem("请选择麦克风" if is_mic else "请选择虚拟声卡或耳机", None)
+        candidates = []
+        for obj in devices:
+            if is_mic and virtual_audio(obj["name"]):
+                continue
+            ctrl.addItem(obj["name"], obj["id"])
+            if (is_mic and obj.get("default")) or (
+                not is_mic and call_output(obj["name"]) and self.source.currentData() != obj["id"]
+            ):
+                candidates.append(ctrl.count() - 1)
+        if key in self._unselected:
+            return
+        idx = ctrl.findData(wanted) if wanted else -1
+        if wanted and idx < 1:
+            self._missing_devices[key] = wanted
+            ctrl.setItemText(0, "上次设备不可用，请重新选择")
+        else:
+            self._missing_devices.pop(key, None)
+        suggestion = candidates[0] if not wanted and len(candidates) == 1 else 0
+        ctrl.setCurrentIndex(idx if idx > 0 else suggestion)
+
     def failure(self, msg):
+        self.fail_note = msg
         if self.pending == "start" or self.state in ("running", "loading", "starting"):
             self.state = "error"
             self.changed.emit("error", -120.0, 0.0)
-        self.fail_note = msg
         self.wanted_sample = None
-        self.notice.setToolTip(msg)
-        self.notice.setText("连接或操作失败，请刷新重试。")
         self.warn.emit(msg)
         self.reflect()
 
@@ -346,27 +473,18 @@ class Sound(QWidget):
         prior = self.state
         self.ready = info["ready"]
         self.state = info["state"]
+        self._progress = info["message"] if not self.ready else ""
         if self.state == "error" and prior != "error":
             self.warn.emit(info["error"])
-        if not self.fail_note:
-            if self.state == "error":
-                self.notice.setText("变声失败，请检查设备或重新选择音色。")
-            elif self.ready and self.state == "stopped":
-                dev = "VB-Cable 或 BlackHole 2ch" if sys.platform == "darwin" else "CABLE Input"
-                self.notice.setText("微信通话请输出到 " + dev + "。耳机仅供本机试听。")
-            else:
-                self.notice.setText(info["message"])
-            self.notice.setToolTip(info["message"])
-        self.changed.emit(self.state, float(info["level_db"]), float(info["proc_ms"]))
         self.reflect()
+        self.changed.emit(self.state, float(info["level_db"]), float(info["proc_ms"]))
 
     def toggle(self):
         if self.state in ("running", "loading", "starting"):
             return self.action("stop")
-        if not self.current_model():
-            return self.warn.emit("请先下载或导入一个音色。")
-        if not self.valid_route():
-            return self.warn.emit("请选择实体麦克风和不同的变声输出设备。")
+        problem = self.route_problem(wechat=False)
+        if problem:
+            return self.warn.emit(problem)
         if not call_output(self.sink.currentText()):
             q = QMessageBox.question(
                 self,
@@ -379,8 +497,9 @@ class Sound(QWidget):
                 return
         self.prefs.setValue("model", self.current_model())
         self.prefs.setValue("inputs", self.source.currentData())
-        self.prefs.setValue("outputs", self.sink.currentData())
-        self.notice.setText("正在加载音色…")
+        if call_output(self.sink.currentText()):
+            # An earphone audition must not overwrite the WeChat route.
+            self.prefs.setValue("outputs", self.sink.currentData())
         self.action(
             "start",
             self.current_model(),

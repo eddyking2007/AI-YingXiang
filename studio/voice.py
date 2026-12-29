@@ -105,7 +105,17 @@ class VoiceEngine:
         """Install a verified build if necessary. Shared downloads continue in VCClient."""
         with self._setup:
             if self._online and self._alive():
-                return self.status()
+                # A failed stream can leave last_error latched even after stop.
+                # A user-requested refresh must make a fresh, inactive route
+                # possible. Keep shared downloads alive for retry_download().
+                try:
+                    status = self.status()
+                except RuntimeError:
+                    status = None
+                if status and (not status["error"] or not status["ready"]):
+                    return status
+                with self._lock:
+                    self._shutdown()
             exe = install_server(self.directory)
             data = self.directory / "data"
             data.mkdir(parents=True, exist_ok=True)

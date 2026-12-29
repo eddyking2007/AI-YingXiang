@@ -207,7 +207,7 @@ QLabel#key { font-size:13px; color:#bdc9d8; font-weight:500; }
 QLabel#body { font-size:14px; }
 QLabel#dim { color:#9eafc3; font-size:13px; }
 QLabel#value { color:#77e6c9; font-size:13px; font-weight:600; }
-QLabel#small { color:#91a4ba; font-size:12px; }
+QLabel#small { color:#a3b4c7; font-size:13px; }
 QLabel#badge { background:#193330; color:#8be6cd; font-size:12px; border-radius:10px; padding:5px 10px; }
 QLabel#warning { font-size:13px; color:#ffcd90; }
 QPushButton { background:#232e3c; border:1px solid #344154; border-radius:9px; padding:0 13px; font-weight:500; }
@@ -226,7 +226,10 @@ QPushButton#tab:hover {color:white;}
 QPushButton#photo { border:1px dashed #486173; border-radius:12px; background:#111922; color:#a6f2df; }
 QPushButton#photo:hover { background:#15292e; border:1px dashed #7ae7c9; }
 QPushButton:disabled,QPushButton#primary:disabled,QPushButton#link:disabled { color:#67778b; background:#171f29; border-color:#253141; }
-QPushButton:focus,QComboBox:focus {border:1px solid #79d9c3;}
+QPushButton:focus,QComboBox:focus,QPushButton#tab:focus,QPushButton#link:focus,QPushButton#quiet:focus,QPushButton#photo:focus {border:2px solid #89e1cb;}
+QPushButton#primary:focus {border:2px solid #ffffff;}
+QCheckBox:focus {color:#ffffff; background:#243342; border-radius:3px;}
+QSlider::groove:horizontal:focus {background:#76b4a9;}
 QComboBox { background:#0f151d; border:1px solid #2c394a; border-radius:8px; padding:0 10px; }
 QComboBox:disabled {color:#7d8b9a;}
 QComboBox::drop-down { border:none; width:25px; }

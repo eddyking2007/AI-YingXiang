@@ -51,7 +51,7 @@ jobs:
             choco install nsis --yes --no-progress
             if ($LASTEXITCODE) { throw 'NSIS installation failed.' }
           }
-          & './runtime/win-x64/python/python.exe' -IB tools/build_windows_installer.py dist/AIYingXiang
+          & './runtime/win-x64/python/python.exe' -IB tools/build_windows_installer.py dist/AIYingXiang --verify
           if ($LASTEXITCODE) { throw 'Installer build failed.' }
       - name: Verify offline install, upgrade, startup and uninstall
         shell: pwsh

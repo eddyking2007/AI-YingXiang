@@ -1,4 +1,4 @@
-"""Build a per-user Windows x64 installer using NSIS 3 and a staged offline runtime."""
+"""Build a per-user, offline Windows x64 installer using NSIS 3."""
 
 import argparse
 import hashlib
@@ -7,13 +7,15 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
-import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from studio import __version__ as VERSION
+
 WORK = ROOT / ".work/win-installer"
-VERSION = "0.3.0"
 TARGET = ROOT / f"dist/AI映像-{VERSION}-Windows-x64-Setup.exe"
 
 
@@ -45,6 +47,8 @@ def icon(destination: Path):
 
 
 def stage_app(folder: Path, runtime: Path):
+    from tools.windows_runtime import install
+
     app = folder / "app"
     app.mkdir()
     for name in ("main.py", "LICENSE", "README.md", "THIRD_PARTY.md", "requirements.txt", "CHANGELOG.md"):
@@ -74,21 +78,10 @@ def stage_app(folder: Path, runtime: Path):
         if data[pe : pe + 6] != b"PE\0\0\x64\x86":
             raise ValueError(f"Expected a Windows x64 binary: {name}")
 
-    wheels = folder / "wheels"
-    wheels.mkdir()
-    for wheel in sorted((runtime / "wheels").glob("*.whl")):
-        if not wheel.name.endswith(("-win_amd64.whl", "-none-any.whl")):
-            raise ValueError(f"Unexpected platform: {wheel.name}")
-        with zipfile.ZipFile(wheel) as package:
-            if package.testzip():
-                raise ValueError(f"Corrupt wheel: {wheel.name}")
-        shutil.copyfile(wheel, wheels / wheel.name)
-    for package in ("pyside6_essentials", "onnxruntime_directml", "pyvirtualcam"):
-        if not any(p.name.lower().startswith(package + "-") for p in wheels.iterdir()):
-            raise ValueError(f"Missing dependency: {package}")
+    install(runtime / "wheels", app / "requirements.txt", app / "python")
 
 
-def build(stage: Path):
+def build(stage: Path | None = None, verify=False):
     WORK.mkdir(parents=True, exist_ok=True)
     TARGET.parent.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
@@ -101,6 +94,14 @@ def build(stage: Path):
         env["NSISDIR"] = str(local[-1].parents[1] / "share/nsis")
     with tempfile.TemporaryDirectory(dir=WORK) as tmp:
         folder = Path(tmp)
+        if stage is None and os.name == "nt":
+            stage = folder / "portable"
+            subprocess.run([
+                "powershell.exe", "-NoProfile", "-NonInteractive", "-File",
+                ROOT / "tools/windows.ps1", "-PackageDirectory", stage,
+            ], check=True)
+        if stage is None:
+            stage = ROOT / ".work/windows/bundle"
         stage_app(folder, stage / "runtime/win-x64")
         source = folder / "setup.nsi"
         shutil.copyfile(ROOT / "tools/windows_installer.nsi", source)
@@ -115,11 +116,17 @@ def build(stage: Path):
         with setup.open("rb") as stream:
             if stream.read(2) != b"MZ":
                 raise ValueError("NSIS did not create an installer")
+        if verify:
+            from tools.verify_windows_installer import verify as verify_setup
+
+            verify_setup(setup, stage, None)
         setup.replace(TARGET)
     print(TARGET)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", type=Path, nargs="?", default=ROOT / ".work/windows/bundle")
-    build(parser.parse_args().stage.resolve())
+    parser.add_argument("stage", type=Path, nargs="?", help="已准备好的 Windows 便携目录，可跳过下载")
+    parser.add_argument("--verify", action="store_true", help="在生成正式文件前用 7-Zip 对照源码和依赖验包")
+    args = parser.parse_args()
+    build(args.stage, args.verify)

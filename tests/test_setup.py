@@ -13,7 +13,9 @@ from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication
 
 from studio.window import Studio
-from studio.setup import Setup, SAMPLE, VOICE_KEY, VOICE_TERMS
+from studio.setup import Setup, SAMPLE, VOICE_KEY, VOICE_TERMS, has_local_voice
+from studio.modes import BOTH, FACE, VOICE, MODE_KEY
+from studio.models import TERMS_KEY
 import main
 
 app = QApplication.instance() or QApplication([])
@@ -139,3 +141,149 @@ class SetupTests(TestCase):
             sound.samples[0]["terms_url"] = VOICE_TERMS
             d.voice_step()
             request.assert_called_once_with("download_sample", SAMPLE)
+
+    def check_mode(self, mode, expected):
+        d = self.make()
+        d.mode.setCurrentIndex(mode)
+        self.assertEqual(d.selected(), expected)
+        self.assertEqual({k for k, row in d.rows.items() if row.isVisible()}, expected)
+        self.assertFalse(any(c.isVisible() for c in d.boxes.values()))
+        if d.audio_driver:
+            self.assertTrue(d.audio_driver.isHidden())
+        packages = self.root / "verified"
+        packages.touch()
+        sound = self.studio.sound
+        sound.ready = True
+        d.prefs.setValue(TERMS_KEY, True)
+        d.prefs.setValue(VOICE_KEY, True)
+        with (
+            patch("studio.setup.drivers.fetch", return_value=packages) as fetch,
+            patch("studio.setup.models.prepare") as face,
+            patch.object(sound, "activate") as voice,
+            patch.object(sound, "current_model", return_value="local"),
+            patch("studio.setup.QDesktopServices.openUrl") as launch,
+        ):
+            d.start.click()
+            until(lambda: not d.job and not d.pending_voice)
+            self.assertEqual(voice.call_count, int("voice" in expected))
+            self.assertEqual(face.call_count, int("face" in expected))
+            cable = "vbmac" if sys.platform == "darwin" else "cable"
+            actual = [call.args[0] for call in fetch.call_args_list]
+            self.assertCountEqual(actual, [cable if k == "cable" else k for k in expected & {"obs", "cable"}])
+            launch.assert_not_called()
+            self.assertNotIn("主界面", d.start.text())
+
+    def test_combined_mode_prepares_both_routes(self):
+        self.check_mode(BOTH, {"face", "voice", "obs", "cable"})
+
+    def test_face_mode_never_starts_voice(self):
+        self.check_mode(FACE, {"face", "obs"})
+
+    def test_voice_mode_does_not_prepare_video(self):
+        self.check_mode(VOICE, {"voice", "cable"})
+
+    def test_custom_skip_and_mode_persistence(self):
+        d = self.make()
+        d.mode.setCurrentIndex(FACE)
+        d.customize.click()
+        self.assertTrue(d.boxes["obs"].isVisible())
+        d.boxes["obs"].click()
+        d.customize.click()
+        self.assertEqual(d.selected(), {"face"})
+        self.assertIn("跳过", d.states["obs"].text())
+        self.assertEqual(d.prefs.value(MODE_KEY, type=int), FACE)
+        d.reject()
+        new = self.make()
+        self.assertEqual(new.mode.currentIndex(), FACE)
+        self.assertEqual(new.selected(), {"face", "obs"})
+
+    def test_retry_only_failed_then_require_explicit_install_and_rescan(self):
+        d = self.make()
+        d.mode.setCurrentIndex(FACE)
+        d.prefs.setValue(TERMS_KEY, True)
+        package = self.root / "verified"
+        package.touch()
+        with (
+            patch("studio.setup.drivers.fetch", side_effect=[OSError("network"), package]),
+            patch("studio.setup.models.prepare") as prepare,
+            patch("studio.setup.QDesktopServices.openUrl", return_value=True) as launch,
+        ):
+            d.start.click()
+            until(lambda: not d.job)
+            self.assertEqual(d.selected(), {"obs"})
+            self.assertIn("network", d.note.text())
+            d.start.click()
+            until(lambda: not d.job)
+            prepare.assert_called_once()
+            self.assertEqual(d.outcome["obs"], "installer")
+            self.assertIn("安装包", d.start.text())
+            launch.assert_not_called()
+            d.start.click()
+            launch.assert_called_once()
+            self.assertEqual(d.start.text(), "重新检测")
+        with (
+            patch("studio.setup.drivers.detect", return_value={"obs": True}),
+            patch("studio.setup.models.verify", return_value=True),
+        ):
+            d.start.click()
+            until(lambda: not d.job)
+            self.assertEqual(d.outcome["obs"], "detected")
+            self.assertEqual(d.start.text(), "进入主界面")
+
+    def test_cached_voice_preserves_local_choice_without_network_or_engine(self):
+        folder = self.root / "runtime/voice"
+        for item in ("macos-arm64/vcclient-server", "data/shared/hubert_base.pt", "data/shared/astraf0.pt",
+                     "data/models/tone/meta.json", "data/models/tone/voice.pth"):
+            path = folder / item
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_bytes(b"x")
+        self.studio.prefs.setValue(MODE_KEY, VOICE)
+        with (
+            patch("studio.setup.vcclient.system_tag", return_value="macos-arm64"),
+            patch("urllib.request.urlopen", side_effect=AssertionError("unexpected network")),
+        ):
+            d = self.make(cable=True)
+            self.assertEqual(d.outcome["voice"], "local")
+            self.assertEqual(d.start.text(), "进入主界面")
+            self.assertFalse(self.studio.sound.activated)
+            path.unlink()
+            self.assertFalse(has_local_voice(self.root))
+            d.rescan.click()
+            until(lambda: not d.job)
+            self.assertEqual(d.selected(), {"voice"})
+
+    def test_missing_previously_selected_tone_prevents_automatic_replacement(self):
+        d = self.make(cable=True)
+        sound = self.studio.sound
+        sound.ready = True
+        sound.samples = [{"id": SAMPLE, "terms_url": VOICE_TERMS}]
+        d.prefs.setValue(VOICE_KEY, True)
+        with patch.object(sound, "missing_model", return_value=True), patch.object(sound, "action") as action:
+            d.voice_step()
+            action.assert_not_called()
+            self.assertEqual(d.outcome["voice"], "error")
+            self.assertIn("重新选择", d.note.text())
+
+    def test_sample_finishes_once_and_is_recognized_on_rescan(self):
+        d = self.make(cable=True)
+        d.mode.setCurrentIndex(VOICE)
+        sound = self.studio.sound
+        sound.ready = True
+        sample = {"id": SAMPLE, "terms_url": VOICE_TERMS, "name": "Test", "bytes": 100}
+        inventory = {"inputs": [], "outputs": [], "samples": [sample], "models": []}
+        sound.update_list(inventory)
+        d.prefs.setValue(VOICE_KEY, True)
+        with patch.object(sound, "activate"), patch.object(sound, "action") as action:
+            d.start.click()
+            until(lambda: not d.job and sound.wanted_sample == SAMPLE)
+            d.voice_step()
+            action.assert_called_once_with("download_sample", SAMPLE)
+            inventory["models"].append({"id": "local"})
+            sample["model_id"] = "local"
+            sound.update_list(inventory)
+            until(lambda: not d.pending_voice)
+            self.assertEqual(d.outcome["voice"], "ready")
+            d.rescan.click()
+            until(lambda: not d.job)
+            self.assertEqual(d.start.text(), "进入主界面")
+            action.assert_called_once()

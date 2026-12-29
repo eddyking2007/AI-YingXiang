@@ -11,6 +11,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--watch"] and getattr(sys, "fro
 from PySide6.QtCore import QLockFile, QStandardPaths, QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QApplication, QMessageBox
+from studio import __version__
 from studio.visuals import STYLE
 from studio.window import Studio
 from studio.setup import WIZARD_KEY
@@ -29,7 +30,7 @@ def run():
     app = QApplication(sys.argv)
     app.setApplicationName("AI映像")
     app.setOrganizationName("AIYingXiang")
-    app.setApplicationVersion("0.3.0")
+    app.setApplicationVersion(__version__)
     app.setStyle("Fusion")
     app.setFont(QFont("PingFang SC" if sys.platform == "darwin" else "Microsoft YaHei UI", 11))
     app.setStyleSheet(STYLE)

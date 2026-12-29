@@ -15,6 +15,8 @@ from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import QSettings
 from studio.window import Studio, LINE
 from studio.sound import call_output
+from studio.models import TERMS_KEY
+from studio.modes import BOTH, FACE, VOICE, MODE_KEY, mode_index
 from studio.video import VideoSession, cover, marked
 from studio.models import verify
 from studio.visuals import STYLE
@@ -132,7 +134,29 @@ class DesktopTests(TestCase):
             self.assertTrue(call_output("VB-Cable"))
             self.assertFalse(call_output("BlackHole 16ch"))
 
-    def linked_engine(self):
+    def stub_camera(self):
+        # A diagnostic card deliberately cannot start voice. Exercise linking
+        # through the real session with a synthetic physical-camera adapter.
+        file = self.root / "test.png"
+        frame = cover((640, 480))
+        cv2.imencode(".png", frame)[1].tofile(str(file))
+        self.w.set_photo(file)
+        self.settings.setValue(TERMS_KEY, True)
+        cap = Mock()
+        def read():
+            time.sleep(.008)
+            return True, frame
+        cap.read.side_effect = read
+        model = Mock(provider="CPU")
+        model.process.return_value = frame
+        sink = Mock()
+        def factory(*args):
+            return VideoSession(*args, camera_factory=lambda _: cap,
+                                virtual_factory=lambda _: sink, engine_factory=lambda: model)
+        self.enterContext(patch("studio.window.VideoSession", side_effect=factory))
+        return sink
+
+    def voice_stub(self):
         s = self.w.sound
         engine = Mock()
         engine.status.return_value = dict(
@@ -145,13 +169,129 @@ class DesktopTests(TestCase):
             "models": [{"id": "tone", "name": "Tone"}],
         }
         s.worker.engine = engine
-        self.w.sync.setChecked(True)
+        self.w.local_voice = True
+        return engine
+
+    def linked_engine(self):
+        engine = self.voice_stub()
+        s = self.w.sound
+        s.activate()
         until(lambda: s.run_btn.isEnabled())
         self.assertFalse(engine.start.called)
-        self.w.camera.setCurrentIndex(1)
+        self.stub_camera()
         self.w.play.click()
-        self.w.video._virtual = lambda _: Mock()
+        until(lambda: self.w.video and self.w.video.last is not None)
         return engine
+
+    def test_restored_camera_and_voice_start_with_one_click_and_stop_together(self):
+        self.w.remember.setChecked(True)
+        self.stub_camera()
+        self.settings.setValue(MODE_KEY, BOTH)
+        self.w.close()
+        self.w = Studio(self.root, prefs=self.settings, discover=lambda: [("Cam", (1, 1))])
+        self.w.show()
+        engine = self.voice_stub()
+        engine.start.side_effect = lambda *_: engine.status.return_value.update(state="running")
+        engine.stop.side_effect = lambda: engine.status.return_value.update(state="stopped")
+        self.assertFalse(self.w.sound.activated)
+        self.assertTrue(self.w.photo)
+        self.w.send.click()
+        until(lambda: self.w.joined and not self.w.video.hold.is_set())
+        engine.start.assert_called_once_with("tone", "mic", "virtual", 0)
+        self.w.halt.click()
+        until(lambda: not self.w.video and engine.stop.called and not self.w.audio_active)
+        self.assertTrue(self.w.modes.button(VOICE).isEnabled())
+
+    def test_missing_voice_device_leaves_both_streams_off(self):
+        self.stub_camera()
+        engine = self.voice_stub()
+        engine.inventory.return_value["outputs"] = []
+        self.w.send.click()
+        until(lambda: self.w.fix.isVisible())
+        self.assertIn("虚拟声卡", self.w.message.text())
+        self.assertFalse(self.w.video)
+        engine.start.assert_not_called()
+        self.assertEqual(self.w.stack.currentIndex(), 1)
+
+    def test_voice_only_button_starts_without_camera_or_photo(self):
+        self.w.modes.button(VOICE).click()
+        self.assertFalse(self.w.play.isVisible())
+        self.assertFalse(self.w.sound.activated)
+        self.assertEqual(self.settings.value(MODE_KEY), VOICE)
+        engine = self.voice_stub()
+        engine.start.side_effect = lambda *_: engine.status.return_value.update(state="running")
+        engine.stop.side_effect = lambda: engine.status.return_value.update(state="stopped")
+        with patch("studio.window.VideoSession") as session:
+            self.w.send.click()
+            until(lambda: self.w.sound.state == "running")
+            self.assertTrue(self.w.send.isEnabled())
+            self.w.send.click()
+            until(lambda: engine.stop.called and self.w.sound.state == "stopped")
+            session.assert_not_called()
+        self.assertFalse(self.w.photo)
+        self.assertEqual(engine.start.call_count, 1)
+
+    def test_preflight_cancellation_never_starts_late(self):
+        from threading import Event
+        gate = Event()
+        self.stub_camera()
+        engine = self.voice_stub()
+        engine.prepare.side_effect = lambda: gate.wait(1)
+        self.w.send.click()
+        self.assertTrue(self.w.waiting_voice)
+        self.w.send.click()
+        gate.set()
+        until(lambda: not self.w.sound.pending)
+        self.assertFalse(self.w.waiting_voice)
+        self.assertTrue(self.w.modes.button(FACE).isEnabled())
+        self.assertFalse(self.w.video)
+        engine.start.assert_not_called()
+
+    def test_face_only_never_loads_voice(self):
+        self.w.modes.button(FACE).click()
+        self.stub_camera()
+        self.w.send.click()
+        until(lambda: self.w.shared)
+        self.assertFalse(self.w.sound.activated)
+        self.assertFalse(self.w.video.hold.is_set())
+        self.w.halt.click()
+        until(lambda: not self.w.video)
+
+    def test_test_card_never_starts_audio_and_restores_camera(self):
+        engine = self.voice_stub()
+        self.w.test_card.click()
+        until(lambda: self.w.video.last is not None)
+        self.w.video._virtual = lambda _: Mock()
+        self.w.send.click()
+        until(lambda: self.w.shared)
+        self.assertFalse(self.w.sound.activated)
+        self.w.halt.click()
+        until(lambda: not self.w.video)
+        self.assertEqual(self.w.camera.currentText(), "Cam")
+        engine.start.assert_not_called()
+
+    def test_old_preferences_keep_explicit_video_only_choice(self):
+        self.settings.setValue("join", False)
+        self.assertEqual(mode_index(self.settings), FACE)
+        self.settings.setValue(MODE_KEY, VOICE)
+        self.assertEqual(mode_index(self.settings), VOICE)
+        self.settings.setValue(MODE_KEY, "invalid")
+        self.assertEqual(mode_index(self.settings), BOTH)
+
+    def test_repair_after_unavailable_obs_reopens_setup_and_preserves_photo(self):
+        self.stub_camera()
+        self.w.modes.button(FACE).click()
+        self.w.play.click()
+        until(lambda: self.w.video.last is not None)
+        photo = self.w.photo
+        self.w.video._virtual = Mock(side_effect=RuntimeError("Not found"))
+        self.w.send.click()
+        until(lambda: self.w.fix.isVisible())
+        with patch.object(self.w, "setup_components") as setup:
+            self.w.fix.click()
+            until(lambda: setup.called)
+        self.assertIsNone(self.w.video)
+        self.assertEqual(self.w.photo, photo)
 
     def test_linked_voice_starts_only_after_virtual_device_opens(self):
         engine = self.linked_engine()

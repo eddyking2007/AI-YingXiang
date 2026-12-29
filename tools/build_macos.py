@@ -10,8 +10,10 @@ import platform
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from studio import __version__ as VERSION
+
 APP_ID = "io.github.eddyking2007.ai-yingxiang"
-VERSION = "0.3.0"
 
 PY = "python3.11"
 SITE = Path("lib") / PY / "site-packages"
@@ -120,10 +122,21 @@ def installer(app):
         run("/usr/bin/pkgbuild", "--root", root, "--install-location", "/Applications",
             "--identifier", ident, "--version", VERSION, "--component-plist", props,
             folder / "Client.pkg")
+        resources = folder / "resources"
+        resources.mkdir()
+        (resources / "finish.html").write_text(
+            '<!DOCTYPE html><html lang="zh-CN"><meta charset="utf-8">'
+            '<body style="font: 14px -apple-system; line-height: 1.6">'
+            '<h3>AI映像已安装</h3><p>按 ⌘ 空格，输入「AI映像」打开应用。'
+            '也可在个人目录的「应用程序」中找到它。</p>'
+            '<p>打开后选择通话方式。首次接入微信时，请在应用内按提示安装虚拟设备并完成系统授权。</p>'
+            '</body></html>', encoding="utf-8",
+        )
         distribution = folder / "Distribution.xml"
         distribution.write_text(f"""<?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
   <title>AI映像 {VERSION}</title>
+  <conclusion file="finish.html" mime-type="text/html" />
   <domains enable_currentUserHome="true" enable_anywhere="false" enable_localSystem="false"/>
   <options customize="never" require-scripts="false" hostArchitectures="arm64"/>
   <volume-check><allowed-os-versions><os-version min="14.0"/></allowed-os-versions></volume-check>
@@ -133,7 +146,7 @@ def installer(app):
 </installer-gui-script>
 """, encoding="utf-8")
         target = ROOT / "dist" / f"AI映像-{VERSION}-macOS-arm64.pkg"
-        run("/usr/bin/productbuild", "--distribution", distribution, "--package-path", folder,
+        run("/usr/bin/productbuild", "--distribution", distribution, "--resources", resources, "--package-path", folder,
             folder / "Installer.pkg")
         (folder / "Installer.pkg").replace(target)
         print(target)
