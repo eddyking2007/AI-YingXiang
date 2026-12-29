@@ -79,23 +79,71 @@ class SwapTests(unittest.TestCase):
     def test_mirror_uses_aligned_photo_only_and_clears_on_failure(self):
         base = np.eye(1, 512, dtype=np.float32)
         mirror = np.roll(base, 1) * .436 + base * .9
-        self.engine._encode_photo = Mock(side_effect=[base, mirror, base, -base])
+        self.engine._encode_photo = Mock(side_effect=[base, mirror, base, mirror, base, mirror, base, -base])
         self.img[:, :48] = 90
         self.engine.set_source(self.img)
-        first, second = self.engine._encode_photo.call_args_list
+        first, second, left, left_flip, right, right_flip = self.engine._encode_photo.call_args_list
         self.engine._locate.assert_called_once()
         np.testing.assert_array_equal(second.args[0], first.args[0][:, ::-1])
+        for plain, flipped in ((left, left_flip), (right, right_flip)):
+            np.testing.assert_array_equal(flipped.args[0], plain.args[0][:, ::-1])
+        np.testing.assert_array_equal(left.args[0][:, :-8], first.args[0][:, 8:])
+        np.testing.assert_array_equal(right.args[0][:, 8:], first.args[0][:, :-8])
+        self.assertEqual(set(self.engine._turn_views), {-1, 1})
         self.assertIsNotNone(self.engine._profile_latent)
         self.assertGreater(self.engine._profile_latent[0, 1], .1)
         self.engine.set_source(self.img)
         self.assertIsNone(self.engine._profile_latent)
+        self.assertFalse(self.engine._turn_views)
         np.testing.assert_array_equal(self.engine._latent, base)
         self.engine._profile_latent = mirror
+        self.engine._turn_views = {1: mirror}
         self.engine._locate.side_effect = ValueError("unusable")
         with self.assertRaises(ValueError):
             self.engine.set_source(self.img)
         self.assertIsNone(self.engine._latent)
         self.assertIsNone(self.engine._profile_latent)
+        self.assertFalse(self.engine._turn_views)
+
+    def test_turn_reference_is_directional_and_does_not_reencode_live_frames(self):
+        base = np.eye(1, 512, dtype=np.float32)
+        left = base * .96 + np.roll(base, 1) * .28
+        right = base * .96 + np.roll(base, 2) * .28
+        encode = Mock(side_effect=[base, base, left, left, right, right])
+        self.engine._encode_photo = encode
+        self.engine.set_source(self.img)
+        for sign, index in [(-1, 1), (1, 2)]:
+            anchors = _ARC.copy()
+            anchors[2, 0] += sign * 16
+            view = self.engine._turn_reference(anchors, 1.42)
+            self.assertAlmostEqual(float(np.linalg.norm(view)), 1, places=6)
+            self.assertGreater(view[0, index], .15)
+            self.assertEqual(view[0, 3-index], 0)
+            np.testing.assert_array_equal(self.engine._turn_reference(anchors, 1.24), base)
+            ramp = np.concatenate([self.engine._turn_reference(anchors, g)
+                                   for g in np.linspace(1.23, 1.41, 91)])
+            self.assertTrue((np.diff(ramp[:, index]) >= 0).all())
+            self.assertLess(np.linalg.norm(np.diff(ramp, axis=0), axis=1).max(), .005)
+            np.testing.assert_allclose(np.linalg.norm(ramp, axis=1), 1, atol=1e-6)
+            self.engine.reset_tracking()
+            self.assertIs(self.engine._turn_reference(anchors, 1.42), view)
+        self.assertEqual(encode.call_count, 6)
+
+    def test_disagreeing_or_unavailable_offsets_fall_back_to_aligned_photo(self):
+        base = np.eye(1, 512, dtype=np.float32)
+        other = np.roll(base, 1)
+        self.engine._encode_photo = Mock(side_effect=[base, base, base, -base, other, other])
+        self.engine.set_source(self.img)
+        self.assertFalse(self.engine._turn_views)
+        for shift in (-16, 16):
+            anchors = _ARC.copy()
+            anchors[2, 0] += shift
+            np.testing.assert_array_equal(self.engine._turn_reference(anchors, 1.42), base)
+        self.engine._encode_photo = Mock(side_effect=[base, base, ValueError("offset unavailable")])
+        with self.assertLogs("studio.swap", level="WARNING"):
+            self.engine.set_source(self.img)
+        self.assertFalse(self.engine._turn_views)
+        np.testing.assert_array_equal(self.engine._profile_latent, base)
 
     @patch("studio.swap.expression.measure")
     @patch("studio.swap.expression.photo_tone")
@@ -196,6 +244,20 @@ class SwapTests(unittest.TestCase):
             self.assertIsNotNone(self.engine.process(self.img))
             self.assertAlmostEqual(self.engine._registration.gain, 1.25)
 
+    def test_start_and_reentry_use_only_the_verified_side_of_the_current_pose(self):
+        self.engine._latent = np.eye(1, 512, dtype=np.float32)
+        self.engine._profile_latent = self.engine._latent
+        self.engine._turn_views = {1: self.engine._latent}
+        self.engine._swapper.run.return_value = [np.full((1, 3, 128, 128), .62, np.float32)]
+        for side, expected in [(1, 1.42), (-1, 1.25), (1, 1.42), (0, 1.)]:
+            profile = np.float32([[58, 52], [70, 52], [64 + side * 16, 71], [61, 93], [72, 93]])
+            with patch.object(self.engine, "_live_alignment", return_value=(profile, self.img, np.eye(2, 3))):
+                self.assertIsNotNone(self.engine.process(self.img))
+                self.assertAlmostEqual(self.engine._registration.gain, expected)
+            with patch.object(self.engine, "_live_alignment", side_effect=ValueError("out of view")):
+                self.assertIsNone(self.engine.process(self.img))
+                self.assertIsNone(self.engine._registration)
+
     def test_no_missing_model_is_silently_ignored(self):
         with TemporaryDirectory() as root:
             with self.assertRaisesRegex(FileNotFoundError, "det_10g"):
@@ -294,6 +356,25 @@ class SwapTests(unittest.TestCase):
             m = cv2.moments(frame[:, :, 0])
             return [m["m10"] / m["m00"], m["m01"] / m["m00"]]
         np.testing.assert_allclose(centre(low), centre(high), atol=0.1)
+
+    def test_cropping_empty_edges_preserves_interpolation_and_grain(self):
+        rng = np.random.default_rng(65)
+        frame = rng.integers(0, 256, (375, 520, 3), dtype=np.uint8)
+        alpha = _soft_alpha()
+        # The smaller warp initially spans 200px, just above the grain
+        # threshold. Trimming its far edge must not turn off the filter.
+        for matrix in (np.array([[.65, 0, -75], [0, .65, -52]]),
+                       np.array([[.42, .28, -68], [-.28, .42, 49]])):
+            bg = _background(frame, matrix, alpha)
+            self.assertIsNotNone(bg.detail)
+            for side in (128, 512):
+                face = rng.integers(0, 256, (side, side, 3), dtype=np.uint8)
+                with patch("studio.swap.cv2.boundingRect",
+                           side_effect=lambda m: (0, 0, m.shape[1], m.shape[0])):
+                    full = _composite(frame, face, matrix, alpha)
+                np.testing.assert_array_equal(_composite(frame, face, matrix, alpha), full)
+        with self.assertRaisesRegex(ValueError, "未成功替换"):
+            _composite(frame, face, matrix, np.zeros_like(alpha))
 
     def test_same_frame_background_is_exact_for_both_output_resolutions(self):
         rng = np.random.default_rng(59)

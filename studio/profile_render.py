@@ -95,13 +95,27 @@ def _lower_lip_light(live, projected, u, v, width, cheek, skin, photo):
     # (teeth), a dark cavity, and a well lit lower lip need no relief.
     along = _smoothstep((u + 1) / 3) * _smoothstep((min(width, 11) - u) / 3)
     line = along * _smoothstep((1.65 - abs(v)) / 1.2)
-    lower = along * _smoothstep((v - .95) / 1.3) * _smoothstep((6.5 - v) / 2.45)
+    extent = along * _smoothstep((6.5 - v) / 2.45)
+    lower = extent * _smoothstep((v - .95) / 1.3)
     difference = lower / max(1., lower.sum()) - line / max(1., line.sum())
     contrast = float((live * difference).sum()) / max(1., cheek)
     skin = max(1., skin)
     current = float((projected * difference).sum()) / skin
     support = _smoothstep((photo[1] - .62) / .16) * _smoothstep((contrast - .025) / .065)
     support *= _smoothstep((.19 - current) / .09) * _smoothstep((contrast - current - .01) / .055)
+    # A closed crease can sit above the visible corner. Only extend
+    # the upper edge of the relief when both images support that offset.
+    if support > 0 and width > 8:
+        band = along * _smoothstep((3.5 - abs(v)) / 1.5)
+
+        def above_corner(gray, threshold, reference):
+            shadow = band * np.maximum(0, threshold - gray / max(1., reference))
+            return -float((shadow * v).sum()) / max(.1, float(shadow.sum()))
+
+        rise = .85 * _smoothstep((width - 8) / 4)
+        rise *= _smoothstep((above_corner(live, .92, cheek) + .15) / .45)
+        rise *= _smoothstep((above_corner(projected, .88, skin) + .065) / .24)
+        lower = extent * _smoothstep((v + rise - .95) / 1.3)
     amount = min(15., .135 * skin)
     # Do not brighten skin, highlights, or shadows deep inside the mouth.
     upper = min(1., photo[1] + .13) * skin
@@ -474,37 +488,42 @@ def _profile_tip(face, crop, anchors):
     box = np.s_[top*scale:(top + height)*scale, left*scale:(left + width)*scale]
     patch = face[:, ::side][box]
     live = crop[:, ::side][top:top + height, left:left + width].astype(np.float32)
-    image = patch.astype(np.float32)
 
     # The two nose tips can end at different columns. Look for a clean
     # path to the exterior just below both, not through the original tip.
     def exterior(data, size):
         outside = data[:, :8*size]
         delta = outside.mean(axis=(0, 1)) - data
-        distance = np.abs(delta).max(axis=2)
+        blue, green, red = cv2.split(np.abs(delta))
+        distance = cv2.max(cv2.max(blue, green), red)
         uniform = _smoothstep((14 - distance[:, :8*size].max()) / 8)
         contrast = _smoothstep((distance[:10*size, -4*size:].mean() - 20) / 20)
-        path = _smoothstep((17 - np.maximum.accumulate(distance, axis=1)) / 10)
+        extent = np.maximum.accumulate(distance, axis=1)
+        path = _smoothstep((17 - extent) / 10)
         below = cv2.dilate(path, np.ones((3*size + 1, 1), np.uint8), anchor=(0, 0))
-        return below * uniform * contrast, delta
+        return below * uniform * contrast, delta, extent
 
-    raw, _ = exterior(live, 1)
-    mask, delta = exterior(image, scale)
+    raw, _, _ = exterior(live, 1)
+    # The generated patch cannot restore coverage vetoed by the input.
+    if not raw.any():
+        return face
+    image = patch.astype(np.float32)
+    mask, delta, path = exterior(image, scale)
     mask *= cv2.resize(raw, patch.shape[1::-1])
     if mask.max() < .01:
         return face
     # Skin and nostrils are normally coloured, darker, or connected to
     # the nose above. Require a local dip extending over several columns.
-    darkness = delta.mean(axis=2)
+    blue, green, red = cv2.split(delta)
+    darkness = (blue + green + red) / 3
     # A dark tip can hang below the shorter generated nose. Extend the
     # correction only where the original outline has receded and the new
     # outline has a clear path to the background above as well as below.
-    path = np.maximum.accumulate(np.abs(delta).max(axis=2), axis=1)
     outside = cv2.erode(path, np.ones((2*scale + 1, 1), np.uint8), anchor=(0, 2*scale))
     original = live[:, :8].mean() - live.mean(axis=2)
     overlap = _smoothstep((cv2.resize(original, patch.shape[1::-1]) - 8) / 14)
     limit = 56 + 14 * _smoothstep((19 - outside) / 9) * overlap
-    chroma = np.ptp(delta, axis=2)
+    chroma = cv2.max(cv2.max(blue, green), red) - cv2.min(cv2.min(blue, green), red)
     above = cv2.dilate(-np.abs(darkness), np.ones((5*scale + 1, 1), np.uint8),
                        anchor=(0, 5*scale))
     line = mask * _smoothstep((15 - chroma) / 8) * _smoothstep((limit - 2 - darkness) / 12)

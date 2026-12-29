@@ -137,6 +137,15 @@ def profile_lip(engine, original, output):
     return before, after
 
 
+def lip_contrast_changes(paired):
+    """Excess contrast changes at adjacent measured frames in the original clip."""
+    changes = []
+    for (i, (raw, out)), (j, (next_raw, next_out)) in zip(paired, paired[1:]):
+        if j == i + 1:
+            changes.append((j, abs((next_out - out) - (next_raw - raw))))
+    return changes
+
+
 def profile_eye_errors(states, observations, start):
     """Only paired measurements enter the error. Keep original clip frame numbers."""
     if states.count("new") != len(observations):
@@ -443,6 +452,14 @@ def main(argv=None):
         low = [frame for frame, (_, value) in paired if value < 7]
         print("下唇与唇缝亮度差中位数，原片、输出", np.median([v for _, v in paired], axis=0).round(2))
         print("输出亮度差小于 7 的原片帧号", len(low), low)
+        changes = lip_contrast_changes(paired)
+        if changes:
+            frame, peak = max(changes, key=lambda pair: pair[1])
+            errors = [value for _, value in changes]
+            print(f"扣除原片变化后，相邻 {len(changes)} 对亮度差的平均变化 {np.mean(errors):.2f}，"
+                  f"最大变化 {peak:.2f}，原片第 {frame-1} → {frame} 帧")
+        else:
+            print("没有连续可测的下唇画面，无法判断亮度稳定性")
     if args.measure_expression:
         pairs = [v for v in measurements if v is not None]
         print("paired", len(pairs), "of", args.count)

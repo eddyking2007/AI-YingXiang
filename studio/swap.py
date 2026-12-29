@@ -143,7 +143,7 @@ def _normalized(row: np.ndarray) -> np.ndarray:
     return row / magnitude
 
 
-def _reference_gain(anchors, previous=None):
+def _reference_gain(anchors, previous=None, *, initial_view=False):
     # Blend continuously toward stronger conditioning as the far eye
     # disappears. Require both foreshortening and a displaced nose.
     width = anchors[1, 0] - anchors[0, 0]
@@ -153,10 +153,13 @@ def _reference_gain(anchors, previous=None):
     # An extra boost helps at sustained, nearly full profile. Rate-limit
     # its onset. A quick pass through a side view must not carry the
     # boosted identity into the following frontal frame.
-    if previous is None:
-        return base
     turned = _smoothstep((22 - width) / 8) * _smoothstep((shift - 11) / 4)
-    gain = float(min(base + 0.17 * turned, previous + 0.045))
+    target = float(base + 0.17 * turned)
+    if previous is None:
+        # A new track may already be in profile. With a verified reference
+        # for this side, start there instead of visibly turning into it.
+        return target if initial_view else base
+    gain = min(target, previous + 0.045)
     # In a sustained profile a subpixel change in apparent eye width
     # otherwise changes the descriptor on every frame. Dampen only small
     # variations inside this band, leaving fast turns and its endpoints intact.
@@ -540,8 +543,14 @@ def _background(frame, transform, alpha):
     inv[:, 2] -= [x, y]
     size = (int(right - x), int(bottom - y))
     mask = cv2.warpAffine(_soft_alpha() if alpha is None else alpha, inv, size)
-    original = frame[y:bottom, x:right]
-    detail = _grain_detail(original, inv, size) if min(size) >= 190 else None
+    # Avoid resampling empty corners of a rotated face. Keep the same
+    # origin for subpixel interpolation and the radius of the grain filter.
+    left, top, width, height = cv2.boundingRect(mask)
+    if not width:
+        raise ValueError("人脸未成功替换，已暂停输出")
+    mask = mask[:top + height + 3, :left + width + 3]
+    original = frame[y:y + mask.shape[0], x:x + mask.shape[1]]
+    detail = _grain_detail(original, inv, mask.shape[::-1]) if min(size) >= 190 else None
     weight = _bgr_field(mask)
     outside = cv2.multiply(original, 255 - weight, scale=1 / 255)
     return _Background(x, y, inv, weight, outside, detail)
@@ -695,6 +704,7 @@ class SwapEngine:
         self.provider = selected if _PROVIDERS[selected] in active else "CPU"
         self._image, self._identity = sorted(self._swapper.get_inputs(), key=lambda node: -len(node.shape))
         self._latent = self._profile_latent = None
+        self._turn_views = {}
         self._lip_tone = None
         self.status = "请选择一张单人正面照"
         self._restorer = None
@@ -782,27 +792,60 @@ class SwapEngine:
         embedding = self._recognizer.run(None, {key: data})[0].reshape(1, 512)
         return _normalized(_normalized(embedding) @ self._projection)
 
+    def _encode_turns(self, photo, matrix):
+        """Sample both horizontal offsets once, on the selected photo only."""
+        views = {}
+        for side in (-1, 1):
+            shifted = matrix.copy()
+            shifted[0, 2] += 8 * side
+            crop = _sample(photo, shifted, 112)
+            straight = self._encode_photo(crop)
+            flipped = self._encode_photo(cv2.flip(crop, 1))
+            if (straight * flipped).sum() < .8:
+                continue
+            view = _normalized(straight + flipped)
+            if (view * self._profile_latent).sum() >= .86:
+                views[side] = _normalized(.75 * view + .25 * self._profile_latent)
+        return views
+
+    def _turn_reference(self, anchors, gain):
+        profile = getattr(self, "_profile_latent", None)
+        if profile is None or gain <= 1.24:
+            return profile
+        shift = anchors[2, 0] - anchors[:2, 0].mean()
+        view = self._turn_views.get(1 if shift > 0 else -1)
+        if view is None:
+            return profile
+        if gain >= 1.40:
+            return view
+        # Ease back to the centred pair before returning to the frontal
+        # descriptor. Full offset at a shallow angle can darken the lip.
+        mix = float(_smoothstep((gain - 1.24) / .16))
+        return _normalized(profile + mix * (view - profile))
+
     def set_source(self, photo_bgr: np.ndarray) -> None:
-        """Cache the reference. A failed change clears both descriptors."""
+        """Cache the reference. A failed change clears all descriptors."""
         self.reset_tracking()
         self._latent = self._profile_latent = None
+        self._turn_views = {}
         self._lip_tone = None
         try:
             points = self._locate(photo_bgr, 640)
-            crop, _ = _align(photo_bgr, points, 112)
+            crop, matrix = _align(photo_bgr, points, 112)
             latent = self._encode_photo(crop)
             self._latent = latent.astype(_input_type(self._identity), copy=False)
         except ValueError as error:
             self.status = str(error)
             raise
-        # Mirror only the already aligned crop of the selected photo. There
-        # is no extra detection or recognition of live frames.
+        # No extra detection or recognition on live frames. The original
+        # aligned pair remains available if an offset crop is unreliable.
         try:
             mirror = self._encode_photo(cv2.flip(crop, 1))
             if (latent * mirror).sum() >= .8:
                 self._profile_latent = _normalized(latent + mirror)
+                self._turn_views = self._encode_turns(photo_bgr, matrix)
         except Exception:
-            _LOG.warning("镜像参考特征不可用，继续使用原照片特征", exc_info=True)
+            _LOG.warning("部分侧脸特征不可用，继续使用已提取的照片特征", exc_info=True)
         if getattr(self, "_mesh", None) is not None:
             try:
                 sample, matrix = _align(photo_bgr, points, 128)
@@ -942,11 +985,15 @@ class SwapEngine:
                     self._mesh = live = None
             data = cv2.dnn.blobFromImage(model_input, 1 / 255, swapRB=True)
             last_gain = previous.gain if previous and previous.current(frame_bgr.shape) else None
-            gain = _reference_gain(anchors, last_gain)
+            if last_gain is None and getattr(self, "_turn_views", None):
+                side = 1 if anchors[2, 0] > anchors[:2, 0].mean() else -1
+                gain = _reference_gain(anchors, initial_view=side in self._turn_views)
+            else:
+                gain = _reference_gain(anchors, last_gain)
             inputs = {
                 self._image.name: data.astype(_input_type(self._image), copy=False),
                 self._identity.name: _reference_input(
-                    self._latent, getattr(self, "_profile_latent", None), gain),
+                    self._latent, self._turn_reference(anchors, gain), gain),
             }
             output = self._swapper.run(None, inputs)[0]
             if output.shape != (1, 3, 128, 128) or not np.isfinite(output).all():

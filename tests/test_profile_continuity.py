@@ -20,6 +20,20 @@ class ProfileContinuityTests(TestCase):
         self.base[89:99, 53:67] = (66, 69, 87)
         self.photo = (.75, .84)
 
+    def test_lip_relief_follows_a_raised_crease_without_painting_a_low_one(self):
+        for scale in (1, 4):
+            v, u = np.indices((18 * scale, 24 * scale), dtype=np.float32)
+            u, v = (u + .5) / scale - 12.5, (v + .5) / scale - 9.5
+            sample = (abs(v - 1) < .51) & (abs(u - 6) < 2)
+            for live_y, generated_y in ((-1, -1), (1, 1), (-1, 1), (1, -1)):
+                live = 130 - 30 * np.exp(-((v - live_y) / 1.3)**2)
+                projected = 110 - 8 * np.exp(-((v - generated_y + .75) / 1.5)**2)
+                add = _lower_lip_light(live, projected, u, v, 14, 140, 136, self.photo)
+                if live_y == generated_y == -1:
+                    self.assertGreater(add[sample].mean(), 7)
+                else:
+                    self.assertLess(add[sample].mean(), 2)
+
     def test_turned_mask_extends_only_the_near_cheek(self):
         front = _soft_alpha().copy()
         centered = self.p.copy()
@@ -110,6 +124,13 @@ class ProfileContinuityTests(TestCase):
 
 
 class ProfileLipMeasurementTests(TestCase):
+    def test_lip_contrast_changes_exclude_gaps_and_follow_real_changes(self):
+        from tools.check_turns import lip_contrast_changes
+
+        measured = [(10, (20., 16.)), (11, (24., 20.)), (14, (20., 30.)), (15, (20., 12.))]
+        self.assertEqual(lip_contrast_changes(measured), [(11, 0.), (15, 18.)])
+        self.assertEqual(lip_contrast_changes(measured[1:3]), [])
+
     def test_flat_output_stays_in_measurement_and_held_pose_does_not(self):
         from types import SimpleNamespace
         from tools.check_turns import profile_lip
