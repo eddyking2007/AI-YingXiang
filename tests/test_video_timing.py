@@ -149,6 +149,43 @@ class OutputTimingTests(TestCase):
         self.assertEqual(self.sent, [CARD, 110, CARD, CARD, 112])
         self.assertEqual(self.previews, [CARD, 110, CARD, CARD, CARD, 112])
 
+    def test_short_write_during_miss_cannot_extend_preview_past_pose_expiry(self):
+        self.replay([
+            (0.04, 0.03, [(0.03, 110)]),
+            (0.14, 0.13, [(0.13, 1)]),
+            (0.24, 0.23, []),
+            (0.29, 0.28, [(0.28, 111)]),
+            (0.34, 0.33, [(0.33, 112)]),
+        ], write_pause=0.10)
+        self.assertFalse(self.errors)
+        # The second write ends at 240 ms, past the 220 ms pose deadline
+        # even though the write itself took less than the stall threshold.
+        self.assertEqual(self.previews, [CARD, 110, CARD, CARD, CARD, 112])
+        self.assertEqual(self.sent, [CARD, 110, 110, CARD, CARD, 112])
+
+    def test_pause_across_poll_and_signal_cannot_revive_an_expired_preview(self):
+        def pause(text, _session):
+            if text == "正在换脸" and self.now == 0.21:
+                self.now += 0.06  # 130 ms poll + 60 ms signal = 190 ms pause.
+
+        self.replay([
+            (0.04, 0.03, [(0.03, 109)]),
+            (0.08, 0.07, [(0.07, 1)]),
+            (0.21, 0.20, [(0.20, 110)]),
+            (0.27, 0.26, []),
+            (0.32, 0.31, [(0.31, 111)]),
+            (0.38, 0.37, [(0.37, 112)]),
+        ], on_status=pause)
+        self.assertFalse(self.errors)
+        self.assertEqual(self.sent, [CARD, 109, 109, CARD, CARD, 112])
+        self.assertEqual(self.previews[-4:], [CARD, CARD, CARD, 112])
+
+    def test_slow_inference_does_not_trigger_preview_stall_while_output_is_responsive(self):
+        self.replay([(0.04, 0.03, [(0.03, 110)])] +
+                    [(n * 0.04, n * 0.04, []) for n in range(2, 10)])
+        self.assertFalse(self.errors)
+        self.assertEqual(self.previews, [CARD] + [110] * 9)
+
     def test_sharing_change_during_pause_rechecks_route_before_reopening(self):
         def pause(text, session):
             if text.startswith("正在重新定位"):

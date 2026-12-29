@@ -4,7 +4,51 @@ from unittest import TestCase
 import cv2
 import numpy as np
 
-from studio.profile_render import _photo_nose, _profile_tone
+from studio.profile_render import _photo_eye_colour, _photo_nose, _profile_eye_colour, _profile_tone
+
+
+class EyeColourTests(TestCase):
+    def setUp(self):
+        self.front = np.float32([[46, 51], [82, 51], [64, 72], [48, 92], [80, 92]])
+        self.left = np.float32([[60, 51], [72, 51], [51, 71], [61, 92], [71, 92]])
+        self.crop = np.full((128, 128, 3), (136, 148, 179), np.uint8)
+        self.face = self.crop.copy()
+        self.face[30:41, 64:90] = (159, 148, 167)
+        self.face[46:57, 68:94] = (116, 148, 186)
+
+    def test_reference_rejects_asymmetric_makeup_exposure_and_side_view(self):
+        self.assertAlmostEqual(_photo_eye_colour(self.crop, self.front), 0.)
+        self.assertIsNone(_photo_eye_colour(self.crop, self.left))
+        for level in (35, 247):
+            self.assertIsNone(_photo_eye_colour(np.full_like(self.crop, level), self.front))
+        self.crop[44:58, 30:49, 0] -= 31
+        self.assertIsNone(_photo_eye_colour(self.crop, self.front))
+
+    def test_only_correct_unexplained_colour_not_light_or_geometry(self):
+        m = self.left[[1, 0, 2, 4, 3]].copy()
+        m[:, 0] = 127 - m[:, 0]
+        for scale in (1, 4):
+            face = cv2.resize(self.face, (128*scale,)*2, interpolation=cv2.INTER_NEAREST)
+            before = face.copy()
+            out = _profile_eye_colour(face, self.crop, self.left, 6.)
+            flipped = _profile_eye_colour(face[:, ::-1], self.crop[:, ::-1], m, 6.)
+            np.testing.assert_array_equal(before, face)
+            np.testing.assert_array_equal(out[67*scale:], face[67*scale:])
+            np.testing.assert_array_equal(out[:, :55*scale], face[:, :55*scale])
+            self.assertGreater(int(out[51*scale, 80*scale, 0]), 123)
+            self.assertLessEqual(cv2.norm(flipped[:, ::-1], out, cv2.NORM_INF), 1)
+            gray = lambda im: cv2.cvtColor(im, cv2.COLOR_BGR2GRAY)
+            self.assertLessEqual(cv2.norm(gray(out), gray(face), cv2.NORM_INF), 1)
+
+    def test_photo_live_light_and_eyes_can_veto_correction(self):
+        for photo in (None, 52.):
+            self.assertIs(_profile_eye_colour(self.face, self.crop, self.left, photo), self.face)
+        self.assertIs(_profile_eye_colour(self.face, self.face, self.left, 0.), self.face)
+        self.assertIs(_profile_eye_colour(self.face, self.crop, self.front, 0.), self.face)
+        for value in ((15, 20, 35), (245, 246, 249), (150, 150, 150), (35, 170, 225)):
+            self.face[51, 79] = value
+            out = _profile_eye_colour(self.face, self.crop, self.left, 0.)
+            np.testing.assert_array_equal(out[51, 79], value)
 
 
 class ProfileColourTests(TestCase):

@@ -250,6 +250,22 @@ class SwapTests(unittest.TestCase):
                 self.assertTrue((lit == level).all())
         self.assertTrue((crop == 126).all() and (old_gray == 126).all())
 
+    def test_narrow_profile_gain_outlier_uses_current_motion_evidence(self):
+        from studio.swap import _steady_profile_gain
+
+        crop = np.full((128, 128, 3), 126, np.uint8)
+        points = np.float32([[59, 52], [69, 52], [77, 71], [59, 93], [69, 93]])
+        previous = SimpleNamespace(gain=1.415, rendered=points, gray=crop[:, :, 0].copy(), rigid=1.)
+        measured = 1.283
+        value = _steady_profile_gain(previous, crop, points, measured)
+        self.assertLess(abs(previous.gain - value), .012)
+        self.assertLess(value, previous.gain)
+        previous.rigid = 0.
+        self.assertEqual(_steady_profile_gain(previous, crop, points, measured), measured)
+        previous.rigid = 1.
+        crop[56:82, 48:84] = 91
+        self.assertEqual(_steady_profile_gain(previous, crop, points, measured), measured)
+
     def test_reference_releases_on_turn_or_mismatch(self):
         from studio.swap import _steady_profile_gain
 

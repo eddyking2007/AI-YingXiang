@@ -441,6 +441,34 @@ class WindowRecoveryTests(TestCase):
     def test_preview_only_stops_linked_voice_during_blocked_close(self):
         self.stop_during_blocked_output("close")
 
+    def test_stalled_send_masks_local_preview_and_updates_status_before_recovery(self):
+        self.w.select_mode(FACE)
+        self.preview()
+        entered, release = Event(), Event()
+        writes = []
+
+        def send(frame):
+            writes.append(int(frame[-1, -1, 0]))
+            if writes[-1] == 110 and not entered.is_set():
+                entered.set()
+                release.wait(4)
+
+        self.devices.send = send
+        try:
+            self.w.send.click()
+            until(entered.is_set)
+            until(lambda: self.w.preview.source is self.w.video.waiting
+                  and "输出停顿" in self.w.vstatus.text(), timeout=1)
+            self.assertEqual(writes[-1], 110)
+            self.assertTrue(self.w.shared)
+        finally:
+            release.set()
+        until(lambda: self.w.preview.source[-1, -1, 0] == 110
+              and self.w.vstatus.text() == "正在换脸" and writes.count(110) >= 2)
+        self.assertEqual(writes[writes.index(110) + 1], 34)
+        self.assertEqual(self.sessions.call_count, 1)
+        self.assertFalse(self.devices.closed.is_set())
+
     def test_stopping_video_preserves_independent_voice_until_stop_all(self):
         voice = self.voice_engine()
         self.preview()

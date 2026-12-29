@@ -331,6 +331,36 @@ class VideoRecoveryTests(TestCase):
         wait_for(lambda: self.sent[-1] == 113)
         self.assertNotIn(112, self.sent)
 
+    def test_blocked_writer_cannot_freeze_preview_during_multiface_or_replay_on_return(self):
+        with self.blocked_writer():
+            self.cam.feed.put(2)
+            wait_for(lambda: 2 in self.engine.inputs)
+            wait_for(lambda: self.video.last is self.video.waiting, timeout=0.8)
+            self.assertTrue(self.video.preview_state()[1])
+            self.assertEqual(self.sent[-1], 110)  # Still inside the same send.
+            self.cam.feed.put(11)
+            wait_for(lambda: 11 in self.engine.inputs)
+        wait_for(lambda: self.sent[-1] == CARD)
+        self.cam.feed.put(12)
+        wait_for(lambda: self.statuses[-1] == "正在重新确认人脸…")
+        self.assertIs(self.video.last, self.video.waiting)
+        self.cam.feed.put(13)
+        wait_for(lambda: self.sent[-1] == 113)
+        self.assertEqual(int(self.video.last[-1, -1, 0]), 113)
+        self.assertTrue(all(value in (CARD, 113) for value in self.sent[self.sent.index(110) + 1:]))
+
+    def test_stop_during_stalled_send_finishes_with_one_card_and_one_close(self):
+        with patch.object(self, "close", wraps=self.close) as close:
+            with self.blocked_writer():
+                self.cam.feed.put(11)
+                wait_for(lambda: 11 in self.engine.inputs)
+                self.video.stop()
+                close.assert_not_called()
+            self.assertTrue(self.video.wait(1500))
+            close.assert_called_once()
+        self.assertEqual(self.sent[self.sent.index(110):], [110, CARD])
+        self.assertIsNone(self.video.last)
+
     def test_slow_device_open_does_not_replay_a_startup_frame(self):
         with self.blocked_writer(CARD):
             wait_for(lambda: 10 in self.engine.inputs)

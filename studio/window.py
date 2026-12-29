@@ -834,7 +834,11 @@ class Studio(QWidget):
 
     def render(self):
         if self.video and self.ticker.isActive():
-            frame = self.video.last
+            frame, stalled = self.video.preview_state()
+            if stalled:
+                message = "输出停顿，预览已遮挡"
+                if self.vstatus.toolTip() != message:
+                    self.vstatus.setText(message)
             if frame is not None and frame is not self.last:
                 if self.last is None:
                     self.output_label()

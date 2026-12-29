@@ -30,6 +30,7 @@ from .occlusion import ObscuredFace, draw_foreground, foreground
 from .profile import ProfileCheck, _reduce
 from .profile_render import (
     _far_eye, _lash_dot, _nose_motion, _profile_corner, _profile_edge, _profile_lip,
+    _photo_eye_colour, _profile_eye_colour,
     _photo_nose, _profile_shadow, _profile_tip, _profile_tone, _smoothstep,
 )
 from .profile_model import profile_path
@@ -190,8 +191,12 @@ def _steady_profile_gain(previous, crop, anchors, gain):
     now = match_exposure(previous.gray, cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY))[region]
     change = cv2.mean(cv2.absdiff(now, previous.gray[region]))[0]
     stable = _smoothstep((15 - span) / 3) * _smoothstep((1.65 - change) / .8)
-    stable *= _smoothstep((.12 - abs(gain - prior)) / .045)
-    return float(gain + .84 * stable * (prior - gain))
+    # A detector-grid crossing can change the predicted nose offset
+    # without a turn. Let the matched eyes, nose and mouth arbitrate.
+    rigid = getattr(previous, "rigid", 0.)
+    tolerance = .12 + .06 * rigid
+    stable *= _smoothstep((tolerance - abs(gain - prior)) / .045)
+    return float(gain + (.84 + .10 * rigid) * stable * (prior - gain))
 
 
 def _reference_input(latent, profile, gain):
@@ -372,14 +377,14 @@ def _lower_face():
 def _chin_light(face, skin, left, right, mix, anchors, live):
     """Keep the far cheek from sampling the background during a turn."""
     if anchors is None or live is None or live.shape != (478, 2):
-        return skin
+        return skin, None
     yaw = float(anchors[2, 0] - anchors[:2, 0].mean())
     if abs(yaw) <= 4:
-        return skin
+        return skin, None
     near, far = (left, right) if yaw > 0 else (right, left)
     drop = (near[2] - near[1]) - (far[2] - far[1])
     if drop <= 3:
-        return skin
+        return skin, None
     # Compare two strips on the same side. Move the estimate inward
     # only when the usual sample has lost colour and follows the exterior.
     view = face if yaw > 0 else face[:, ::-1]
@@ -387,26 +392,27 @@ def _chin_light(face, skin, left, right, mix, anchors, live):
     warmth = inside[2] - inside[1]
     drop = min(drop, warmth - (far[2] - far[1]))
     if warmth <= 8 or drop <= 3:
-        return skin
+        return skin, None
     outside = np.median(view[65:77, 99:108], axis=(0, 1)).astype(np.float32)
     separation = np.max(abs(inside - outside)) - np.max(abs(far - outside))
     if separation <= 3:
-        return skin
+        return skin, None
     x, y = live[17]
     gap = live[14, 1] - live[13, 1]
     if not (44 < x < 84 and 88 < y < 109 and -2 < gap < 5
             and live[14, 1] + 1 < y < live[14, 1] + 12):
-        return skin
-    # Require a dark dip between lip and chin. A smooth gradient needs
-    # no adjustment, even when the far cheek has crossed the background.
+        return skin, None
+    # The central chin needs a dark dip. The outer jaw instead needs a
+    # bright exterior contaminating the far cheek.
     cx, cy = round(float(x)), round(float(y))
     strip = face[cy:cy + 10, cx - 4:cx + 5]
     line = np.median(cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY), axis=1)
     depth = min(line[:2].mean(), line[-2:].mean()) - line[2:7].min()
-    if depth <= 7:
-        return skin
-    confidence = _smoothstep((depth - 7) / 10)
-    confidence *= _smoothstep((abs(yaw) - 4) / 4) * _smoothstep((warmth - 8) / 11)
+    dip = _smoothstep((depth - 7) / 10)
+    glare = _smoothstep((far[1] - inside[1] - 28) / 15)
+    if not dip and not glare:
+        return skin, None
+    confidence = _smoothstep((abs(yaw) - 4) / 4) * _smoothstep((warmth - 8) / 11)
     confidence *= _smoothstep((drop - 3) / 8) * _smoothstep((separation - 3) / 10)
     confidence *= _smoothstep((5 - gap) / 3) * expression.visibility(anchors)
     # Only update the light estimate below the current lower lip. Leave
@@ -414,9 +420,24 @@ def _chin_light(face, skin, left, right, mix, anchors, live):
     u = np.arange(32, 96, dtype=np.float32) - np.float32(x)
     v = np.arange(72, 112, dtype=np.float32)[:, None] - np.float32(y)
     weight = _smoothstep((15 - abs(u)) / 7) * _smoothstep((v - 2) / 1.5)
-    weight *= _smoothstep((11 - v) / 4) * np.float32(confidence)
+    weight *= _smoothstep((11 - v) / 4) * np.float32(dip * confidence)
     side = mix if yaw > 0 else 1 - mix
-    return skin + weight[:, :, None] * side * (inside - far)
+    # A bright far sample also leaves a grey patch below the far end of
+    # the lip. Only trim its lift where the jaw still has some skin tone.
+    jaw = None
+    ex, ey = live[321 if yaw > 0 else 91]
+    sign = 1 if yaw > 0 else -1
+    if glare and 4 < sign * (ex - x) < 14 and y - 7 < ey < y:
+        patch = cv2.getRectSubPix(face, (3, 4), (float(ex), float(y + 2)))
+        _, g, r = patch.mean(axis=(0, 1))
+        glare *= _smoothstep((r - g - 7) / 7) * _smoothstep((min(warmth - 3, 22) - (r - g)) / 5)
+        glare *= _smoothstep((g - .6 * inside[1]) / 20)
+        d = sign * (u - (ex - x))
+        jaw = _smoothstep((d + 1.75) / 1.65) * _smoothstep((4 - d) / 2)
+        below = v - max(-.75, ey - y + 1.25)
+        jaw = jaw * _smoothstep(below / 1.3) * _smoothstep((7 - v) / 3)
+        jaw *= np.float32(.40 * glare * confidence)
+    return skin + weight[:, :, None] * side * (inside - far), jaw
 
 
 def _balance_lower_face(face, anchors=None, live=None):
@@ -427,7 +448,7 @@ def _balance_lower_face(face, anchors=None, live=None):
     right = np.median(face[65:77, 81:92], axis=(0, 1)).astype(np.float32)
     edge, mix = _lower_face()
     skin = left + (right - left) * mix
-    skin = _chin_light(face, skin, left, right, mix, anchors, live)
+    skin, jaw = _chin_light(face, skin, left, right, mix, anchors, live)
     region = face[72:112, 32:96]
     smooth = cv2.GaussianBlur(region, (5, 5), 1.0).astype(np.float32)
     gray = cv2.cvtColor(smooth, cv2.COLOR_BGR2GRAY)
@@ -442,6 +463,9 @@ def _balance_lower_face(face, anchors=None, live=None):
     # Red and green can collapse together under the bottom lip. Match
     # a fraction of the adjacent skin chroma without recolouring the lips.
     delta[:, :, 2] += np.clip((skin_red - red) * 0.52, 0, 13)
+    if jaw is not None:
+        # Attenuate the excess cool lift only. Never add light or pigment.
+        delta[:, :, :2] *= 1 - jaw[:, :, None]
     result = face.copy()
     result[72:112, 32:96] = cv2.add(
         region, delta * (edge * shadow * skin_weight)[:, :, None], dtype=cv2.CV_8U
@@ -776,6 +800,7 @@ class SwapEngine:
         self._latent = self._profile_latent = None
         self._turn_views = {}
         self._lip_tone = None
+        self._eye_colour = None
         self._nose_tone = None
         self.status = "请选择一张单人正面照"
         self._restorer = None
@@ -900,6 +925,7 @@ class SwapEngine:
         self._latent = self._profile_latent = None
         self._turn_views = {}
         self._lip_tone = None
+        self._eye_colour = None
         self._nose_tone = None
         try:
             points = self._locate(photo_bgr, 640)
@@ -922,6 +948,7 @@ class SwapEngine:
             sample, matrix = _align(photo_bgr, points, 128)
             anchors = points @ matrix[:, :2].T + matrix[:, 2]
             self._nose_tone = _photo_nose(sample, anchors)
+            self._eye_colour = _photo_eye_colour(sample, anchors)
             if getattr(self, "_mesh", None) is not None:
                 self._lip_tone = expression.photo_tone(
                     sample, expression.measure(self._mesh, sample), anchors
@@ -1141,6 +1168,7 @@ class SwapEngine:
                 face = _profile_corner(face, anchors, getattr(self, "_lip_tone", None), crop=crop)
                 face = _nose_motion(face, anchors)
                 face = _profile_tone(face, crop, anchors, getattr(self, "_nose_tone", None))
+                face = _profile_eye_colour(face, crop, anchors, getattr(self, "_eye_colour", None))
             if obstruction is not None:
                 face = draw_foreground(face, obstruction)
             result = _composite(frame_bgr, face, matrix, mask, prepared=background)

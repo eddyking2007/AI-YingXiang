@@ -97,7 +97,7 @@ def _registration(old, new):
 
 def _rigid_support(old, new, flow, scatter, lip_error, change):
     """Check whether one motion predicts both eyes, the nose and the lips."""
-    if lip_error >= 1.14 or scatter >= .45:
+    if lip_error >= 1.14 or scatter >= .58:
         return 0.
     patch = flow.copy()
     patch[:, 2] += flow[:, :2] @ (31, 40)
@@ -107,7 +107,9 @@ def _rigid_support(old, new, flow, scatter, lip_error, change):
     # illumination changes are also a reason to trust fresh landmarks.
     worst = max(lip_error, cv2.mean(diff[:24, :33])[0], cv2.mean(diff[:24, 33:])[0],
                 cv2.mean(diff[24:, 14:-14])[0])
-    t = max(0., min((1.14 - worst) / .35, (.45 - scatter) / .16, (4 - change) / .3, 1.))
+    # On a foreshortened face, even a mild zoom can move corner tracks
+    # across half a pixel. Only tolerate this when all four patches agree.
+    t = max(0., min((1.14 - worst) / .35, (.58 - scatter) / .16, (4 - change) / .15, 1.))
     return float(t * t * (3 - 2 * t))
 
 

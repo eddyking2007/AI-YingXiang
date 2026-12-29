@@ -425,10 +425,21 @@ class VideoSession(QThread):
         self.hold = _VoiceHold()
         self.cancel = threading.Event()
         self.preview_released = False
-        self.last = None
+        self._preview = (None, None)
         self.capture_size = None
         self._last_backend = None
         self.waiting = marked(cover(size), size)
+
+    def preview_state(self) -> tuple[np.ndarray | None, bool]:
+        """Return the local picture and whether it expired during a stall."""
+        frame, deadline = self._preview
+        if deadline is not None and time.monotonic() >= deadline:
+            return self.waiting, True
+        return frame, False
+
+    @property
+    def last(self):
+        return self.preview_state()[0]
 
     def stop(self):
         self.sharing.clear()
@@ -448,7 +459,7 @@ class VideoSession(QThread):
 
     def _close_device(self, dev):
         if dev is not None:
-            self.last = self.waiting
+            self._preview = (self.waiting, None)
             try:
                 dev.send(self.waiting)
             except Exception:
@@ -504,7 +515,7 @@ class VideoSession(QThread):
                 if self.sharing.is_set() and device is None:
                     try:
                         device = self._virtual(self.size)
-                        self.last = self.waiting
+                        self._preview = (self.waiting, None)
                         defer_card_until = self._write(device, self.waiting)
                         clock.sent(self.waiting, time.monotonic(), restart=True)
                         self.output.emit(True, "OBS Virtual Camera")
@@ -532,7 +543,7 @@ class VideoSession(QThread):
                     # switch_route clears the hold deadline. Clear the displayed
                     # frame too, even when the next inference has not returned.
                     out, text = self.waiting, "正在等待新画面…"
-                    self.last = out
+                    self._preview = (out, None)
                 route = new_route
                 live = device is not None and not held and not calibration
                 wake_at = clock.deadline(out, live and out is not self.waiting, ready_at=last_result)
@@ -550,6 +561,7 @@ class VideoSession(QThread):
                     timing = camera.timing
                     gap = now - timing.changed
                     if now - last_poll >= _HOLD_PERIOD:
+                        last_poll = now
                         # A pause can occur inside the wait itself. On wake,
                         # never resend the old frame. A distinct capture after
                         # a camera gap during that wait can start confirmation.
@@ -623,15 +635,19 @@ class VideoSession(QThread):
                     self.status.emit(text)
                     prev = text
                 publish_at = time.monotonic()
-                if not calibration and (publish_at - now >= _HOLD_PERIOD or guard.expired(publish_at)):
-                    # The worker may have slept after selection, including
-                    # during a signal. Mask the preview and keep last_poll:
-                    # the overdue next poll must recheck the route and apply
-                    # the normal pause/expiry rules before publishing.
-                    self.last = self.waiting
+                if not calibration and (publish_at - last_poll >= _HOLD_PERIOD or guard.expired(publish_at)):
+                    # A pause can straddle selection and signal delivery.
+                    # Recheck the route and expiry before publishing again.
+                    self._preview = (self.waiting, None)
                     continue
                 if text:
-                    self.last = out
+                    # Renew on output polls, not on inference completions.
+                    # A slow renderer is fine, but a known miss must still
+                    # expire at the original deadline if the writer blocks.
+                    preview_until = None
+                    if out is not self.waiting:
+                        preview_until = guard.valid_until if guard.holding else publish_at + _HOLD_PERIOD
+                    self._preview = (out, preview_until)
                 now = last_poll = publish_at
                 protect = previously_live and out is self.waiting
                 deadline = clock.deadline(out, live and out is not self.waiting, ready_at=last_result)
@@ -670,4 +686,4 @@ class VideoSession(QThread):
                 # A driver may outlive the bounded joins. Never automatically
                 # reopen that camera or load a second engine while it drains.
                 self.preview_released = camera.released and not renderer.thread.is_alive()
-            self.last = None
+            self._preview = (None, None)

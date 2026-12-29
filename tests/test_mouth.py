@@ -13,12 +13,65 @@ class ChinLightTests(unittest.TestCase):
         self.anchors = np.float32([[47, 52], [79, 52], [73, 69], [50, 93], [76, 93]])
         self.live = np.zeros((478, 2), np.float32)
         self.live[[13, 14, 17]] = [[69, 92], [69, 93], [69, 98]]
+        self.live[[91, 321]] = [[54, 96], [75, 96]]
 
     def scene(self, edge=86):
         face = np.full((128, 128, 3), (105, 132, 164), np.uint8)
         face[:, edge:] = (171, 171, 177)
         face[99:105, 62:76] = (75, 87, 113)
         return face
+
+    def jaw_scene(self, shade=(106, 114, 128)):
+        # A bright neutral background enters the far cheek sample, while
+        # the jaw is still fully inside the face. No central dark band.
+        face = np.full((128, 128, 3), (110, 126, 154), np.uint8)
+        face[:, 85:] = (162, 171, 177)
+        face[91:97, 64:77] = (75, 77, 165)
+        face[97:107, 71:81] = shade
+        return face
+
+    def test_far_jaw_loses_grey_cast_without_new_light_or_lip_colour(self):
+        for mirror in (False, True):
+            face = self.jaw_scene()
+            anchors, live = self.anchors.copy(), self.live.copy()
+            if mirror:
+                face = cv2.flip(face, 1)
+                anchors = anchors[[1, 0, 2, 4, 3]]
+                anchors[:, 0] = 127 - anchors[:, 0]
+                live[:, 0] = 127 - live[:, 0]
+                live[[91, 321]] = live[[321, 91]]
+            old = _balance_lower_face(face)
+            actual = _balance_lower_face(face, anchors, live)
+            x = 52 if mirror else 75
+            # Reduce excessive cool lift, preserving the red channel.
+            self.assertLessEqual(int(actual[100, x, 1]), int(old[100, x, 1]) - 4)
+            self.assertGreaterEqual(actual[100, x, 1], face[100, x, 1])
+            self.assertTrue(np.all(actual <= old))
+            np.testing.assert_array_equal(actual[:, :, 2], old[:, :, 2])
+            np.testing.assert_array_equal(actual[:98], old[:98])
+            np.testing.assert_array_equal(actual[105:], old[105:])
+            np.testing.assert_array_equal(actual[:, 56:72], old[:, 56:72])
+
+    def test_jaw_skips_side_light_stubble_and_red_lips(self):
+        face = self.jaw_scene()
+        face[:, 95:] = (65, 76, 93)
+        np.testing.assert_array_equal(_balance_lower_face(face, self.anchors, self.live),
+                                      _balance_lower_face(face))
+        for shade in [(48, 60, 79), (82, 90, 93), (86, 103, 125), (103, 105, 177)]:
+            with self.subTest(shade=shade):
+                face = self.jaw_scene(shade)
+                np.testing.assert_array_equal(_balance_lower_face(face, self.anchors, self.live),
+                                              _balance_lower_face(face))
+
+    def test_jaw_requires_reliable_far_lip_landmarks(self):
+        face = self.jaw_scene()
+        expected = _balance_lower_face(face)
+        for missing in (None, self.live[:321]):
+            np.testing.assert_array_equal(_balance_lower_face(face, self.anchors, missing), expected)
+        for point in [(np.nan, 96), (75, np.nan), (69, 96), (91, 96), (75, 99)]:
+            live = self.live.copy()
+            live[321] = point
+            np.testing.assert_array_equal(_balance_lower_face(face, self.anchors, live), expected)
 
     def test_background_crossing_far_cheek_does_not_switch_off_shadow_relief(self):
         for mirror in (False, True):
@@ -27,6 +80,7 @@ class ChinLightTests(unittest.TestCase):
                 anchors = anchors[[1, 0, 2, 4, 3]]
                 anchors[:, 0] = 127 - anchors[:, 0]
                 live[:, 0] = 127 - live[:, 0]
+                live[[91, 321]] = live[[321, 91]]
             levels = []
             for edge in range(82, 92):
                 face = self.scene(edge)

@@ -118,6 +118,18 @@ class MotionTests(TestCase):
             with patch("studio.motion._registration", return_value=(motion, scatter, lip_error)):
                 self.assertIsNone(self.history.refine(self.crop, self.points, self.unit, self.shape))
 
+    def test_subpixel_track_scatter_needs_both_eyes_and_mouth_to_agree(self):
+        from studio.motion import _rigid_support
+
+        old = self.history.gray
+        self.assertGreater(_rigid_support(old, old, self.unit, .47, .5, 3.8), .70)
+        self.assertEqual(_rigid_support(old, old, self.unit, .59, .5, 3.8), 0.)
+        self.assertEqual(_rigid_support(old, old, self.unit, .47, 2., 3.8), 0.)
+        for x in (43, 77):
+            blink = old.copy()
+            blink[48:54, x:x+10] = 20
+            self.assertEqual(_rigid_support(old, blink, self.unit, .47, .5, 3.8), 0.)
+
     def test_abrupt_expression_or_view_change_uses_only_current_geometry(self):
         lip = self.crop.copy()
         lip[85:100, 48:80] = 16

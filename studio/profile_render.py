@@ -18,6 +18,81 @@ def _skin_sample(image, x, y, scale=1):
     return red - green, .114 * blue + .587 * green + .299 * red
 
 
+def _eye_colour(image, anchor, side, scale=1):
+    """Yellow-blue contrast across the temple. Sample at subpixel locations."""
+    x, y = anchor
+    def sample(dx, dy):
+        at = ((float(x + side * dx) + .5) * scale - .5, (float(y + dy) + .5) * scale - .5)
+        area = cv2.getRectSubPix(image, (13 * scale, 9 * scale), at)
+        b, g, r, _ = cv2.mean(area)
+        light = .114 * b + .587 * g + .299 * r
+        return light - b, light
+    warm, a = sample(7, 0)
+    cool, b = sample(2, -15)
+    return warm, cool, min(a, b), max(a, b)
+
+
+def _photo_eye_colour(crop, anchors):
+    if not (30 < anchors[1, 0] - anchors[0, 0] < 44
+            and abs(anchors[2, 0] - anchors[:2, 0].mean()) < 6):
+        return None
+    values = []
+    for i, side in enumerate((-1, 1)):
+        eye, brow, dark, light = _eye_colour(crop, anchors[i], side)
+        if not (54 < dark <= light < 239 and -10 < min(eye, brow) and max(eye, brow) < 48):
+            return None
+        values.append(eye - brow)
+    if abs(values[0] - values[1]) > 14:
+        return None
+    return max(0., *values)
+
+
+def _profile_eye_colour(face, crop, anchors, photo):
+    """Correct an orange eye socket paired with a blue brow, preserving luma."""
+    if photo is None:
+        return face
+    span = anchors[1, 0] - anchors[0, 0]
+    yaw = anchors[2, 0] - anchors[:2, 0].mean()
+    if not (0 < span < 26 and abs(yaw) > 8):
+        return face
+    side = 1 if yaw < 0 else -1
+    near = anchors[int(yaw < 0)]
+    x, y = near
+    if not (32 < x < 96 and 34 < y < 66):
+        return face
+    scale = len(face) // 128
+    eye, brow, a, b = _eye_colour(face, near, side, scale)
+    live, upper, c, d = _eye_colour(crop, near, side)
+    excess = eye - brow - max(photo, live - upper)
+    if excess <= 3:
+        return face
+    weight = _smoothstep((26 - span) / 10) * _smoothstep((abs(yaw) - 8) / 5)
+    weight *= _smoothstep((min(a, c) - 45) / 46) * _smoothstep((248 - max(b, d)) / 23)
+    weight *= _smoothstep((eye - live - 4) / 8) * _smoothstep((upper - brow + 3) / 7)
+    amount = np.float32(min(15, .90 * (excess - 2)) * weight)
+    if amount < .5:
+        return face
+    ix, iy = round(x), round(y)
+    box = np.s_[(iy-28)*scale:(iy+16)*scale, (ix-28)*scale:(ix+28)*scale]
+    patch = face[box]
+    blue, green, red = cv2.split(patch)
+    u = ((np.arange(patch.shape[1], dtype=np.float32) + .5) / scale + ix - 28.5 - x) * side
+    v = (np.arange(patch.shape[0], dtype=np.float32)[:, None] + .5) / scale + iy - 28.5 - y
+    lower = _smoothstep((v+9)/8) * _smoothstep((14-v)/10) * _smoothstep((20-abs(u-6))/11)
+    higher = _smoothstep((v+26)/10) * _smoothstep((-v-6)/8) * _smoothstep((19-abs(u-2))/10)
+    light = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    yellow = light - blue
+    lower *= _smoothstep((yellow - live - 2)/11)
+    higher *= _smoothstep((upper - yellow - 1)/9)
+    mask = _smoothstep((light-49)/48) * _smoothstep((245-cv2.max(blue,red).astype(np.float32))/20)
+    mask *= _smoothstep((red.astype(np.float32) - green + 3)/13) * _smoothstep((66 - abs(yellow))/20)
+    delta = amount * mask * (lower - .20 * higher)
+    diff = cv2.merge((delta, delta * .09, delta * -.55))
+    fixed = face.copy()
+    fixed[box] = cv2.add(patch, diff, dtype=cv2.CV_8U)
+    return fixed
+
+
 def _photo_nose(crop, anchors):
     """Retain the selected photo's tip-to-cheek red contrast, not its pixels."""
     x, y = anchors[2]
