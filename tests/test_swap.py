@@ -103,12 +103,14 @@ class SwapTests(unittest.TestCase):
         np.testing.assert_array_equal(self.engine._latent, base)
         self.engine._profile_latent = mirror
         self.engine._turn_views = {1: mirror}
+        self.engine._beard_limit, self.engine._chin_level = .9, .65
         self.engine._locate.side_effect = ValueError("unusable")
         with self.assertRaises(ValueError):
             self.engine.set_source(self.img)
         self.assertIsNone(self.engine._latent)
         self.assertIsNone(self.engine._profile_latent)
         self.assertFalse(self.engine._turn_views)
+        self.assertEqual((self.engine._beard_limit, self.engine._chin_level), (0., 0.))
 
     def test_turn_reference_is_directional_and_does_not_reencode_live_frames(self):
         base = np.eye(1, 512, dtype=np.float32)

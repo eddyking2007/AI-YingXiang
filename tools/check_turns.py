@@ -254,6 +254,85 @@ def corner_shadows(engine, mesh, original, output):
     return values if np.isfinite(values[0]).any() else None
 
 
+def _core_bands(points, anchors):
+    """Locate three narrow bands along this image's own closed lip seam."""
+    geometry = expression._geometry(points, anchors) if points is not None else None
+    if geometry is None:
+        return None
+    centers = geometry[1]
+    if abs(centers[2, 0] - centers[:2, 0].mean()) > .25 * (centers[1, 0] - centers[0, 0]):
+        return None
+    left, right = points[[61, 291]]
+    width = np.linalg.norm(right - left)
+    along = (right - left) / width
+    down = np.float32([-along[1], along[0]])
+    gaps = (points[expression._BOTTOM[2]] - points[expression._TOP[2]]) @ down
+    if (width < 19 or along[0] < .94 or gaps.min() < -1 or gaps.max() > 2
+            or gaps.mean() > .06 * width):
+        return None
+    # The commissures, inner side points and centre form a shallow curve.
+    # Project onto the lip axis first so tilt cannot widen one sample.
+    seam = (points[[191, 13, 415]] + points[[95, 14, 324]]) * .5
+    u = (seam - left) @ along / width
+    v = (seam - left) @ down
+    depth = (seam[1] - points[0]) @ down, (points[17] - seam[1]) @ down
+    if (not (.04 < u[0] < .25 and .33 < u[1] < .67 and .75 < u[2] < .96)
+            or np.max(abs(v)) > .22 * width or not (1 < min(depth) <= max(depth) < .4 * width)):
+        return None
+    # The outermost 12% includes the endpoint, but not the adjacent cheek.
+    t = np.float32([.06, .5, .94])[:, None] + np.linspace(-.06, .06, 9, dtype=np.float32)
+    height = np.interp(t, [0, *u, 1], [0, *v, 0]).astype(np.float32)
+    centers = left + t[:, :, None] * (right - left) + height[:, :, None] * down
+    rows = np.linspace(-2, 2, 9, dtype=np.float32)
+    return centers[:, None] + rows[None, :, None, None] * down
+
+
+def _core_light(image, bands, points, matrix):
+    """Sample uncompressed pixels. A lone dark dot cannot set a band's level."""
+    inverse = cv2.invertAffineTransform(matrix)
+    oval = points[_FACE_OVAL].astype(np.float32)
+    values = []
+    for band in bands:
+        grid = cv2.transform(band.astype(np.float32), inverse)
+        if (not np.isfinite(grid).all() or (grid < 0).any()
+                or (grid >= np.array(image.shape[1::-1]) - 1).any()
+                or any(cv2.pointPolygonTest(oval, (float(x), float(y)), True) < 1
+                       for x, y in band[[0, -1]].reshape(-1, 2))):
+            values.append(np.nan)
+            continue
+        strip = cv2.remap(image, grid, None, cv2.INTER_LINEAR)
+        gray = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        trough = (gray[:-2] + gray[1:-1] + gray[2:]).min(axis=0) / 3
+        values.append(float(np.median(trough)))
+    left, center, right = values
+    return [center - left, center - right]
+
+
+def corner_cores(engine, mesh, original, output):
+    """Positive values mean a corner is darker than the centre of that seam."""
+    # The engine clears its registration on obstruction. Do not score a
+    # covered frame or depend on another frame's generated landmarks.
+    aligned = _alignment(engine, original)
+    if aligned is None:
+        return None
+    anchors, crop, matrix = aligned
+    span = anchors[1, 0] - anchors[0, 0]
+    if not (span >= 31 and abs(anchors[2, 0] - anchors[:2, 0].mean()) <= .18 * span):
+        return None
+    source = expression.measure(mesh, crop)
+    before = _core_bands(source, anchors)
+    if before is None:
+        return None
+    target = expression.measure(mesh, _sample(output, matrix, 128))
+    after = _core_bands(target, anchors)
+    if after is None or np.linalg.norm(before[:, 4, 4] - after[:, 4, 4], axis=1).max() > 6:
+        return None
+    values = [_core_light(original, before, source, matrix),
+              _core_light(output, after, target, matrix)]
+    paired = np.isfinite(values).all(axis=0)
+    return values if paired.any() else None
+
+
 def lip_contrast_changes(paired):
     """Excess contrast changes at adjacent measured frames in the original clip."""
     changes = []
@@ -511,6 +590,8 @@ def main(argv=None):
                          help="compare shadow and highlight contrast below the lower lip")
     metrics.add_argument("--measure-corners", action="store_true",
                          help="compare each visible closed-mouth corner separately, excluding the seam")
+    metrics.add_argument("--measure-corner-cores", action="store_true",
+                         help="compare the ends and centre of a closed lip seam on near-frontal faces")
     metrics.add_argument("--measure-profile-eye", action="store_true",
                          help="measure the visible eye on profiles and report zero-based clip frame numbers")
     metrics.add_argument("--return-at", type=int, action="append", default=[],
@@ -541,7 +622,8 @@ def main(argv=None):
         parser.error("请先在软件中准备并校验模型")
     engine = SwapEngine(args.models, provider="CPU" if args.cpu else "auto", enhance=True)
     mesh = engine._mesh
-    measuring = args.measure_expression or args.measure_profile_eye or args.measure_chin or args.measure_corners
+    corners = args.measure_corners or args.measure_corner_cores
+    measuring = args.measure_expression or args.measure_profile_eye or args.measure_chin or corners
     if measuring and mesh is None:
         parser.error("未加载表情检测模型，请先运行 python -m studio.mesh_model")
     if args.without_expression:
@@ -588,6 +670,8 @@ def main(argv=None):
         measure = chin_edges
     elif args.measure_corners:
         measure = corner_shadows
+    elif args.measure_corner_cores:
+        measure = corner_cores
     contrast = args.measure_profile_lip or args.measure_profile_colour
 
     def observe(frame, result):
@@ -621,23 +705,28 @@ def main(argv=None):
             print(f"第 {a} 帧重新入镜，第 {a + delay} 帧首次恢复，"
                   f"间隔 {delay} 帧，恢复后新画面 {run.count('new')}/{len(run) - delay}")
         return 0 if success else 1
-    if args.measure_chin or args.measure_corners:
+    if args.measure_chin or corners:
         region = "唇下区域" if args.measure_chin else "闭嘴嘴角（至少一侧）"
         labels = ("暗带", "亮边") if args.measure_chin else ("画面左嘴角", "画面右嘴角")
+        if args.measure_corner_cores:
+            region = "近正面闭嘴唇缝（至少一端）"
+            labels = ("画面左嘴角核心", "画面右嘴角核心")
+            print("暗度为唇缝中央亮度减去该端亮度，正值表示嘴角更暗")
         frames = (i for i, state in enumerate(states, args.start) if state == "new")
         paired = [(i, v) for i, v in zip(frames, measurements) if v is not None]
         print(f"可测{region} {len(paired)}/{args.count} 帧，仅作明暗对照")
         for k, label in enumerate(labels):
             scores = [(i, (a[k], b[k])) for i, (a, b) in paired
                       if np.isfinite(a[k]) and np.isfinite(b[k])]
-            if args.measure_corners:
+            if corners:
                 print(f"{label}可测 {len(scores)}/{args.count} 帧，遮挡或定位不可靠的样本不计入")
             if not scores:
                 continue
             peak, (_, level) = max(scores, key=lambda item: item[1][1])
             medians = np.median([v for _, v in scores], axis=0).round(2)
-            print(f"{label}对比度中位数，原片、输出 {medians}，输出最高 {level:.2f}，第 {peak} 帧")
-            if args.measure_corners:
+            unit = "暗度" if args.measure_corner_cores else "对比度"
+            print(f"{label}{unit}中位数，原片、输出 {medians}，输出最高 {level:.2f}，第 {peak} 帧")
+            if corners:
                 excess = [(i, b - a) for i, (a, b) in scores]
                 j, delta = max(excess, key=lambda pair: pair[1])
                 mae = np.mean([abs(d) for _, d in excess])
@@ -647,7 +736,7 @@ def main(argv=None):
                 j, change = max(changes, key=lambda pair: pair[1])
                 print(f"扣除原片变化后，相邻 {len(changes)} 对{label}最大变化 {change:.2f}，"
                       f"第 {j-1} → {j} 帧")
-            elif args.measure_corners:
+            elif corners:
                 print(f"{label}无连续可测帧，未计算变化")
         return 0 if paired else 1
     if contrast:

@@ -118,6 +118,115 @@ class LipLightTests(TestCase):
             points[ids, 1] = 92 + sign * (gap / 2 + 5) * np.minimum(1, 2 * (1 - abs(t)))
         return points
 
+    def beard_fixture(self, gap=0):
+        points = self.lips(gap)
+        points[2] = 64, 77
+        image = np.full((128, 128, 3), (94, 122, 155), np.uint8)
+        image[80:112, 38:90] = (16, 21, 34)
+        image[92+gap//2:97+gap//2, 57:72] = (56, 52, 103)
+        return image, points
+
+    def test_reference_with_beard_or_unreliable_geometry_preserves_the_input(self):
+        img, pts = self.beard_fixture()
+        for landmarks in (pts, None, np.full_like(pts, np.nan)):
+            limit, _ = expr.photo_beard_limits(img, landmarks, ANCHORS)
+            self.assertEqual(limit, 0.)
+            self.assertIs(expr.beard_input(img, pts, ANCHORS, limit)[0], img)
+        clear = np.full_like(img, 130)
+        limit, level = expr.photo_beard_limits(clear, pts, ANCHORS)
+        self.assertEqual(limit, 1.)
+        self.assertGreater(level, 0)
+        clear[97:101, 57:72] = 62
+        self.assertLess(expr.photo_beard_limits(clear, pts, ANCHORS)[1], level)
+
+    def test_beard_relief_requires_both_sides_jaw_and_a_visible_lip(self):
+        img, pts = self.beard_fixture()
+        for region, value in ((np.s_[78:89, :60], 122), (np.s_[78:89, 68:], 122),
+                              (np.s_[100:112], 122), (np.s_[90:98], 122), (np.s_[65:75], 15)):
+            copy = img.copy()
+            copy[region] = value
+            self.assertIs(expr.beard_input(copy, pts, ANCHORS, 1.)[0], copy)
+        folded = pts.copy()
+        folded[40] = folded[61]
+        for invalid in (None, folded, np.full_like(pts, np.nan)):
+            self.assertIs(expr.beard_input(img, invalid, ANCHORS, 1.)[0], img)
+        yaw = ANCHORS.copy()
+        yaw[2, 0] += 12
+        self.assertIs(expr.beard_input(img, pts, yaw, 1.)[0], img)
+
+    def test_beard_conditioning_does_not_enter_the_cavity_or_modify_capture(self):
+        for gap in (0, 4, 8):
+            img, pts = self.beard_fixture(gap)
+            img[92-gap//2:93+gap//2, 56:73] = 14
+            backup = img.copy()
+            out, weight = expr.beard_input(img, pts, ANCHORS, 1.)
+            self.assertGreater(weight, .9)
+            self.assertGreater(int(out[85, 45, 1]), 32)
+            np.testing.assert_array_equal(img, backup)
+            np.testing.assert_array_equal(img[:77], out[:77])
+            np.testing.assert_array_equal(out[92-gap//2:93+gap//2, 56:73], 14)
+            np.testing.assert_array_equal(out[:, :26], img[:, :26])
+            # Same mesh and lighting about x=64, ignoring the extra edge.
+            mirrored = np.roll(img[:, ::-1], 1, axis=1)
+            other, _ = expr.beard_input(mirrored, pts, ANCHORS, 1.)
+            self.assertLessEqual(cv2.norm(np.roll(out[:, ::-1], 1, axis=1), other, cv2.NORM_INF), 1)
+
+    def test_chin_line_is_limited_by_the_reference_and_requires_closed_lips(self):
+        for scale in (1, 4):
+            img = np.full((128 * scale, 128 * scale, 3), 125, np.uint8)
+            img[98*scale:100*scale, 58*scale:71*scale] = 39
+            for gap, level in ((0, .25), (5, .65)):
+                copy = img.copy()
+                expr.relieve_chin_line(copy, self.lips(gap), level, 1.)
+                np.testing.assert_array_equal(copy, img)
+            result = img.copy()
+            expr.relieve_chin_line(result, self.lips(0), .6, 1.)
+            self.assertGreater(int(result[98*scale, 64*scale, 0]), 39)
+            self.assertLessEqual(cv2.norm(img, result, cv2.NORM_INF), 16)
+            np.testing.assert_array_equal(result[:97*scale], img[:97*scale])
+
+    def test_closed_corner_relief_is_local_and_keeps_the_seam_and_hue(self):
+        for scale in (1, 4):
+            img = np.full((128 * scale, 128 * scale, 3), 132, np.uint8)
+            img[91*scale:94*scale, 48*scale:81*scale] = (36, 39, 56)
+            for x in (48, 80):
+                img[91*scale:94*scale, (x-2)*scale:(x+3)*scale] = (10, 13, 30)
+            out = img.copy()
+            expr._closed_ends(out, self.lips(0), ANCHORS, (.8, .8), 1.)
+            delta = np.int16(out) - img
+            self.assertGreaterEqual(delta.min(), 0)
+            self.assertLessEqual(delta.max(), 9)
+            for x in (48, 80):
+                self.assertGreater(delta[92*scale, x*scale, 0], 0)
+            np.testing.assert_array_equal(delta[:, :, 0], delta[:, :, 1])
+            np.testing.assert_array_equal(delta[:, :, 0], delta[:, :, 2])
+            self.assertFalse(delta[:, 55*scale:73*scale].any())
+            self.assertFalse(delta[:88*scale].any())
+            self.assertFalse(delta[97*scale:].any())
+
+    def test_no_bilateral_relief_for_shadow_on_one_side_or_uncertain_mouth(self):
+        img = np.full((128, 128, 3), 140, np.uint8)
+        img[91:94, 56:72] = 45
+        img[91:94, 46:51] = 17
+        unilateral = img.copy()
+        img[91:94, 78:83] = 22
+        yaw = ANCHORS.copy()
+        yaw[2, 0] += 7
+        points = self.lips(0)
+        skewed = points.copy()
+        skewed[61, 1] -= 7
+        for raw, pts, pose, tone, weight in (
+            (unilateral, points, ANCHORS, NEUTRAL, 1.),
+            (img, points, ANCHORS, None, 1.),
+            (img, points, ANCHORS, (.45, .6), 1.),
+            (img, self.lips(6), ANCHORS, NEUTRAL, 0.),
+            (img, points, yaw, NEUTRAL, 1.),
+            (img, skewed, ANCHORS, NEUTRAL, 1.),
+        ):
+            actual = raw.copy()
+            expr._closed_ends(actual, pts, pose, tone, weight)
+            np.testing.assert_array_equal(actual, raw)
+
     def test_reference_measures_relative_shade_without_sampling_teeth(self):
         photo = np.full((128, 128, 3), 200, np.uint8)
         photo[84:89, 52:77] = 120

@@ -311,6 +311,118 @@ def photo_tone(crop, points, anchors):
     return tuple(values)
 
 
+def _beard_samples(crop, points):
+    """Compare each upper lip edge and the jaw with the cheek on its own side."""
+    left, right, nose, top = points[[61, 291, 2, 0]]
+    if not (17 < right[0] - left[0] < 45 and 70 < nose[1] < top[1] - 3
+            and 80 < top[1] < 99 and abs(left[1] - right[1]) < 7):
+        return None
+    # Require a broad pattern on *both* sides, away from the lips. Neither
+    # one dark crease nor a normal nose shadow qualifies on its own.
+    sides = np.float32([cv2.mean(crop[65:75, x:x+12])[:3] for x in (36, 81)])
+    light = cv2.cvtColor(sides[None], cv2.COLOR_BGR2GRAY)
+    if light.min() < 36 or light.max() > 234:
+        return None
+    upper = (points[[61, 291]] + nose) * .5
+    upper[:, 1] = (nose[1] + top[1]) * .5 + 1
+    probes = np.vstack((upper, left + [-2, -5], right + [2, -5],
+                        points[[61, 291]] + [0, 11])).astype(np.float32)
+    if probes.min() < 3 or probes.max() > 124:
+        return None
+    samples = [cv2.mean(cv2.getRectSubPix(crop, (5, 4), tuple(point)))[:3] for point in probes]
+    ratios = cv2.cvtColor(np.float32(samples).reshape(3, 2, 3), cv2.COLOR_BGR2GRAY) / light
+    return ratios, sides
+
+
+def photo_beard_limits(crop, points, anchors):
+    """Retain only confidence and a relative lower-lip shadow level."""
+    if points is None or visibility(anchors) < .8 or _geometry(points, anchors) is None:
+        return 0., 0.
+    samples = _beard_samples(crop, points)
+    if samples is None or not (84 < points[17, 1] < 115 and 42 < points[17, 0] < 86):
+        return 0., 0.
+    upper = samples[0][:2]
+    confidence = ease((upper.min() - .5) / .20) * ease((upper.mean() - .60) / .14)
+    strip = cv2.getRectSubPix(crop, (11, 5), tuple(points[17] + [0, 1.5]))
+    floor = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY).mean(axis=1).min()
+    cheeks = cv2.cvtColor(samples[1][None], cv2.COLOR_BGR2GRAY).mean()
+    return float(confidence), min(.67, float(floor / cheeks))
+
+
+def beard_input(crop, live, anchors, limit):
+    """Reduce a strong live beard prior before synthesis, never paint the output."""
+    if not limit or live is None:
+        return crop, 0.
+    shift = abs(anchors[2, 0] - anchors[:2, 0].mean())
+    if shift >= 11 or _geometry(live, anchors) is None:
+        return crop, 0.
+    samples = _beard_samples(crop, live)
+    if samples is None:
+        return crop, 0.
+    ratios, skin = samples
+    confidence = limit * ease((.66 - ratios[:2].max()) / .28) * ease((.71 - ratios[2].mean()) / .25)
+    confidence *= ease((11 - shift) / 6) * visibility(anchors)
+    if confidence <= .01:
+        return crop, 0.
+    # A dark covering or shadow without a distinct lip is not evidence of
+    # facial hair. Leave uncertain or folded contours to the original model.
+    middle = .42 * live[17] + .58 * live[14]
+    blue, green, red, _ = cv2.mean(cv2.getRectSubPix(crop, (6, 2), tuple(middle)))
+    confidence *= ease((red - max(blue, green) - 9) / 16)
+    if confidence <= .01 or any(np.any(np.diff(live[curve, 0]) <= 0) for curve in _OUTER_LIPS):
+        return crop, 0.
+    left, right = live[[61, 291]]
+    cx, cy = (left + right) * .5
+    width = right[0] - left[0]
+    y = np.arange(73, 121, dtype=np.float32)[:, None]
+    x = np.arange(26, 102, dtype=np.float32)[None, :]
+    top, bottom = [np.interp(x, live[c, 0], live[c, 1]).astype(np.float32) for c in _OUTER_LIPS]
+    u = abs((x - cx) / width)
+    # Keep the oral cavity and the seam. Fade towards the nose, cheeks
+    # and chin instead of cutting a round patch out of the beard.
+    outside = ease((np.maximum(top - y, y - bottom) + 1.7) / 2.9)
+    outside = np.maximum(outside, ease((u - .36) / .16))
+    # Never condition the central gap, even if a lip is very thin.
+    outside *= ease((np.maximum(live[13, 1] - y, y - live[14, 1]) + 2 * ease((u - .3) / .14)) / 1.5)
+    nose = ease((y - live[2, 1] + np.clip(u - .19, 0, .45) * 8) / 4)
+    region = crop[73:121, 26:102]
+    falloff = ease((1 - ((x - cx) / 36)**2 - ((y - cy + 4) / 29)**2) / .9)
+    mix = np.clip((x - cx) / (width * 1.55) + .5, 0., 1.)
+    target = skin[0] + (skin[1] - skin[0]) * mix[:, :, None]
+    relative = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY) / cv2.cvtColor(target, cv2.COLOR_BGR2GRAY)
+    weight = np.float32(confidence) * falloff * outside * nose * ease((1.04 - relative) / .44)
+    result = crop.copy()
+    delta = np.maximum(.96 * target - region, 0) * weight[:, :, None]
+    cv2.add(region, delta, dst=result[73:121, 26:102], dtype=cv2.CV_8U)
+    return result, float(confidence)
+
+
+def relieve_chin_line(face, points, level, weight):
+    """Ease a narrow dark ridge under the lip only after a beard mismatch."""
+    x, y = points[17]
+    if not level or not (48 < x < 80 and 88 < y < 112):
+        return
+    support = ease((y - points[14, 1] - 2) / 2) * ease((2 - abs(points[13, 1] - points[14, 1])) / 1.5)
+    if not support:
+        return
+    scale = len(face) // 128
+    u, v = _grid(32, 56, scale)
+    dx = u + 36 - x
+    dy = v + 84 - y
+    patch = face[84*scale:116*scale, 36*scale:92*scale]
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    # Require an actual local dip. A normally shaded chin or dark skin
+    # should not be raised towards an absolute brightness target.
+    base = cv2.blur(gray, (scale * 3 + 1, scale * 8 + 1))
+    ridge = ease((base - gray - 5) / 13)
+    band = ease((11 - abs(dx)) / 6) * ease((3.8 - abs(dy - 1.4)) / 2)
+    cheeks = np.mean([cv2.mean(face[65*scale:75*scale, i*scale:(i+12)*scale])[:3]
+                      for i in (36, 81)], axis=0, dtype=np.float32)
+    light = float(cheeks @ np.float32([.114, .587, .299]))
+    lift = np.clip(level * light - gray, 0, 16) * ridge * band * np.float32(weight * support)
+    cv2.add(patch, cv2.cvtColor(lift, cv2.COLOR_GRAY2BGR), dst=patch, dtype=cv2.CV_8U)
+
+
 def oral_profile(crop, live):
     # Two averaged light measurements, no pixels passed to the renderer.
     if live is None or live.shape != (478, 2):
@@ -458,6 +570,44 @@ def _light_lips(face, points, photo, weight, closed=0.):
         delta = np.maximum(delta, rescue * .55)
     lift = np.minimum(19, skin * delta * .86) * np.float32(weight)
     patch[:] = cv2.add(patch, np.dstack((lift, lift * .91, lift * 1.18)), dtype=cv2.CV_8U)
+
+
+def _closed_ends(face, points, anchors, photo, closed):
+    """Ease two dark knots relative to the centre of this generated seam."""
+    if not closed or photo is None:
+        return
+    yaw = abs(anchors[2, 0] - anchors[:2, 0].mean())
+    confidence = closed * ease((6 - yaw) / 3) * ease((min(photo) - .50) / .18)
+    left, right = points[[61, 291]]
+    mid = .5 * (points[13] + points[14])
+    if (confidence < .01 or not 36 < left[0] < mid[0] < right[0] < 92
+            or not 80 < mid[1] < 104 or max(abs(left[1] - mid[1]), abs(right[1] - mid[1])) > 5):
+        return
+    scale = len(face) // 128
+
+    def trough(point):
+        # Track the crease down each column to tolerate a sloping mouth.
+        # Require support across several columns, not just one dark pixel.
+        patch = cv2.getRectSubPix(face, (5 * scale,) * 2, tuple((point + .5) * scale - .5))
+        gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        low = cv2.blur(gray, (scale, scale)).min(axis=0)
+        return np.sort(low)[:3 * scale].mean()
+
+    level = trough(mid)
+    inset = .04 * (right - left)
+    brighter = max(trough(left + inset), trough(right - inset))
+    # A single naturally shaded side should not trigger bilateral relief.
+    confidence *= ease((level - brighter + 6) / 6)
+    if confidence < .01:
+        return
+    x, y = _grid(12, 16, scale)
+    for point in (left, right):
+        cx, cy = map(int, np.rint(point))
+        patch = face[(cy-6)*scale:(cy+6)*scale, (cx-8)*scale:(cx+8)*scale]
+        band = ease((7 - abs(x + cx - 8 - point[0])) / 4) * ease((4 - abs(y + cy - 6 - point[1])) / 2.75)
+        deficit = np.maximum(0., level + 1 - cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32))
+        lift = band * np.minimum(11, deficit**2 / (deficit + 3)) * np.float32(.82 * confidence)
+        cv2.add(patch, cv2.cvtColor(lift, cv2.COLOR_GRAY2BGR), dst=patch, dtype=cv2.CV_8U)
 
 
 def _lip_light(patch, fraction, pos, upper, lower, scale, weight, tone):
@@ -697,4 +847,5 @@ def retarget(face, live, generated, anchors, tone, previous=None, photo=None):
             blink = _far_lid(ratio, index, live, generated, source[0], target[0], anchors)
             if blink < .995:
                 _reshape(result, generated, index, blink, weight, tone, far_blink=blink < ratio)
+    _closed_ends(result, generated, anchors, photo, closed * weight)
     return result, _stabilize(result, target[1] - source[1], weight, previous)

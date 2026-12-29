@@ -299,11 +299,6 @@ class Setup(QDialog):
             row.addStretch()
             self.states[key] = label("正在检查", "dim")
             row.addWidget(self.states[key])
-            if key == "face":
-                self.try_face = button("先试换脸预览", self.prepare_preview, "link", 32)
-                self.try_face.setAutoDefault(False)
-                self.try_face.setToolTip("只准备换脸模型，跳过音色和虚拟设备。进入主界面后再手动开启摄像头。")
-                row.addWidget(self.try_face)
             if key in DRIVER_NAMES:
                 action = button("打开安装包", lambda checked=False, k=key: self.open_file(k), "regular", 32)
                 action.setAccessibleName("打开" + title + "安装包")
@@ -330,14 +325,17 @@ class Setup(QDialog):
         self.bar.setStyleSheet("QProgressBar {background:#22313d;border:0;} QProgressBar::chunk{background:#7ae7c9}")
         layout.addWidget(self.bar)
         row = QHBoxLayout()
-        self.demo = button("先试用测试卡", self.test_card, "link", 40)
+        self.demo = button("试用测试卡", self.test_card, "link", 40)
+        self.demo.setToolTip("用测试图查看界面，无需模型和相机。")
         self.skip = button("稍后设置", self.reject, "quiet", 40)
+        self.try_face = button("先试换脸预览", self.prepare_preview, "active", 42)
+        self.try_face.setToolTip("只准备换脸模型，跳过音色和虚拟设备。进入主界面后再手动开启摄像头。")
         self.start = button("一键准备", self.prepare, "primary", 42)
         self.start.setMinimumWidth(128)
         row.addWidget(self.demo)
         row.addStretch()
         self.demo.setAutoDefault(False)
-        for btn in (self.skip, self.start):
+        for btn in (self.skip, self.try_face, self.start):
             btn.setAutoDefault(False)
             row.addWidget(btn)
         layout.addLayout(row)
@@ -608,6 +606,9 @@ class Setup(QDialog):
         failed = [key for key in self.required if key in selected and self.outcome.get(key) == "error"]
         waiting = self.waiting()
         installed = [k for k in self.required if self.outcome.get(k) == "installed"]
+        offer_preview = ("face" in self.required and "face" not in self.skipped
+                         and any(k not in self.skipped and not self.ready(k)
+                                 for k in self.required if k != "face"))
         if "voice" in selected and self.outcome.get("voice") == "choose":
             if "face" in selected:
                 self.show_terms({"face"})
@@ -629,8 +630,10 @@ class Setup(QDialog):
                 self.note.setText("已找到本机换脸模型，只需确认使用条款，无需重新下载模型。")
                 self.start.setText("同意并继续")
             else:
-                self.start.setText("同意并一键准备" if self.shown_terms else "一键准备")
-                text = "只下载缺少的文件。"
+                choice = offer_preview and not self.skipped
+                action = "准备通话" if choice else "一键准备"
+                self.start.setText(("同意并" if self.shown_terms else "") + action)
+                text = "本机预览只需换脸模型。准备通话会补齐上方缺少的组件。" if choice else "只下载缺少的文件。"
                 if selected & {"obs", "cable"} or waiting:
                     text += "虚拟设备需按系统提示安装和授权，返回后自动检测。"
                 elif "obs" in installed:
@@ -663,8 +666,7 @@ class Setup(QDialog):
                 self.note.setText("本机准备完成。请先预览或试听，通话时仍需确认微信使用的设备。")
         # Local preview needs only the face model. Keep this shortcut separate
         # from the main button, which can also accept the sample voice terms.
-        if ("face" in self.required and "face" not in self.skipped and not self.face_preview_scope()
-                and any(not self.ready(k) for k in self.required if k != "face")):
+        if offer_preview:
             needs_terms = models.TERMS_KEY in self.needed_terms({"face"})
             self.try_face.setText("同意换脸条款，仅预览" if needs_terms else "先试换脸预览")
             self.try_face.setVisible(not needs_terms or models.TERMS_KEY in self.shown_terms)

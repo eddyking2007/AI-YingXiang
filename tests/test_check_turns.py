@@ -311,6 +311,122 @@ class CornerTests(TestCase):
         self.assertIn("相邻 1 对画面右嘴角最大变化 3.00", report)
 
 
+class CornerCoreTests(TestCase):
+    def setUp(self):
+        self.anchors = np.float32([[46, 52], [82, 52], [64, 69], [49, 92], [79, 92]])
+        self.matrix = np.eye(2, 3, dtype=np.float32)
+        self.points = CornerTests.mesh()
+        for i, (x, y) in enumerate(self.anchors[:2]):
+            self.points[turns.expression._ENDS[i]] = [[x - 7, y], [x + 7, y]]
+            self.points[turns.expression._TOP[i]] = [x, y - 1]
+            self.points[turns.expression._BOTTOM[i]] = [x, y + 1]
+        self.points[[1, 61, 291]] = self.anchors[2:]
+        self.points[[191, 95]] = [53, 92]
+        self.points[[415, 324]] = [75, 92]
+        self.points[turns.expression._TOP[2]] = [[60, 92], [64, 92], [68, 92]]
+        self.points[turns.expression._BOTTOM[2]] = [[60, 92], [64, 92], [68, 92]]
+        self.points[[0, 17]] = [[64, 87], [64, 97]]
+        self.source = self.image(80, 90, 100)
+
+    @staticmethod
+    def image(left, middle, right):
+        image = np.full((128, 128, 3), 160, np.uint8)
+        image[91:94, 49:56] = left
+        image[91:94, 56:73] = middle
+        image[91:94, 73:80] = right
+        return image
+
+    def measure(self, target, image=None):
+        alignment = self.anchors, self.source, self.matrix
+        with (patch.object(turns, "_alignment", return_value=alignment),
+              patch.object(turns.expression, "measure", side_effect=[self.points, target])):
+            return turns.corner_cores(None, None, self.source, self.source if image is None else image)
+
+    def test_signed_darkness_follows_the_output_grid_and_ignores_a_single_dot(self):
+        face = np.roll(self.image(60, 90, 110), (-5, 2), axis=(0, 1))
+        face[87, 54] = 0
+        shifted = self.points + np.float32([2, -5])
+        self.assertEqual(self.measure(shifted, face), [[10, -10], [30, -20]])
+        self.assertEqual(self.measure(self.points, self.image(125, 125, 65)), [[10, -10], [0, 60]])
+
+    def test_measures_the_outer_tip_of_the_lip_but_not_a_dark_cheek(self):
+        face = self.image(90, 90, 90)
+        face[90:95, 43:49] = 10
+        face[91:94, 77:80] = 60
+        self.assertEqual(self.measure(self.points, face), [[10, -10], [0, 30]])
+
+    def test_rejects_side_view_obstruction_open_or_folded_mouth_and_bad_position(self):
+        with patch.object(turns.expression, "measure") as measure:
+            self.assertIsNone(turns.corner_cores(Mock(_registration=None), None, self.source, self.source))
+            measure.assert_not_called()
+        self.anchors[2, 0] += 8
+        self.assertIsNone(self.measure(self.points))
+        self.anchors[2, 0] -= 8
+        for invalid in (None, self.points[:468], self.points + np.float32([0, 7])):
+            self.assertIsNone(self.measure(invalid))
+        for i, point in ((14, (64, 96)), (87, (60, 96)), (191, (42, 92)),
+                         (13, (64, np.nan)), (17, (64, 91))):
+            bad = self.points.copy()
+            bad[i] = point
+            self.assertIsNone(self.measure(bad))
+        closed = self.points.copy()
+        self.points[14, 1] += 3
+        self.assertIsNone(self.measure(closed))
+
+    def test_missing_pixels_do_not_count_as_zero(self):
+        self.matrix[0, 2] = 52
+        result = self.measure(self.points)
+        self.assertTrue(np.isnan(np.asarray(result)[:, 0]).all())
+        self.assertTrue(np.isfinite(np.asarray(result)[:, 1]).all())
+        self.matrix[0, 2] = 64
+        self.assertIsNone(self.measure(self.points))
+
+    def test_report_does_not_bridge_holds_or_an_unmeasurable_corner(self):
+        def replay(*args, observe, returns, exposure_seed):
+            for _ in range(4):
+                observe(None, None)
+            return ["new", "hold", "cover", "new", "new", "new"], {}, [0, 0]
+
+        readings = [[[2, 1], [42, 60]], [[2, 1], [4, 7]],
+                    [[2, np.nan], [0, np.nan]], [[2, 1], [1, 30]]]
+        with (patch.object(turns, "SwapEngine"), patch.object(turns, "verify", return_value=True),
+              patch.object(turns, "_portrait"), patch.object(turns, "replay", side_effect=replay),
+              patch.object(turns, "corner_cores", side_effect=readings),
+              redirect_stdout(StringIO()) as stdout):
+            self.assertEqual(turns.main([__file__, "--measure-corner-cores", "--start", "60", "--count", "6"]), 0)
+        report = stdout.getvalue()
+        self.assertIn("画面左嘴角核心可测 4/6", report)
+        self.assertIn("画面右嘴角核心可测 3/6", report)
+        self.assertIn("相邻 2 对画面左嘴角核心最大变化 4.00，第 63 → 64 帧", report)
+        self.assertIn("画面右嘴角核心无连续可测帧", report)
+        self.assertNotIn("nan", report.lower())
+
+    def test_cli_requires_mesh_and_rejects_another_metric(self):
+        args = [__file__, "--measure-corner-cores"]
+        with (patch.object(turns, "verify", return_value=True), patch.object(turns, "SwapEngine") as engine,
+              redirect_stderr(StringIO()) as stderr):
+            with self.assertRaises(SystemExit):
+                turns.main(args + ["--measure-corners"])
+            engine.assert_not_called()
+            engine.return_value._mesh = None
+            with self.assertRaises(SystemExit):
+                turns.main(args)
+        self.assertIn("未加载表情检测模型", stderr.getvalue())
+
+    def test_cli_no_valid_corner_is_not_a_zero_score(self):
+        def replay(*args, observe, returns, exposure_seed):
+            observe(None, None)
+            return ["new", "hold"], {}, [0, 0]
+
+        with (patch.object(turns, "SwapEngine"), patch.object(turns, "verify", return_value=True),
+              patch.object(turns, "_portrait"), patch.object(turns, "replay", side_effect=replay),
+              patch.object(turns, "corner_cores", return_value=None),
+              redirect_stdout(StringIO()) as stdout):
+            self.assertEqual(turns.main([__file__, "--measure-corner-cores", "--count", "2"]), 1)
+        self.assertIn("画面左嘴角核心可测 0/2", stdout.getvalue())
+        self.assertNotIn("暗度中位数", stdout.getvalue())
+
+
 class ChinTests(TestCase):
     def test_separates_shadow_from_bright_halo_and_ignores_a_dot(self):
         for width, level, expected in [(1, 0, (0, 0)), (11, 95, (15, 0)), (11, 131, (0, 21))]:

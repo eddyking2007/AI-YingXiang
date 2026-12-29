@@ -733,6 +733,7 @@ class _Background(NamedTuple):
     weight: np.ndarray
     outside: np.ndarray
     detail: np.ndarray | None
+    interior: bool
 
 
 def _background(frame, transform, alpha):
@@ -746,7 +747,8 @@ def _background(frame, transform, alpha):
         raise ValueError("面部不完整，请移到镜头中央")
     inv[:, 2] -= [x, y]
     size = (int(right - x), int(bottom - y))
-    mask = cv2.warpAffine(_soft_alpha() if alpha is None else alpha, inv, size)
+    alpha = _soft_alpha() if alpha is None else alpha
+    mask = cv2.warpAffine(alpha, inv, size)
     # Avoid resampling empty corners of a rotated face. Keep the same
     # origin for subpixel interpolation and the radius of the grain filter.
     left, top, width, height = cv2.boundingRect(mask)
@@ -757,12 +759,16 @@ def _background(frame, transform, alpha):
     detail = _grain_detail(original, inv, mask.shape[::-1]) if min(size) >= 190 else None
     weight = _bgr_field(mask)
     outside = cv2.multiply(original, 255 - weight, scale=1 / 255)
-    return _Background(x, y, inv, weight, outside, detail)
+    # One pixel for linear mask interpolation plus two for the cubic
+    # face kernel guarantees zero weight wherever a border tap is needed.
+    ax, ay, aw, ah = cv2.boundingRect(alpha)
+    interior = alpha.shape == (128, 128) and min(ax, ay, 128 - ax - aw, 128 - ay - ah) >= 3
+    return _Background(x, y, inv, weight, outside, detail, interior)
 
 
 def _composite(frame: np.ndarray, face: np.ndarray, transform: np.ndarray, alpha=None,
                *, prepared=None) -> np.ndarray:
-    x, y, inv, weight, outside, detail = (
+    x, y, inv, weight, outside, detail, interior = (
         prepared.result() if prepared is not None else _background(frame, transform, alpha)
     )
     height, width = weight.shape[:2]
@@ -774,7 +780,11 @@ def _composite(frame: np.ndarray, face: np.ndarray, transform: np.ndarray, alpha
         ratio = 128 / face.shape[0]
         inv[:, 2] += inv[:, :2] @ np.full(2, (ratio - 1) / 2)
         inv[:, :2] *= ratio
-    patch = cv2.warpAffine(face, inv, size, flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+    # Skip edge replication in the empty corners of rotated patches.
+    # Keep IPP's original path as its cubic kernel can depend on border mode.
+    safe = interior and face.shape[:2] in ((128, 128), (512, 512)) and not cv2.ipp.useIPP()
+    border = cv2.BORDER_CONSTANT if safe else cv2.BORDER_REPLICATE
+    patch = cv2.warpAffine(face, inv, size, flags=cv2.INTER_CUBIC, borderMode=border)
     original = frame[y:bottom, x:right]
     if detail is not None:
         patch = cv2.add(patch, detail, dtype=cv2.CV_8U)
@@ -889,6 +899,8 @@ class SwapEngine:
         self._latent = self._profile_latent = None
         self._turn_views = {}
         self._lip_tone = None
+        self._beard_limit = 0.
+        self._chin_level = 0.
         self._eye_colour = None
         self._nose_tone = None
         self.status = "请选择一张单人正面照"
@@ -1036,6 +1048,8 @@ class SwapEngine:
         self._latent = self._profile_latent = None
         self._turn_views = {}
         self._lip_tone = None
+        self._beard_limit = 0.
+        self._chin_level = 0.
         self._eye_colour = None
         self._nose_tone = None
         try:
@@ -1061,9 +1075,9 @@ class SwapEngine:
             self._nose_tone = _photo_nose(sample, anchors)
             self._eye_colour = _photo_eye_colour(sample, anchors)
             if getattr(self, "_mesh", None) is not None:
-                self._lip_tone = expression.photo_tone(
-                    sample, expression.measure(self._mesh, sample), anchors
-                )
+                mesh = expression.measure(self._mesh, sample)
+                self._lip_tone = expression.photo_tone(sample, mesh, anchors)
+                self._beard_limit, self._chin_level = expression.photo_beard_limits(sample, mesh, anchors)
         except Exception:
             _LOG.warning("无法完整测量参考照局部色调，保留未测区域原有效果", exc_info=True)
         self.status = "人脸已就绪"
@@ -1191,12 +1205,15 @@ class SwapEngine:
                 anchors = previous.render_anchors(anchors)
             live = generated = residual = None
             model_input = crop
+            beard = 0.
             if (getattr(self, "_mesh", None) is not None and obstruction is None
                     and expression.visibility(anchors)):
                 try:
                     live = expression.measure(self._mesh, crop)
                     tone = expression.oral_profile(crop, live)
                     model_input = expression.speech_input(crop, live, anchors, tone)
+                    model_input, beard = expression.beard_input(
+                        model_input, live, anchors, getattr(self, "_beard_limit", 0.))
                 except Exception:
                     _LOG.warning("表情测量已停用，继续使用基础融合", exc_info=True)
                     self._mesh = live = None
@@ -1212,10 +1229,15 @@ class SwapEngine:
             direction = gain
             if last_gain is not None and obstruction is None:
                 direction = _turn_direction(anchors, previous, gain, getattr(self, "_turn_views", None))
+            reference = _reference_input(
+                self._latent, self._turn_reference(anchors, direction), gain, direction=direction)
+            if beard:
+                # Reinforce the photo when neutralizing a strong beard.
+                # Leave the tracking ramp and the side selection unchanged.
+                reference = reference * (1 + .18 * beard)
             inputs = {
                 self._image.name: data.astype(_input_type(self._image), copy=False),
-                self._identity.name: _reference_input(
-                    self._latent, self._turn_reference(anchors, direction), gain, direction=direction),
+                self._identity.name: reference,
             }
             workers = getattr(self, "_workers", None)
             eye = None
@@ -1265,6 +1287,8 @@ class SwapEngine:
                     face, residual = expression.retarget(
                         face, live, landmarks, anchors, tone, history, photo=getattr(self, "_lip_tone", None)
                     )
+                    if beard and residual is not None:
+                        expression.relieve_chin_line(face, landmarks, self._chin_level, beard)
                 except Exception:
                     _LOG.warning("表情校正已停用，继续使用基础融合", exc_info=True)
                     self._mesh = None
