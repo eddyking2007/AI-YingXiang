@@ -291,6 +291,40 @@ class LipTests(TestCase):
 
 
 class ProfileDetailTests(TestCase):
+    def test_closed_crease_only_fades_where_it_overruns_a_lighter_cheek(self):
+        from studio.profile_render import _profile_corner
+        points = np.float32([[58, 53], [71, 53], [48, 72], [61, 93], [70, 93]])
+        face = np.full((128, 128, 3), 110, np.uint8)
+        face[91:95, 67:75] = (54, 58, 85)
+        crop = np.full_like(face, (86, 96, 123))
+        crop[91:95, 60:71] = (63, 70, 99)
+        tone = (.75, .82)
+        for scale in (1, 4):
+            for mirror in (False, True):
+                def orient(a):
+                    return cv2.flip(a, 1) if mirror else a
+
+                p = points if not mirror else points[[1, 0, 2, 4, 3]] * [-1, 1] + [127, 0]
+                f = cv2.resize(orient(face), (128 * scale,) * 2, interpolation=cv2.INTER_NEAREST)
+
+                def render(live, color=tone):
+                    return orient(_profile_corner(f, p, color, crop=orient(live)))
+
+                dim = crop.copy()
+                dim[92:95, 72:75] = (49, 52, 75)
+                fixed, shaded = render(crop), render(dim)
+                y, x = 93 * scale, 73 * scale
+                self.assertGreater(int(fixed[y, x, 1]), int(shaded[y, x, 1]) + 3)
+                self.assertLessEqual(int(fixed[y, x, 1]), int(shaded[y, x, 1]) + 8)
+                np.testing.assert_array_equal(fixed[:, :67*scale], shaded[:, :67*scale])
+                np.testing.assert_array_equal(fixed[:, 77*scale:], shaded[:, 77*scale:])
+                dark = (.41, .46)
+                np.testing.assert_array_equal(render(crop, dark), render(dim, dark))
+                for value in (12, 224):
+                    opened = crop.copy()
+                    opened[92:95, 63:69] = value
+                    np.testing.assert_array_equal(render(opened), orient(_profile_corner(f, p, tone)))
+
     def test_foreshortened_corner_relief_requires_closed_lips_and_photo(self):
         from studio.profile_render import _profile_corner
         anchors = np.float32([[60, 53], [70, 53], [50, 72], [62, 93], [70, 93]])

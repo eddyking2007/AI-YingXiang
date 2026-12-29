@@ -152,9 +152,10 @@ class Probe(QThread):
 
 class InputChecks(QDialog):
     """No camera, microphone or model is opened on ordinary panel entry."""
-    def __init__(self, parent, spec):
+    def __init__(self, parent, spec, *, recheck_camera=None):
         super().__init__(parent)
         self.spec = spec
+        self.recheck_camera = recheck_camera
         self.job = None
         self.results = {}
         self.fields = {}
@@ -198,16 +199,21 @@ class InputChecks(QDialog):
         for action in (*self.actions.values(), self.done_button):
             action.setEnabled(False)
         self.fields[kind].setText("正在请求权限…")
+        spec = self.spec
         try:
-            if kind == CAMERA and self.spec is None:
+            if kind == CAMERA and spec is None:
                 raise RuntimeError("请在主窗口选择实体摄像头，再点测试。")
             request_access(kind)
+            if kind == CAMERA and self.recheck_camera:
+                spec = self.recheck_camera()
+                if spec is None:
+                    raise RuntimeError("摄像头已变化，请回到主窗口确认设备后重试。")
         except Exception as exc:
             self.report(kind, False, str(exc))
             self.complete()
             return
         self.fields[kind].setText("正在读取摄像头…" if kind == CAMERA else "请说一句话，正在检测麦克风电平…")
-        self.job = Probe(kind, self.spec)
+        self.job = Probe(kind, spec)
         self.job.result.connect(self.receive)
         self.job.finished.connect(self.complete)
         self.job.start()

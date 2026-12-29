@@ -1,5 +1,6 @@
 """Single-window desktop client. Video, audio and virtual routing stay independent."""
 
+from collections import Counter
 from pathlib import Path
 import sys
 import time
@@ -22,7 +23,7 @@ from PySide6.QtWidgets import (
 from .visuals import Screen, Picker, Meter, StatusLabel, brand, button, label
 from .sound import Sound, call_output
 from .updates import UpdateControl
-from .video import cameras, VideoSession
+from .video import camera_devices, VideoSession
 from .inputs import CAMERA, MIC, InputChecks, request_access
 from .models import TERMS, TERMS_KEY
 from .setup import Setup, WIZARD_KEY, has_local_voice
@@ -31,6 +32,7 @@ from .modes import BOTH, FACE, VOICE, MODES, MODE_KEY, mode_index
 MAC = sys.platform == "darwin"
 MIC = "BlackHole 2ch" if MAC else "CABLE Output"
 LINE = "BlackHole 2ch" if MAC else "CABLE Input"
+CAMERA_ID_ROLE = Qt.ItemDataRole.UserRole + 1
 
 
 def quality_index(prefs):
@@ -78,7 +80,7 @@ def restyle(w, kind):
 
 
 class Studio(QWidget):
-    def __init__(self, root, voice_root=None, prefs=None, discover=cameras):
+    def __init__(self, root, voice_root=None, prefs=None, discover=camera_devices):
         super().__init__()
         self.root = root
         self.prefs = prefs or QSettings("AIYingXiang", "Studio")
@@ -108,7 +110,7 @@ class Studio(QWidget):
         self.voice_timeout.timeout.connect(self.start_timeout)
         self.requesting = False
         self.refreshing_audio = False
-        self.last_unavailable = ""
+        self.last_unavailable = None
         self.recheck = QTimer(self)
         self.recheck.setSingleShot(True)
         self.recheck.timeout.connect(self.returned)
@@ -261,7 +263,7 @@ class Studio(QWidget):
         col.addLayout(row(label("摄像头输入", "key"), None, self.test_card, self.refresh_camera))
         self.camera = Picker()
         self.camera.setAccessibleName("实体摄像头或测试卡")
-        self.camera.activated.connect(lambda _: setattr(self, "last_unavailable", ""))
+        self.camera.activated.connect(lambda _: setattr(self, "last_unavailable", None))
         col.addWidget(self.camera)
         self.quality = Picker()
         self.quality.addItem("流畅  ·  640×480", (640, 480))
@@ -493,8 +495,8 @@ class Studio(QWidget):
     def check_inputs(self):
         if self.video or self.audio_active or self.waiting_voice:
             return
-        spec = self.camera.currentData()
-        panel = InputChecks(self, spec)
+        choice = self.camera_choice()
+        panel = InputChecks(self, self.recheck_camera(choice), recheck_camera=lambda: self.recheck_camera(choice))
         panel.exec()
         if panel.results:
             self.hint("　".join(kind + ("通过" if ok else "未通过") for kind, (ok, _) in panel.results.items()))
@@ -512,22 +514,53 @@ class Studio(QWidget):
         return not self.closing
 
     def refresh_cams(self):
-        old = self.last_unavailable or self.camera.currentText() or self.prefs.value("camera", "")
+        if self.last_unavailable:
+            old, identity = self.last_unavailable
+        elif self.camera.currentIndex() >= 0:
+            old, identity = self.camera.currentText(), self.camera.currentData(CAMERA_ID_ROLE)
+        else:
+            old, identity = self.prefs.value("camera", ""), self.prefs.value("camera_id", "")
         self.camera.clear()
         try:
-            for name, spec in self.discover():
+            # Older enumerators supply only (name, spec).
+            devices = [(*item, "") if len(item) == 2 else item for item in self.discover()]
+            counts = Counter(name for name, _, _ in devices)
+            identities = Counter(key for _, _, key in devices if key)
+            for name, spec, key in devices:
+                # Preserve a choice between identical labels even when the
+                # enumeration order changes. Use the capture index, not row.
+                if counts[name] > 1:
+                    name = f"设备 {spec[0] + 1} · {name}"
                 self.camera.addItem(name, spec)
+                if key and identities[key] == 1:
+                    self.camera.setItemData(self.camera.count() - 1, key, CAMERA_ID_ROLE)
         except Exception as exc:
             self.warn(f"读取摄像头列表失败。{exc}")
         self.camera.addItem("测试卡 · 不开启摄像头", None)
-        idx = self.camera.findText(old)
+        # Never fall back to a matching label when a known camera disappears.
+        idx = self.camera.findData(identity, CAMERA_ID_ROLE) if identity else self.camera.findText(old)
         if idx >= 0:
             self.camera.setCurrentIndex(idx)
-            self.last_unavailable = ""
-        elif old or self.camera.count() == 1:
-            self.last_unavailable = old
+            self.last_unavailable = None
+        elif identity or old or self.camera.count() == 1:
+            self.last_unavailable = (old, identity) if old or identity else None
             self.camera.setCurrentIndex(self.camera.count() - 1)
             self.hint("未找到原摄像头。可先预览测试卡，或连接摄像头后刷新设备。")
+
+    def camera_choice(self):
+        return self.camera.currentText(), self.camera.currentData(), self.camera.currentData(CAMERA_ID_ROLE)
+
+    def recheck_camera(self, choice):
+        # A disconnected camera's index may now belong to another device.
+        # Follow an identified camera across index changes. With no identity
+        # require both the original label and the original capture spec.
+        name, spec, identity = choice
+        if spec is None:
+            return None
+        self.refresh_cams()
+        label, current, key = self.camera_choice()
+        same = key == identity if identity else (label, current) == (name, spec)
+        return current if same else None
 
     def show_error(self):
         QMessageBox.information(self, "AI映像 · 设备提示", self.frame_error)
@@ -664,7 +697,8 @@ class Studio(QWidget):
                 and self.send.isEnabled() and self.resume_quality is None)
 
     def preview_settings(self):
-        return (self.photo, self.camera.currentData(), self.engine.currentData(), self.quality.currentData(), self.mode)
+        return (self.photo, self.camera.currentData(), self.engine.currentData(), self.quality.currentData(),
+                self.mode, self.camera.currentData(CAMERA_ID_ROLE))
 
     def choose_quality(self, index):
         if self.waiting_voice or (self.video and not self.can_change_preview()):
@@ -713,7 +747,8 @@ class Studio(QWidget):
         return True
 
     def begin(self, share):
-        spec = self.camera.currentData()
+        choice = self.camera_choice()
+        spec = choice[1]
         if spec is not None and not self.photo:
             self.tab(0)
             self.warn("请先选择形象照片，或在摄像头输入里选择测试卡。")
@@ -724,7 +759,12 @@ class Studio(QWidget):
                 return
             if not self.permitted(CAMERA):
                 return
+            spec = self.recheck_camera(choice)
+            if spec is None:
+                self.hint("摄像头已变化，未开启画面。请确认「摄像头输入」后重试。")
+                return
             self.prefs.setValue("camera", self.camera.currentText())
+            self.prefs.setValue("camera_id", self.camera.currentData(CAMERA_ID_ROLE) or "")
         self.prefs.setValue("engine", self.engine.currentIndex())
         if share:
             self.hint("正在准备画面…")

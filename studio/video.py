@@ -1,6 +1,7 @@
 """Device pipeline. Raw frames never cross the capture/swap boundary into an output."""
 
 from __future__ import annotations
+import hashlib
 import sys
 import threading
 import time
@@ -13,18 +14,27 @@ from PySide6.QtCore import QThread, Signal
 from . import models
 
 
-def cameras():
+def camera_devices():
+    """Return (label, capture spec, local identity) without exposing device paths."""
     import cv2_enumerate_cameras as enum
 
     backend = cv2.CAP_AVFOUNDATION if sys.platform == "darwin" else cv2.CAP_DSHOW
     try:
-        return [
-            (str(c.name), (int(c.index), backend))
-            for c in enum.enumerate_cameras(backend)
-            if "obs virtual" not in str(c.name).lower() and "obs-camera" not in str(c.name).lower()
-        ]
+        devices = []
+        for camera in enum.enumerate_cameras(backend):
+            name = str(camera.name)
+            if "obs virtual" in name.lower() or "obs-camera" in name.lower():
+                continue
+            path = getattr(camera, "path", None)
+            key = hashlib.sha256(str(path).encode("utf-8", "surrogatepass")).hexdigest() if path else ""
+            devices.append((name, (int(camera.index), backend), key))
+        return devices
     except (OSError, RuntimeError, NotImplementedError, AttributeError):
         return []
+
+
+def cameras():
+    return [(name, spec) for name, spec, _ in camera_devices()]
 
 
 def open_camera(spec):

@@ -129,6 +129,21 @@ def _profile_corner(face, anchors, photo=None, *, crop=None):
             region = region * _smoothstep((6 - abs(v)) / 3)
             region *= _smoothstep((gray / skin - .41) / .16)
             lift += region * (16 * np.tanh(deficit * .05)) * strength * confidence
+            # A foreshortened lip can leave a dark continuation on the
+            # cheek. Bound the residual there by the reference tone and
+            # live lighting. Never paste the original lip into the result.
+            outer = _smoothstep((u + 7) / 3) * _smoothstep((2.5 - u) / 3.5)
+            outer = outer * _smoothstep((5 - abs(v)) / 2.5)
+            outer *= _smoothstep((gray / skin - .43) / .18)
+            live = cv2.cvtColor(crop[cy - 9:cy + 9, cx - 12:cx + 12], cv2.COLOR_BGR2GRAY)
+            live = live.astype(np.float32)
+            if scale != 1:
+                live = cv2.resize(live, (patch.shape[1], patch.shape[0]))
+            cheek = float((live * flank).sum() / flank.sum())
+            ceiling = np.minimum(live * np.clip(light / max(1., cheek), .9, 1.1),
+                                 (tone + .10) * light)
+            remaining = np.maximum(0, ceiling - gray - lift)
+            lift += outer * (8 * np.tanh(remaining / 9)) * strength * confidence
     if lift.max() < 0.5:
         return face
     result = face.copy()
