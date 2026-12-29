@@ -137,6 +137,34 @@ def profile_lip(engine, original, output):
     return before, after
 
 
+def profile_colour(engine, original, output):
+    """Compare tip and two cheek samples on the same input-defined profile."""
+    aligned = _alignment(engine, original)
+    if aligned is None:
+        return None
+    anchors, _, matrix = aligned
+    x, y = anchors[2]
+    yaw = x - anchors[:2, 0].mean()
+    if abs(yaw) < 10 or not 0 < anchors[1, 0] - anchors[0, 0] < 24:
+        return None
+    side = 1 if yaw > 0 else -1
+    v, u = np.indices((5, 7), dtype=np.float32)
+    offsets = np.float32([[-5, -2], [-23, -1], [-23, 5]])
+    patches = offsets[:, None, None] + np.stack((u - 3, v - 2), axis=2)
+    xy = patches.reshape(15, 7, 2) * np.float32([side, 1]) + anchors[2]
+    grid = cv2.transform(xy.astype(np.float32), cv2.invertAffineTransform(matrix))
+    if not np.isfinite(grid).all() or (grid < 0).any() or (grid >= np.array(original.shape[1::-1]) - 1).any():
+        return None
+
+    def contrast(image):
+        samples = cv2.remap(image, grid, None, cv2.INTER_LINEAR).reshape(3, 35, 3)
+        red = samples[:, :, 2].astype(np.float32) - samples[:, :, 1]
+        tip, above, below = red.mean(axis=1)
+        return float(tip - (above + below) * .5)
+
+    return contrast(original), contrast(output)
+
+
 def lip_contrast_changes(paired):
     """Excess contrast changes at adjacent measured frames in the original clip."""
     changes = []
@@ -377,6 +405,8 @@ def main(argv=None):
     metrics.add_argument("--measure-expression", action="store_true", help="report paired eye/lip aperture errors")
     metrics.add_argument("--measure-profile-lip", action="store_true",
                          help="measure lower-lip contrast on eligible input profiles")
+    metrics.add_argument("--measure-profile-colour", action="store_true",
+                         help="compare nose and cheek red-green contrast on the input and output")
     metrics.add_argument("--measure-profile-eye", action="store_true",
                          help="measure the visible eye on profiles and report zero-based clip frame numbers")
     metrics.add_argument("--return-at", type=int, action="append", default=[],
@@ -446,15 +476,17 @@ def main(argv=None):
         return sweep_edges(engine, args.clip, args.start, args.mirror)
     measurements = []
     measure = profile_eye if args.measure_profile_eye else apertures
+    contrast = args.measure_profile_lip or args.measure_profile_colour
 
     def observe(frame, result):
-        if args.measure_profile_lip:
-            measurements.append(profile_lip(engine, frame, result))
+        if contrast:
+            sample = profile_colour if args.measure_profile_colour else profile_lip
+            measurements.append(sample(engine, frame, result))
         else:
             measurements.append(measure(engine, mesh, frame, result))
 
     states, failures, ms = replay(engine, args.clip, args.start, args.count, args.fps, args.mirror,
-                                 observe=observe if measuring or args.measure_profile_lip else None, returns=returns)
+                                 observe=observe if measuring or contrast else None, returns=returns)
     print(engine.provider, "profile", engine._profile is not None, "expression", engine._mesh is not None,
           "render ms p50/p95", ms)
     print(summarize(states), "reasons", dict(failures))
@@ -474,24 +506,30 @@ def main(argv=None):
             print(f"第 {a} 帧重新入镜，第 {a + delay} 帧首次恢复，"
                   f"间隔 {delay} 帧，恢复后新画面 {run.count('new')}/{len(run) - delay}")
         return 0 if success else 1
-    if args.measure_profile_lip:
+    if contrast:
+        part = "鼻尖" if args.measure_profile_colour else "下唇"
+        unit = "红绿通道差" if args.measure_profile_colour else "亮度差"
         paired = [(frame, v) for frame, v in zip(
             (i for i, state in enumerate(states, args.start) if state == "new"), measurements
         ) if v is not None]
-        print(f"可测下唇 {len(paired)}/{args.count} 帧，仅作明暗对照，不能判定相似度")
+        print(f"可测{part} {len(paired)}/{args.count} 帧，仅作局部对照，不能判定相似度")
         if not paired:
             return 1
-        low = [frame for frame, (_, value) in paired if value < 7]
-        print("下唇与唇缝亮度差中位数，原片、输出", np.median([v for _, v in paired], axis=0).round(2))
-        print("输出亮度差小于 7 的原片帧号", len(low), low)
+        medians = np.median([v for _, v in paired], axis=0).round(2)
+        if args.measure_profile_colour:
+            print("鼻尖减面颊的红绿通道差中位数，原片、输出", medians)
+        else:
+            low = [frame for frame, (_, value) in paired if value < 7]
+            print("下唇与唇缝亮度差中位数，原片、输出", medians)
+            print("输出亮度差小于 7 的原片帧号", len(low), low)
         changes = lip_contrast_changes(paired)
         if changes:
             frame, peak = max(changes, key=lambda pair: pair[1])
             errors = [value for _, value in changes]
-            print(f"扣除原片变化后，相邻 {len(changes)} 对亮度差的平均变化 {np.mean(errors):.2f}，"
+            print(f"扣除原片变化后，相邻 {len(changes)} 对{unit}的平均变化 {np.mean(errors):.2f}，"
                   f"最大变化 {peak:.2f}，原片第 {frame-1} → {frame} 帧")
         else:
-            print("没有连续可测的下唇画面，无法判断亮度稳定性")
+            print(f"没有连续可测的{part}画面，无法判断{unit}稳定性")
     if args.measure_expression:
         pairs = [v for v in measurements if v is not None]
         print("paired", len(pairs), "of", args.count)

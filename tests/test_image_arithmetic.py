@@ -84,3 +84,37 @@ class ImageArithmeticTests(TestCase):
         span = np.arange(256, dtype=np.uint8).reshape(16, 16)
         expected = swap._smoothstep((50 - span.astype(np.float32)) / 25) * (0.86 / 255)
         np.testing.assert_array_equal(cv2.LUT(span, swap._grain_gain()), expected)
+
+    def test_closed_lip_corner_matches_full_enamel_path_at_boundary(self):
+        for scale in (1, 4):
+            size = (48 * scale, 66 * scale)
+            face = self.rng.integers(0, 256, (*size, 3), dtype=np.uint8)
+            y, x = np.indices(size, dtype=np.float32)
+            fraction = (x / scale - 33) / 28 + .5
+            pos = (y + .08 * x) / scale - 24
+            upper = np.zeros_like(pos)
+            for gap in (0., .7):
+                lower = np.full_like(pos, gap)
+                args = scale, .83, (.78, .24)
+                actual = expression._lip_light(face, fraction, pos, upper, lower, *args)
+                # A larger gap outside the horizontal support forces the
+                # full colour logic without contributing to any output.
+                lower[:, 0] = 3.
+                expected = expression._lip_light(face, fraction, pos, upper, lower, *args)
+                self.assertFalse(np.array_equal(actual, face))
+                np.testing.assert_array_equal(actual, expected)
+
+    def test_tone_curves_match_every_eight_bit_input(self):
+        image = np.arange(256, dtype=np.uint8).reshape(16, 16)
+        level = image.astype(np.float32)
+        step = swap._smoothstep
+        expected = (
+            step((level - 48) / 92) * step((252 - level) / 30),
+            step((level - 20) / 38), step((255 - level) / 145),
+            step((55 - level) / 28), step((124 - level) / 64),
+            10 * step((82 - level) / 68),
+        )
+        curves = swap._light_curves() + swap._mouth_curves()
+        self.assertEqual(len(curves), len(expected))
+        for curve, values in zip(curves, expected):
+            np.testing.assert_array_equal(cv2.LUT(image, curve), values)

@@ -84,6 +84,7 @@ class Studio(QWidget):
         super().__init__()
         self.root = root
         self.prefs = prefs or QSettings("AIYingXiang", "Studio")
+        self.preview_first = self.prefs.value("preview_first", False, type=bool)
         self.discover = discover
         self.setObjectName("window")
         self.setWindowTitle("AI映像 · 微信通话助手")
@@ -348,9 +349,14 @@ class Studio(QWidget):
             and not self.video.sharing.is_set() and not self.video.cancel.is_set()
         )
 
+    def prefer_preview(self, enabled):
+        self.preview_first = enabled
+        self.prefs.setValue("preview_first", enabled)
+
     def select_mode(self, index, user=True):
         self.modes.button(index).setChecked(True)
         if user:
+            self.prefer_preview(False)
             self.prefs.setValue(MODE_KEY, index)
         self.tab_bar.setVisible(index == BOTH)
         self.tab(int(index == VOICE), activate=False)
@@ -368,6 +374,9 @@ class Studio(QWidget):
                 self.sound.activate()
         elif self.using_card:
             self.hint("当前选择了测试卡，不会打开摄像头或麦克风。可连接摄像头后刷新设备。")
+        elif self.preview_first:
+            step = "点「开始预览」。" if self.photo else "选照片，再点「开始预览」。"
+            self.hint(step + "接入微信时点「安装与检测」。")
         elif index == FACE:
             self.hint("只处理画面。微信麦克风仍可能传出原声，请在微信中确认。")
         else:
@@ -417,7 +426,11 @@ class Studio(QWidget):
         else:
             title = "开启换脸和变声" if self.mode == BOTH else "开启微信换脸"
         self.send.setText(title)
-        restyle(self.send, "active" if self.shared or self.waiting_voice or self.audio_active else "primary")
+        active = self.shared or self.waiting_voice or self.audio_active
+        preview = (self.preview_first and self.photo and self.mode != VOICE and not self.using_card
+                   and self.stack.currentIndex() == 0 and not active)
+        restyle(self.play, "primary" if preview else "quiet")
+        restyle(self.send, "active" if active else "quiet" if preview else "primary")
 
     def wechat_mic(self):
         if MAC and "vb-cable" in self.sound.sink.currentText().lower():
@@ -635,6 +648,8 @@ class Studio(QWidget):
             self.hint("照片已选。请先选择实体摄像头，再开始预览。")
         else:
             self.hint("照片已选。请点击「开始预览」检查换脸效果。")
+            if self.preview_first and self.stack.currentIndex() == 0:
+                self.play.setFocus(Qt.OtherFocusReason)
 
     def dragEnterEvent(self, e):
         urls = e.mimeData().urls()
@@ -958,7 +973,6 @@ class Studio(QWidget):
         self.shared = enabled
         self.send.setEnabled(True)
         self.output_label()
-        restyle(self.send, "active" if enabled else "primary")
         if enabled:
             if self.linked:
                 if not self.paired_ready():
@@ -1030,7 +1044,6 @@ class Studio(QWidget):
         self.vstatus.setText("预览未开启")
         self.send.setEnabled(True)
         self.output_label()
-        restyle(self.send, "primary")
         self.play.setText("开始预览")
         self.play.setEnabled(True)
         self.halt.setEnabled(self.sound.state in ("loading", "running"))
@@ -1096,6 +1109,10 @@ class Studio(QWidget):
         wizard = Setup(self)
         result = wizard.exec()
         completed = result == QDialog.Accepted and not wizard.skipped
+        if result == Setup.LOCAL_PREVIEW:
+            self.prefer_preview(True)
+        elif completed or result == Setup.CHOOSE_VOICE:
+            self.prefer_preview(False)
         self.prefs.setValue(WIZARD_KEY, True)
         wizard.deleteLater()
         self.local_voice = has_local_voice(self.root)

@@ -11,6 +11,75 @@ def _smoothstep(x):
     return t * t * (3 - 2 * t)
 
 
+def _skin_sample(image, x, y, scale=1):
+    point = ((float(x) + .5) * scale - .5, (float(y) + .5) * scale - .5)
+    patch = cv2.getRectSubPix(image, (6 * scale + 1,) * 2, point)
+    blue, green, red, _ = cv2.mean(patch)
+    return red - green, .114 * blue + .587 * green + .299 * red
+
+
+def _photo_nose(crop, anchors):
+    """Retain the selected photo's tip-to-cheek red contrast, not its pixels."""
+    x, y = anchors[2]
+    if not (30 < anchors[1, 0] - anchors[0, 0] < 44 and 55 < x < 73 and 63 < y < 80
+            and abs(x - anchors[:2, 0].mean()) < 6):
+        return None
+    left, a = _skin_sample(crop, x - 18, y)
+    right, b = _skin_sample(crop, x + 18, y)
+    tip, c = _skin_sample(crop, x, y)
+    if min(a, b, c) < 50 or max(a, b, c) > 239 or abs(a - b) > 50 or abs(left - right) > 18:
+        return None
+    return max(0., tip - (left + right) * .5)
+
+
+def _profile_tone(face, crop, anchors, photo):
+    """Reduce excess profile redness without borrowing texture or darkening the tip."""
+    if photo is None:
+        return face
+    span = anchors[1, 0] - anchors[0, 0]
+    x, y = anchors[2]
+    yaw = x - anchors[:2, 0].mean()
+    if not (0 < span < 23 and abs(yaw) > 9 and 43 < x < 86 and 53 < y < 80
+            and anchors[3:, 1].min() > y + 13):
+        return face
+    side = 1 if yaw > 0 else -1
+    scale = len(face) // 128
+    # Both measures are relative to the visible cheek in the same light.
+    tip, light = _skin_sample(face, x - side * 4, y - 1, scale)
+    cheek, skin = _skin_sample(face, x - side * 23, y + 3, scale)
+    live, a = _skin_sample(crop, x - side * 4, y - 1)
+    base, b = _skin_sample(crop, x - side * 23, y + 3)
+    excess = tip - cheek - max(photo, live - base)
+    if excess <= 4:
+        return face
+    strength = _smoothstep((23 - span) / 8) * _smoothstep((abs(yaw) - 9) / 4)
+    strength *= _smoothstep((anchors[3:, 1].min() - y - 13) / 3) * _smoothstep(span / 6)
+    strength *= _smoothstep((min(skin, light, a, b) - 60) / 60) * _smoothstep((cheek - 6) / 10)
+    strength *= _smoothstep((excess - 4) / 7) * _smoothstep((246 - max(light, skin, a, b)) / 24)
+    amount = np.float32(strength * min(14, (excess - 3) * .80))
+    if amount < .5:
+        return face
+    cx, cy = round(x), round(y)
+    box = np.s_[(cy - 16)*scale:(cy + 11)*scale, (cx - 19)*scale:(cx + 19)*scale]
+    patch = face[box]
+    blue, green, red = cv2.split(patch)
+    warm = cv2.subtract(red, green, dtype=cv2.CV_32F)
+    u = ((np.arange(patch.shape[1], dtype=np.float32) + .5) / scale + np.float32(cx - 19.5 - x)) * side
+    v = (np.arange(patch.shape[0], dtype=np.float32)[:, None] + .5) / scale + np.float32(cy - 16.5 - y)
+    weight = _smoothstep((u + 18) / 9) * _smoothstep((8 - u) / 6)
+    weight = weight * (_smoothstep((v + 15) / 10) * _smoothstep((10 - v) / 6))
+    # Protect neutral highlights, deep folds, clipped channels and vivid makeup.
+    weight *= _smoothstep((warm - np.float32(cheek + 1)) / 9) * _smoothstep((82 - warm) / 18)
+    weight *= _smoothstep((green.astype(np.float32) - .47 * skin) / (.30 * skin))
+    weight *= _smoothstep((250 - cv2.max(blue, red).astype(np.float32)) / 14)
+    change = amount * weight
+    # Approximately orthogonal to the BGR luminance vector.
+    delta = cv2.merge((change * .10, change * .32, change * -.67))
+    result = face.copy()
+    result[box] = cv2.add(patch, delta, dtype=cv2.CV_8U)
+    return result
+
+
 @lru_cache(maxsize=2)
 def _nose_grid(scale):
     y, x = np.indices((30 * scale, 40 * scale), np.float32)
@@ -428,7 +497,12 @@ def _profile_lip(face, crop, anchors, photo=None):
                - .5 + np.float32(x0 - x)) * inward
     overlap = np.clip((np.minimum(columns - 1.2, 4.5 - columns) * scale) + .5, 0, 1)
     kernel = 2 * scale + 1
-    ref = (patch * (overlap / overlap.sum())[None, :, None]).sum(axis=1, keepdims=True)
+    # Only this narrow strip contributes to the reference. Keep the
+    # original summation order and omit zero weights on either side.
+    used = np.flatnonzero(overlap)
+    strip = slice(used[0], used[-1] + 1)
+    weights = (overlap[strip] / overlap.sum())[None, :, None]
+    ref = (patch[:, strip] * weights).sum(axis=1, keepdims=True)
     ref = cv2.GaussianBlur(ref, (1, kernel), scale * 0.55)
     gray, tint = colour(patch)
     desired, warmth = colour(ref)
@@ -453,10 +527,13 @@ def _profile_lip(face, crop, anchors, photo=None):
     if max(gain.max(), peak.max(), extra.max()) < 0.01:
         return face
     result = face.copy()
-    base = gain[:, :, None] * np.clip(ref - patch, -66, 30) * .94
+    def bgr(values):
+        return cv2.cvtColor(values, cv2.COLOR_GRAY2BGR)
+
+    base = bgr(gain) * np.clip(ref - patch, -66, 30) * .94
     low = cv2.erode(ref, np.ones((kernel, 1), np.uint8))
     correction = np.clip(.55 * ref + .45 * low - patch, -108, 30)
-    shift = base + extra[:, :, None] * (correction - base)
+    shift = base + bgr(extra) * (correction - base)
     if photo is not None:
         # A synthesized seam is often much darker than the upper lip.
         # Don't extend that shade out to the silhouette when filling a notch.
@@ -466,10 +543,10 @@ def _profile_lip(face, crop, anchors, photo=None):
         darken = -cv2.cvtColor(shift, cv2.COLOR_BGR2GRAY)
         room = np.maximum(gray - floor, 0)
         amount = np.maximum(0, darken - room)
-        shift *= (1 - .85 * amount / np.maximum(darken, 1))[:, :, None]
+        shift *= bgr(1 - .85 * amount / np.maximum(darken, 1))
     peak *= (1 - gain) * (1 - extra)
-    excess = cv2.subtract(patch, local) * np.minimum(1, 35 / np.maximum(crest, 1))[:, :, None]
-    result[box] = cv2.add(patch, shift - peak[:, :, None] * excess, dtype=cv2.CV_8U)
+    excess = cv2.subtract(patch, local) * bgr(np.minimum(1, 35 / np.maximum(crest, 1)))
+    result[box] = cv2.add(patch, shift - bgr(peak) * excess, dtype=cv2.CV_8U)
     return result
 
 
@@ -610,7 +687,9 @@ def _exterior_streak(patch, gray, depth, track, live, safe, edge, scale, dx, dy,
     distance = np.maximum.accumulate(np.abs(gray - exterior), axis=1)
     behind = np.maximum(0, np.arange(gray.shape[1]) - 3 * scale)
     field *= _smoothstep((23 - distance[:, behind]) / 12)
-    field *= _smoothstep((34 - np.ptp(patch, axis=2).astype(np.float32)) / 12)
+    blue, green, red = cv2.split(patch)
+    chroma = cv2.max(cv2.max(blue, green), red) - cv2.min(cv2.min(blue, green), red)
+    field *= _smoothstep((34 - chroma.astype(np.float32)) / 12)
     field *= _smoothstep((gray - 98) / 38)
     visible = cv2.resize(clear, gray.shape[::-1], interpolation=cv2.INTER_NEAREST)
     # Reflecting a two-row dot at the crop boundary can manufacture a line.
@@ -677,6 +756,10 @@ def _profile_shadow(face, crop, anchors):
     track = cv2.dilate(depth, np.ones((1, scale + 1), np.uint8))
     track = _smoothstep((track - 3) / 8)
     support = cv2.blur(track, (1, 4 * scale + 1))
+    # The exterior test uses zero padding and a higher threshold, so
+    # it cannot activate when this nonnegative track has no support.
+    if support.max() <= .25:
+        return face
     strength = cv2.resize(confidence, (width * scale, height * scale)) * np.float32(pose)
     lift = np.minimum(depth, 28) * 0.76 * strength * _smoothstep((support - 0.25) / 0.45)
     # Both branches must respect marks present in the original camera view.

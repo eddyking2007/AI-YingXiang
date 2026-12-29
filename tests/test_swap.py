@@ -145,6 +145,18 @@ class SwapTests(unittest.TestCase):
         self.assertFalse(self.engine._turn_views)
         np.testing.assert_array_equal(self.engine._profile_latent, base)
 
+    def test_nose_reference_without_mesh_resets_on_replacement_failure(self):
+        self.engine._mesh = None
+        self.engine._encode_photo = Mock(return_value=np.eye(1, 512, dtype=np.float32))
+        self.img[:] = (110, 130, 158)
+        self.img[66:79, 59:70, 2] += 10
+        self.engine.set_source(self.img)
+        self.assertAlmostEqual(self.engine._nose_tone, 10.)
+        self.engine._locate.side_effect = ValueError("no face")
+        with self.assertRaises(ValueError):
+            self.engine.set_source(self.img)
+        self.assertIsNone(self.engine._nose_tone)
+
     @patch("studio.swap.expression.measure")
     @patch("studio.swap.expression.photo_tone")
     def test_only_the_current_photo_sets_lip_light(self, tone, measure):

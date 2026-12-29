@@ -30,7 +30,7 @@ from .occlusion import ObscuredFace, draw_foreground, foreground
 from .profile import ProfileCheck
 from .profile_render import (
     _far_eye, _lash_dot, _nose_motion, _profile_corner, _profile_edge, _profile_lip,
-    _profile_shadow, _profile_tip, _smoothstep,
+    _photo_nose, _profile_shadow, _profile_tip, _profile_tone, _smoothstep,
 )
 from .profile_model import profile_path
 
@@ -275,6 +275,17 @@ def _cheek_extension(side):
     return cv2.subtract(enlarged, alpha).astype(np.float32) * weight
 
 
+@lru_cache(maxsize=1)
+def _light_curves():
+    # These fields depend on a single eight-bit input, with no frame state.
+    level = np.arange(256, dtype=np.float32)
+    strength = _smoothstep((level - 48) / 92) * _smoothstep((252 - level) / 30)
+    edge = _smoothstep((level - 20) / 38)
+    fade = _smoothstep((255 - level) / 145)
+    support = _smoothstep((55 - level) / 28)
+    return strength, edge, fade, support
+
+
 def _profile_alpha(anchors, residual):
     alpha = _soft_alpha()
     if anchors is None:
@@ -286,7 +297,7 @@ def _profile_alpha(anchors, residual):
     pose = _smoothstep((26 - width) / 10) * _smoothstep((abs(shift) - 7) / 5)
     # A sharp mismatch at an ear, glasses or hair must not be promoted
     # from the old feathered edge to an opaque patch.
-    support = _smoothstep((55 - residual.astype(np.float32)) / 28)
+    support = cv2.LUT(residual, _light_curves()[3])
     extra = _cheek_extension(1 if shift > 0 else -1) * np.float32(pose)
     return cv2.add(alpha, extra * support, dtype=cv2.CV_8U)
 
@@ -331,8 +342,8 @@ def _match_light(face, crop, profile=None):
     # Match chroma closely but keep some of the model's shading in the centre.
     tint = 0.94 * tint - _bgr_field(0.30 * (alpha / np.float32(255)) * luma)
     # Dark brows, pupils and white teeth should not acquire a skin cast.
-    gray = cv2.cvtColor(face, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    strength = _smoothstep((gray - 48) / 92) * _smoothstep((252 - gray) / 30)
+    strength_curve, edge_curve, fade_curve, _ = _light_curves()
+    strength = cv2.LUT(cv2.cvtColor(face, cv2.COLOR_BGR2GRAY), strength_curve)
     toned = cv2.add(face, tint * _bgr_field(strength), dtype=cv2.CV_8U)
 
     # Let large discontinuities in the transition zone (hair, glasses, jaw
@@ -340,8 +351,8 @@ def _match_light(face, crop, profile=None):
     residual = cv2.cvtColor(cv2.absdiff(crop, toned), cv2.COLOR_BGR2GRAY)
     residual = cv2.GaussianBlur(residual, (7, 7), 1.4)
     alpha = _profile_alpha(profile, residual)
-    edge = _smoothstep((residual.astype(np.float32) - 20) / 38)
-    fade = _smoothstep((255 - alpha).astype(np.float32) / 145)
+    edge = cv2.LUT(residual, edge_curve)
+    fade = cv2.LUT(alpha, fade_curve)
     mask = np.rint(alpha * (1 - 0.94 * fade * edge)).astype(np.uint8)
     return toned, mask
 
@@ -395,17 +406,24 @@ def _mouth_weights(scale):
     return _smoothstep((1 - ((x - 32) / 31) ** 2 - ((y - 20) / 18) ** 2) / 0.44)
 
 
+@lru_cache(maxsize=1)
+def _mouth_curves():
+    level = np.arange(256, dtype=np.float32)
+    return _smoothstep((124 - level) / 64), 10 * _smoothstep((82 - level) / 68)
+
+
 def _protect_mouth(base, enhanced):
     """Limit extra shadow from sharpening. Both inputs are generated faces."""
     scale = base.shape[0] // 128
     region = np.s_[72 * scale:112 * scale, 32 * scale:96 * scale]
-    before = cv2.cvtColor(base[region], cv2.COLOR_BGR2GRAY).astype(np.float32)
-    after = cv2.cvtColor(enhanced[region], cv2.COLOR_BGR2GRAY).astype(np.float32)
-    gain = _mouth_weights(scale) * _smoothstep((124 - after) / 64)
+    before = cv2.cvtColor(base[region], cv2.COLOR_BGR2GRAY)
+    after = cv2.cvtColor(enhanced[region], cv2.COLOR_BGR2GRAY)
+    shadow_curve, toe_curve = _mouth_curves()
+    gain = _mouth_weights(scale) * cv2.LUT(after, shadow_curve)
     # A short shadow toe also avoids crushed blacks already in the
     # generated mouth. Highlights receive no adjustment.
-    toe = 10 * _smoothstep((82 - before) / 68)
-    light_change = before - after
+    toe = cv2.LUT(before, toe_curve)
+    light_change = cv2.subtract(before, after, dtype=cv2.CV_32F)
     lift = (np.clip(light_change - 2, 0, 32) + toe) * gain
     # Avoid washing the corners grey. Retain the chroma of the unsharpened
     # lips where the restoration model clipped one colour channel.
@@ -728,6 +746,7 @@ class SwapEngine:
         self._latent = self._profile_latent = None
         self._turn_views = {}
         self._lip_tone = None
+        self._nose_tone = None
         self.status = "请选择一张单人正面照"
         self._restorer = None
         if enhance and self.provider != "CPU":
@@ -851,6 +870,7 @@ class SwapEngine:
         self._latent = self._profile_latent = None
         self._turn_views = {}
         self._lip_tone = None
+        self._nose_tone = None
         try:
             points = self._locate(photo_bgr, 640)
             crop, matrix = _align(photo_bgr, points, 112)
@@ -868,15 +888,16 @@ class SwapEngine:
                 self._turn_views = self._encode_turns(photo_bgr, matrix)
         except Exception:
             _LOG.warning("部分侧脸特征不可用，继续使用已提取的照片特征", exc_info=True)
-        if getattr(self, "_mesh", None) is not None:
-            try:
-                sample, matrix = _align(photo_bgr, points, 128)
-                anchors = points @ matrix[:, :2].T + matrix[:, 2]
+        try:
+            sample, matrix = _align(photo_bgr, points, 128)
+            anchors = points @ matrix[:, :2].T + matrix[:, 2]
+            self._nose_tone = _photo_nose(sample, anchors)
+            if getattr(self, "_mesh", None) is not None:
                 self._lip_tone = expression.photo_tone(
                     sample, expression.measure(self._mesh, sample), anchors
                 )
-            except Exception:
-                _LOG.warning("无法测量参考照唇色，保留生成唇色", exc_info=True)
+        except Exception:
+            _LOG.warning("无法完整测量参考照局部色调，保留未测区域原有效果", exc_info=True)
         self.status = "人脸已就绪"
 
     def reset_tracking(self):
@@ -1089,6 +1110,7 @@ class SwapEngine:
                 face = _profile_shadow(face, crop, anchors)
                 face = _profile_corner(face, anchors, getattr(self, "_lip_tone", None), crop=crop)
                 face = _nose_motion(face, anchors)
+                face = _profile_tone(face, crop, anchors, getattr(self, "_nose_tone", None))
             if obstruction is not None:
                 face = draw_foreground(face, obstruction)
             result = _composite(frame_bgr, face, matrix, mask, prepared=background)

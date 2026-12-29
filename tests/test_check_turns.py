@@ -187,6 +187,52 @@ def _mesh_output(index, aperture):
     return (points * 2 + 1).reshape(1, 1, 1, 1434), np.array([10.0])
 
 
+class ProfileColourTests(TestCase):
+    def test_signed_colour_difference_uses_matching_mirrored_regions(self):
+        image = np.full((128, 128, 3), 120, np.uint8)
+        image[68:73, 74:81, 2] -= 10
+        out = image.copy()
+        out[68:73, 74:81, 2] += 22
+        out[:, :, 1] += 14  # Uniform tint cancels in the regional contrast.
+        transform = np.eye(2, 3, dtype=np.float32)
+        for side in (0, 1):
+            engine = Mock()
+            engine._live_alignment.return_value = _profile(side), None, transform
+            step = 1 - 2 * side
+            pair = turns.profile_colour(engine, image[:, ::step], out[:, ::step])
+            self.assertEqual(pair, (-10., 12.))
+
+    def test_skips_obstruction_frontal_and_truncated_samples(self):
+        image = np.full((128, 128, 3), 120, np.uint8)
+        engine = Mock()
+        engine._registration = None
+        self.assertIsNone(turns.profile_colour(engine, image, image))
+        engine._live_alignment.assert_not_called()
+        engine._registration = object()
+        for x in (62, 124):
+            points = _profile()
+            points[2, 0] = x
+            engine._live_alignment.return_value = points, None, np.eye(2, 3, dtype=np.float32)
+            self.assertIsNone(turns.profile_colour(engine, image[:, :114], image[:, :114]))
+
+    def test_colour_cli_uses_new_frames_and_adjacent_pairs_only(self):
+        def replay(*args, observe, returns):
+            for _ in range(3):
+                observe("input", "output")
+            return ["new", "hold", "new", "new"], {}, [0, 0]
+
+        with (patch.object(turns, "SwapEngine"), patch.object(turns, "verify", return_value=True),
+              patch.object(turns, "_portrait"), patch.object(turns, "replay", side_effect=replay),
+              patch.object(turns, "profile_colour", side_effect=[(1, 24), (1, 8), (3, 9)]),
+              redirect_stdout(StringIO()) as stdout):
+            args = [__file__, "--measure-profile-colour", "--start", "73", "--count", "4"]
+            self.assertEqual(turns.main(args), 0)
+            report = stdout.getvalue()
+            self.assertIn("可测鼻尖 3/4", report)
+            self.assertIn("相邻 1 对红绿通道差的平均变化 1.00", report)
+            self.assertIn("第 75 → 76 帧", report)
+
+
 class ProfileEyeTests(TestCase):
     def test_both_directions_use_same_visible_eye_on_original_and_composite(self):
         original = np.full((128, 128, 3), 45, np.uint8)

@@ -460,15 +460,22 @@ def _lip_light(patch, fraction, pos, upper, lower, scale, weight, tone):
         patch, gray, local = full[rows], gray[rows], local[rows]
         fraction, pos, upper, lower = fraction[rows], pos[rows], upper[rows], lower[rows]
     edge = np.minimum(fraction, 1 - fraction)
-    highlight = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, np.ones((1, 4 * scale + 1), np.uint8))
-    support = ease((highlight - 100) / 58) * ease((lower - upper - 2) / 3)
-    support *= ease((pos - upper) / 1.8) * ease((lower - pos) / 1.5) * ease((edge - 0.04) / 0.15)
-    lift = np.clip(highlight - gray, 0, 100) * 0.55 * support
     corners = ease((0.30 - np.abs(edge)) / 0.19) * ease((5.2 - np.abs(pos)) / 3.5)
     delta = np.clip(local - gray - 6, 0, 40) * corners * 0.48
+    gap = lower - upper
+    if gap.max() <= .7:
+        # Both the enamel and cavity weights are zero. Only the
+        # corner term can contribute to the three channels.
+        adjustment = cv2.merge((delta, delta - 0.10 * delta, delta + 0.22 * delta))
+        result = full.copy()
+        cv2.add(patch, adjustment * weight, dst=result[rows], dtype=cv2.CV_8U)
+        return result
+    highlight = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, np.ones((1, 4 * scale + 1), np.uint8))
+    support = ease((highlight - 100) / 58) * ease((gap - 2) / 3)
+    support *= ease((pos - upper) / 1.8) * ease((lower - pos) / 1.5) * ease((edge - 0.04) / 0.15)
+    lift = np.clip(highlight - gray, 0, 100) * 0.55 * support
     inc = delta + lift
     # Do not stretch a narrow row of upper teeth into the shadow below.
-    gap = lower - upper
     middle = ease((pos - upper) / 1.15) * ease((lower - pos) / 1.15)
     inside = middle * ease((edge - 0.015) / 0.15) * ease((gap - 0.7) / 1.8)
     tooth = float(ease((tone[0] - 0.25) / 0.55))
@@ -540,6 +547,7 @@ def _reshape(result, points, index, ratio, weight, tone, *, far_blink=False):
     scale = len(result) // 128
     patch = result[y0 * scale:(y0 + h) * scale, x0 * scale:(x0 + w) * scale]
     x, y = _grid(h, w, scale)
+    x, y = x[:1], y[:, :1]
     dx, dy = x + (x0 - start[0]), y + (y0 - start[1])
     across = dx * right[0] + dy * right[1]
     pos = dx * down[0] + dy * down[1]

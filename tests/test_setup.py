@@ -92,6 +92,41 @@ class SetupTests(TestCase):
             self.assertIsNone(self.studio.video.spec)
             self.assertFalse(self.studio.video.sharing.is_set())
 
+    def test_local_preview_primary_button_and_restart(self):
+        from PySide6.QtGui import QImage
+        photo = self.root / "sample.png"
+        img = QImage(80, 80, QImage.Format_RGB32)
+        img.fill(0x88CCEE)
+        self.assertTrue(img.save(str(photo)))
+        for mode in (BOTH, FACE):
+            settings = str(self.root / f"preview-{mode}.ini")
+            for first in (True, False):
+                prefs = QSettings(settings, QSettings.IniFormat)
+                if first:
+                    prefs.setValue(MODE_KEY, mode)
+                window = Studio(self.root, prefs=prefs, discover=lambda: [("Mock Cam", (4, 7), "mock-uri")])
+                self.addCleanup(window.close)
+                if first:
+                    with patch("studio.window.Setup") as wizard:
+                        wizard.LOCAL_PREVIEW = wizard.return_value.exec.return_value = Setup.LOCAL_PREVIEW
+                        window.setup_components()
+                    window.set_photo(photo)
+                    window.remember.setChecked(True)
+                self.assertEqual(window.photo, str(photo))
+                self.assertEqual(window.mode, mode)
+                self.assertIsNone(window.video)
+                self.assertFalse(window.sound.activated)
+                self.assertEqual(window.play.objectName(), "primary")
+                self.assertEqual(window.send.objectName(), "quiet")
+                with patch.object(window, "begin") as begin, patch.object(window, "setup_components") as setup:
+                    window.play.click()
+                    begin.assert_called_once_with(False)
+                    setup.assert_not_called()
+                if not first:
+                    window.select_mode(mode)
+                    self.assertEqual(window.send.objectName(), "primary")
+                window.close()
+
     def test_local_preview_from_combined_mode_prepares_only_face(self):
         d = self.make()
         self.assertEqual(d.mode.currentIndex(), BOTH)
