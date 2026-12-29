@@ -41,6 +41,35 @@ def _portrait(v):
     return cv2.GaussianBlur(img, (5, 5), 1.1)
 
 
+def check_setup(app):
+    """Exercise the packaged first-run form without accepting terms or downloading."""
+    from tempfile import TemporaryDirectory
+    from PySide6.QtCore import QSettings
+    from studio.setup import Setup, VOICE_KEY
+    from studio.models import TERMS_KEY
+    from studio.window import Studio
+
+    with TemporaryDirectory() as tmp:
+        prefs = QSettings(str(Path(tmp) / "preview.ini"), QSettings.IniFormat)
+        window = Studio(Path(tmp), prefs=prefs, discover=lambda: [])
+        wizard = Setup(window)
+        wizard.show()
+        try:
+            while wizard.job:
+                app.processEvents()
+                time.sleep(0.01)
+            app.processEvents()
+            if (not wizard.try_face.isVisible() or not wizard.terms.isVisible()
+                    or not wizard.try_face.text().startswith("同意换脸条款")
+                    or prefs.contains(TERMS_KEY) or prefs.contains(VOICE_KEY)
+                    or window.video or window.sound.activated):
+                raise RuntimeError("首次预览入口检查失败")
+            print("Local preview shortcut ready", flush=True)
+        finally:
+            wizard.reject()
+            window.close()
+
+
 def check(root: Path):
     models = root / "runtime" / "models"
     if not all(verify(models / Path(key).name, *info) for key, info in FILES.items()):

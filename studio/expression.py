@@ -40,6 +40,68 @@ def measure(net, crop):
     return points.reshape(478, 3)[:, :2] * 0.5 - 0.5
 
 
+def _profile_measure(net, crop, anchor, index):
+    # A second, symmetric view lets the existing frontal estimator locate
+    # one lid when the other is hidden. Only the real half is measured.
+    # The reflected pixels never enter the generator or the output.
+    sign = 1 - 2 * index
+    axis = float(anchor[0]) + sign * 17
+    x, y = _grid(128, 128, 1)
+    view = cv2.remap(crop, axis - sign * abs(x - 63.5) / 1.10,
+                     y - 52 + float(anchor[1]), cv2.INTER_LINEAR,
+                     borderMode=cv2.BORDER_REPLICATE)
+    points = measure(net, view)
+    if points is None:
+        return None
+    ends = points[_ENDS[index]]
+    span = ends[1] - ends[0]
+    width = np.linalg.norm(span)
+    if not (10 <= width <= 24 and span[0] >= 0.88 * width):
+        return None
+    top, bottom = points[_TOP[index]], points[_BOTTOM[index]]
+    if np.max(np.linalg.norm((top + bottom) * 0.5 - ends.mean(0), axis=1)) > width * 0.56:
+        return None
+    normal = np.array([-span[1], span[0]])
+    gaps = (bottom - top) @ normal / width**2
+    if gaps.min() < -0.08 or gaps.max() > 0.66 or np.ptp(gaps) > 0.32:
+        return None
+    points[:, 0] = axis + (points[:, 0] - 63.5) / 1.10
+    points[:, 1] += anchor[1] - 52
+    if np.linalg.norm(points[_ENDS[index]].mean(0) - anchor) > 6:
+        return None
+    return float(gaps.mean()), points
+
+
+def profile_blink(net, crop, face, anchors):
+    """Recover only missed closure on the visible eye of a turning face."""
+    shift = anchors[2, 0] - anchors[:2, 0].mean()
+    span = anchors[1, 0] - anchors[0, 0]
+    weight = ease((0.85 - visibility(anchors)) / 0.45)
+    if not weight or abs(shift) < 9 or not 9 <= span <= 36:
+        return face
+    index = int(shift < 0)
+    anchor = anchors[index]
+    live = _profile_measure(net, crop, anchor, index)
+    # Extreme foreshortening can make an open eye look half closed.
+    threshold = 0.17 + 0.087 * ease((span - 12) / 5)
+    if live is None or not -0.05 <= live[0] < threshold:
+        return face
+    # Measure after the regular expression pass, so a blink already
+    # reproduced in a three-quarter view is never applied twice.
+    small = cv2.resize(face, (128, 128), interpolation=cv2.INTER_AREA)
+    generated = _profile_measure(net, small, anchor, index)
+    if generated is None or not 0.07 <= generated[0] <= 0.57:
+        return face
+    a, b = live[0], generated[0]
+    strength = weight * ease((threshold - a) / (threshold - 0.087)) * ease((b - a - 0.018) / 0.07)
+    ratio = 1 + strength * (np.clip((a - 0.095) / b, 0.018, 1) - 1)
+    if ratio >= 0.995:
+        return face
+    result = face.copy()
+    _reshape(result, generated[1], index, float(ratio), 1, (1, 1))
+    return result
+
+
 def _geometry(points, anchors):
     if points.shape != (478, 2) or not np.isfinite(points).all():
         return None

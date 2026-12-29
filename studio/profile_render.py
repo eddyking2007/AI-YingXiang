@@ -183,3 +183,45 @@ def _profile_edge(face, crop, anchors):
     weight = cv2.resize(mask, (28 * scale, 36 * scale)) * np.float32(pose)
     patch[:] = cv2.add(patch, weight[:, :, None] * (shade - patch), dtype=cv2.CV_8U)
     return result
+
+
+def _profile_shadow(face, crop, anchors):
+    """Soften a narrow, persistent dark run below the nose at the outer contour."""
+    span = anchors[1, 0] - anchors[0, 0]
+    yaw = anchors[2, 0] - anchors[:2, 0].mean()
+    pose = float(_smoothstep((21 - span) / 7) * _smoothstep((abs(yaw) - 10) / 4))
+    if not pose:
+        return face
+    side = -1 if yaw > 0 else 1
+    x, y = anchors[2]
+    left = round(x if side > 0 else 127 - x) - 16
+    top = round(y) + 7
+    height, width = 12, 32
+    lip = anchors[4 if yaw > 0 else 3, 1] - top
+    if left < 0 or top < 0 or left + width > 128 or top + height > 128 or lip < 10:
+        return face
+    original = crop[:, ::side][top:top + height, left:left + width].astype(np.float32)
+    delta = np.abs(original - original[:, :8].mean(axis=1, keepdims=True)).max(axis=2)
+    edge = np.maximum.accumulate(delta, axis=1)
+    v, u = np.indices(edge.shape, dtype=np.float32)
+    # Require a connected, uniform exterior less than three pixels away.
+    confidence = _smoothstep((16 - np.roll(edge, 3, axis=1)) / 10)
+    confidence *= _smoothstep((edge - 5) / 12) * _smoothstep((u - 12) / 5) * _smoothstep((27 - u) / 4)
+    confidence *= _smoothstep((v - 1) / 3) * _smoothstep((min(11, lip - 5) - v) / 3)
+    if confidence.max() < 0.02:
+        return face
+    scale = len(face) // 128
+    box = np.s_[top * scale:(top + height) * scale, left * scale:(left + width) * scale]
+    patch = face[:, ::side][box]
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    bright = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, np.ones((1, 2 * scale + 1), np.uint8))
+    depth = np.maximum(bright - gray, 0)
+    track = cv2.dilate(depth, np.ones((1, scale + 1), np.uint8))
+    support = cv2.blur(_smoothstep((track - 3) / 8), (1, 4 * scale + 1))
+    strength = cv2.resize(confidence, (width * scale, height * scale)) * np.float32(pose)
+    lift = np.minimum(depth, 28) * 0.76 * strength * _smoothstep((support - 0.25) / 0.45)
+    if lift.max() < 0.5:
+        return face
+    result = face.copy()
+    result[:, ::side][box] = cv2.add(patch, cv2.cvtColor(lift, cv2.COLOR_GRAY2BGR), dtype=cv2.CV_8U)
+    return result

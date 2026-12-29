@@ -85,6 +85,7 @@ class Registration:
     shape: tuple
     stamp: float
     residual: tuple[np.ndarray, float] | None = None
+    gain: float | None = None
 
     @classmethod
     def remember(cls, crop, points, matrix, shape):

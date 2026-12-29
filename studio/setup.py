@@ -203,6 +203,7 @@ class Preparation(QThread):
 
 class Setup(QDialog):
     CHOOSE_VOICE = 2  # A manual selection is unfinished setup, not an installation success.
+    LOCAL_PREVIEW = 3
 
     def __init__(self, studio):
         super().__init__(studio)
@@ -217,6 +218,7 @@ class Setup(QDialog):
         self.paths = {}
         self.audio_driver = None
         self.pending_voice = False
+        self.preview_only = False
         self.requested = set()
         self.opened = set()
         self.skipped = set()
@@ -288,6 +290,11 @@ class Setup(QDialog):
             row.addStretch()
             self.states[key] = label("正在检查", "dim")
             row.addWidget(self.states[key])
+            if key == "face":
+                self.try_face = button("先试换脸预览", self.prepare_preview, "link", 32)
+                self.try_face.setAutoDefault(False)
+                self.try_face.setToolTip("只准备换脸模型，跳过音色和虚拟设备。进入主界面后再手动开启摄像头。")
+                row.addWidget(self.try_face)
             if key in DRIVER_NAMES:
                 action = button("打开安装包", lambda checked=False, k=key: self.open_file(k), "regular", 32)
                 action.setAccessibleName("打开" + title + "安装包")
@@ -344,6 +351,7 @@ class Setup(QDialog):
     def change_mode(self, index):
         self.prefs.setValue(MODE_KEY, index)
         self.set_resume(False)
+        self.preview_only = False
         self.skipped.clear()
         self.customize.setChecked(False)
         if self.job and self.job.scan:
@@ -368,6 +376,7 @@ class Setup(QDialog):
         self.prefs.sync()
 
     def toggle_item(self, key, checked):
+        self.preview_only = False
         if checked:
             self.skipped.discard(key)
         else:
@@ -553,6 +562,7 @@ class Setup(QDialog):
         self.skip.show()
         self.terms.hide()
         self.shown_terms.clear()
+        self.try_face.hide()
         self.show_count()
         if busy:
             self.start.setText("准备中…" if self.requested else "检查中…")
@@ -602,6 +612,13 @@ class Setup(QDialog):
                 self.note.setText("已跳过部分项目。需要时可以在主界面的「安装与检测」继续。")
             else:
                 self.note.setText("本机准备完成。请先预览或试听，通话时仍需确认微信使用的设备。")
+        # Local preview needs only the face model. Keep this shortcut separate
+        # from the main button, which can also accept the sample voice terms.
+        if ("face" in self.required and "face" not in self.skipped and not self.preview_only
+                and any(not self.ready(k) for k in self.required if k != "face")):
+            needs_terms = models.TERMS_KEY in self.needed_terms({"face"})
+            self.try_face.setText("同意换脸条款，仅预览" if needs_terms else "先试换脸预览")
+            self.try_face.setVisible(not needs_terms or models.TERMS_KEY in self.shown_terms)
 
     def ready(self, key):
         return not self.needs_work(key) and self.outcome.get(key) not in ("installer", "installed")
@@ -638,16 +655,34 @@ class Setup(QDialog):
         self.terms.setText("<br>".join(paragraphs))
         self.terms.setVisible(bool(paragraphs))
 
-    def consent(self, selected):
+    def consent(self, selected, button=None):
         # Only the explicitly labelled button can confirm the on-screen terms.
         needed = self.needed_terms(selected)
+        button = button or self.start
+        prefix = "同意换脸条款" if button is self.try_face else "同意并"
         if needed and (not self.terms.isVisible() or not needed <= self.shown_terms
-                       or not self.start.text().startswith("同意并")):
+                       or not button.isVisible() or not button.text().startswith(prefix)):
             self.refresh()
             return False
         for key in needed:
             self.prefs.setValue(key, True)
         return True
+
+    def prepare_preview(self):
+        if self.job or self.pending_voice or not self.try_face.isVisible():
+            return
+        if not self.consent({"face"}, self.try_face):
+            return
+        self.preview_only = True
+        self.skipped.update(k for k in self.required if k != "face")
+        if self.ready("face"):
+            return self.finish_preview()
+        self.prepare()
+
+    def finish_preview(self):
+        self.set_resume(False)
+        self.resume_scan.stop()
+        self.done(self.LOCAL_PREVIEW)
 
     def prepare(self):
         if self.job or self.pending_voice:
@@ -675,7 +710,8 @@ class Setup(QDialog):
         for key in selected:
             self.outcome.pop(key, None)
             self.show_status(key, "正在准备…")
-        self.note.setText("正在准备所选项目。完成后可按提示安装虚拟设备。")
+        self.note.setText("只准备换脸模型，完成后可选照片在本机预览。" if self.preview_only
+                          else "正在准备所选项目。完成后可按提示安装虚拟设备。")
         if "voice" in selected:
             self.sample_requested = False
             self.voice_started = time.monotonic()
@@ -758,6 +794,8 @@ class Setup(QDialog):
             return
         if self.property("stopping"):
             return super().reject()
+        if self.preview_only and self.ready("face"):
+            return self.finish_preview()
         if self.scan_pending:
             return self.check_on_return()
         if self.resume and not self.skipped and all(self.ready(k) for k in self.required):

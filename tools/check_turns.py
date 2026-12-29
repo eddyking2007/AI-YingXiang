@@ -11,9 +11,12 @@ import numpy as np
 
 from studio.models import FILES, verify
 from studio import expression
-from studio.swap import SwapEngine
+from studio.swap import SwapEngine, _sample
 from studio.video import FrameGuard, fit, marked, read_image
 from tools.self_check import _portrait
+
+_CLOSED = 0.12
+_OPEN = 0.22
 
 
 def summarize(states):
@@ -47,17 +50,23 @@ def motion_errors(states, observations):
     return dict(pairs=len(changes), eye=round(float(eye), 5), mouth=round(float(mouth), 5))
 
 
-def apertures(engine, mesh, original, output):
-    """Measure final rendered pixels, excluding held, obstructed or unmeasurable frames."""
+def _alignment(engine, original):
+    """One input-defined transform for the original and final composite."""
     if engine._registration is None:
         return None
-    from studio.swap import _sample
-
     try:
         points, crop, matrix = engine._live_alignment(original)
     except ValueError:
         return None
-    anchors = points @ matrix[:, :2].T + matrix[:, 2]
+    return points @ matrix[:, :2].T + matrix[:, 2], crop, matrix
+
+
+def apertures(engine, mesh, original, output):
+    """Measure final rendered pixels, excluding held, obstructed or unmeasurable frames."""
+    aligned = _alignment(engine, original)
+    if aligned is None:
+        return None
+    anchors, crop, matrix = aligned
     if not expression.visibility(anchors):
         return None
     values = []
@@ -68,6 +77,57 @@ def apertures(engine, mesh, original, output):
             return None
         values.extend((float(data[0][:2].mean()), float(data[0][2])))
     return values
+
+
+def profile_eye(engine, mesh, original, output):
+    """Select the visible eye as in profile_blink, including clearly open eyes."""
+    aligned = _alignment(engine, original)
+    if aligned is None:
+        return None
+    anchors, crop, matrix = aligned
+    shift = anchors[2, 0] - anchors[:2, 0].mean()
+    span = anchors[1, 0] - anchors[0, 0]
+    if expression.visibility(anchors) >= 0.85 or abs(shift) < 9 or not 9 <= span <= 36:
+        return None
+    index = int(shift < 0)
+    values = []
+    for sample in (crop, _sample(output, matrix, 128)):
+        data = expression._profile_measure(mesh, sample, anchors[index], index)
+        values.append(data[0] if data is not None else None)
+    return values
+
+
+def profile_eye_errors(states, observations, start):
+    """Only paired measurements enter the error. Keep original clip frame numbers."""
+    if states.count("new") != len(observations):
+        raise ValueError("测量条数和新画面数量不符")
+    frames = (i for i, state in enumerate(states, start) if state == "new")
+    errors, matched, missed, false_closed, missing = [], [], [], [], []
+    closed = opened = 0
+    for i, row in zip(frames, observations):
+        if row is None:  # Outside profile geometry or no unobstructed registration.
+            continue
+        live, rendered = row
+        # A missing output cannot improve the closed-eye hit rate.
+        if live is None or not np.isfinite(live):
+            missing.append(i)
+            continue
+        if live <= _CLOSED:
+            closed += 1
+        if rendered is None or not np.isfinite(rendered):
+            missing.append(i)
+            continue
+        errors.append(abs(live - rendered))
+        if live <= _CLOSED:
+            (matched if rendered <= _CLOSED else missed).append(i)
+        elif live >= _OPEN:
+            opened += 1
+            if rendered <= _CLOSED:
+                false_closed.append(i)
+    return dict(paired=len(errors), eligible=len(errors) + len(missing),
+                mae=round(float(np.mean(errors)), 5) if errors else None,
+                closed=closed, matched=matched, missed=missed, open_paired=opened,
+                false_closed=false_closed, missing=missing)
 
 
 def replay(engine, clip, start, count, fps, mirror, *, observe=None):
@@ -107,7 +167,7 @@ def replay(engine, clip, start, count, fps, mirror, *, observe=None):
     return states, failures, np.percentile(times, [50, 95]).round(2).tolist()
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("clip", type=Path)
     parser.add_argument("--source", type=Path, help="local reference, defaults to a synthetic portrait")
@@ -119,15 +179,19 @@ def main():
     parser.add_argument("--cpu", action="store_true")
     parser.add_argument("--primary-only", action="store_true")
     parser.add_argument("--without-expression", action="store_true", help="render without expression correction")
-    parser.add_argument("--measure-expression", action="store_true", help="report paired eye/lip aperture errors")
-    args = parser.parse_args()
+    metrics = parser.add_mutually_exclusive_group()
+    metrics.add_argument("--measure-expression", action="store_true", help="report paired eye/lip aperture errors")
+    metrics.add_argument("--measure-profile-eye", action="store_true",
+                         help="measure the visible eye on profiles and report zero-based clip frame numbers")
+    args = parser.parse_args(argv)
     if not args.clip.is_file() or args.start < 0 or args.count < 1 or not 0 < args.fps <= 240:
         parser.error("需要本地视频、非负起始帧、正帧数和 0 到 240 之间的模拟帧率")
     if not all(verify(args.models / Path(k).name, *v) for k, v in FILES.items()):
         parser.error("请先在软件中准备并校验模型")
     engine = SwapEngine(args.models, provider="CPU" if args.cpu else "auto", enhance=True)
     mesh = engine._mesh
-    if args.measure_expression and mesh is None:
+    measuring = args.measure_expression or args.measure_profile_eye
+    if measuring and mesh is None:
         parser.error("未加载表情检测模型，请先运行 python -m studio.mesh_model")
     if args.without_expression:
         engine._mesh = None
@@ -137,12 +201,13 @@ def main():
         parser.error("未加载侧脸复核模型，请先运行 python -m studio.profile_model")
     engine.set_source(read_image(args.source) if args.source else _portrait(1))
     measurements = []
+    measure = profile_eye if args.measure_profile_eye else apertures
 
     def observe(frame, result):
-        measurements.append(apertures(engine, mesh, frame, result))
+        measurements.append(measure(engine, mesh, frame, result))
 
     states, failures, ms = replay(engine, args.clip, args.start, args.count, args.fps, args.mirror,
-                                 observe=observe if args.measure_expression else None)
+                                 observe=observe if measuring else None)
     print(engine.provider, "profile", engine._profile is not None, "expression", engine._mesh is not None,
           "render ms p50/p95", ms)
     print(summarize(states), "reasons", dict(failures))
@@ -157,7 +222,20 @@ def main():
         eye, mouth, out_eye, out_mouth = np.asarray(pairs).T
         print("mean absolute error", "eye", round(abs(eye - out_eye).mean(), 5),
               "mouth", round(abs(mouth - out_mouth).mean(), 5))
-        print("closed eyes matched", int(((eye <= 0.12) & (out_eye <= 0.12)).sum()), "of", int((eye <= 0.12).sum()))
+        print("closed eyes matched", int(((eye <= _CLOSED) & (out_eye <= _CLOSED)).sum()),
+              "of", int((eye <= _CLOSED).sum()))
+    if args.measure_profile_eye:
+        stats = profile_eye_errors(states, measurements, args.start)
+        print("profile eye paired", stats["paired"], "of", stats["eligible"], "eligible", "of", args.count,
+              "frames, mean absolute error", stats["mae"])
+        print(f"closed <= {_CLOSED}, open >= {_OPEN}, zero-based clip frames")
+        print("closed eyes matched", len(stats["matched"]), "of", stats["closed"], stats["matched"],
+              "measured misses", stats["missed"])
+        print("open eyes falsely closed", len(stats["false_closed"]), "of", stats["open_paired"],
+              "paired open eyes", stats["false_closed"])
+        print("unmeasurable profiles", len(stats["missing"]), stats["missing"])
+        if not stats["paired"] or (not args.without_expression and engine._mesh is None):
+            return 1
     return 0 if "new" in states else 1
 
 

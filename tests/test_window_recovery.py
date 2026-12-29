@@ -37,6 +37,8 @@ class Devices:
 
     def __init__(self):
         self.raw = np.full((144, 192, 3), 10, np.uint8)
+        self.sequence = 0
+        self.frozen = False
         self.connected = True
         self.block = False
         self.blocked, self.restore = Event(), Event()
@@ -45,6 +47,9 @@ class Devices:
 
     def read(self):
         time.sleep(0.01)
+        if not self.frozen:
+            self.sequence = self.sequence % 255 + 1
+            self.raw[1, 1, 1] = self.sequence
         return (True, self.raw) if self.connected else (False, None)
 
     def release(self):
@@ -148,6 +153,24 @@ class WindowRecoveryTests(TestCase):
         self.assertFalse(self.w.joined)
         self.assertTrue(self.w.send.isEnabled())
         self.assertIn("OBS", self.w.message.text())
+
+    def test_linked_voice_cannot_unmute_frozen_preview_then_motion_recovers(self):
+        self.devices.frozen = True
+        output = []
+        self.devices.send = lambda frame: output.append(int(frame[-1, -1, 0]))
+        self.preview()
+        with patch.object(self.w, "paired_ready", return_value=True), patch.object(self.w.sound, "toggle"):
+            self.w.send_video()
+            until(lambda: self.w.joined and self.w.video.hold.is_set())
+            self.w.voice_changed("running", -30, 10)
+            self.assertFalse(self.w.video.hold.is_set())
+            until(lambda: "未变化" in self.w.vstatus.text())
+            self.assertIs(self.w.preview.source, self.w.video.waiting)
+            self.assertTrue(output and all(code == 34 for code in output))
+            self.devices.frozen = False
+            until(lambda: self.w.preview.source[-1, -1, 0] == 110 and output[-1] == 110)
+            self.assertEqual(self.sessions.call_count, 1)
+            self.assertTrue(self.w.shared)
 
     def test_stopping_a_slow_render_clears_preview_before_the_worker_returns(self):
         self.preview()

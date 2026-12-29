@@ -293,3 +293,43 @@ class OutlineTests(TestCase):
             visible = np.s_[:, :64] if mirrored else np.s_[:, 64:]
             np.testing.assert_array_equal(result[visible], face[visible])
             self.assertIs(_profile_edge(face, crop, _ARC + [8, 0]), face)
+
+
+class ProfileShadowTests(TestCase):
+    def setUp(self):
+        self.anchors = np.float32([[61, 51], [72, 52], [52, 70], [62, 93], [72, 93]])
+        self.crop = np.full((128, 128, 3), 210, np.uint8)
+        self.crop[:, 56:] = (151, 165, 187)
+        self.face = np.full_like(self.crop, 198)
+        self.face[75:94, 56] = 153
+
+    def test_only_vertical_streak_below_nostril_changes(self):
+        from studio.profile_render import _profile_shadow
+        for scale in (1, 4):
+            for reverse in (False, True):
+                face, crop, p = self.face, self.crop, self.anchors
+                if reverse:
+                    face, crop = cv2.flip(face, 1), cv2.flip(crop, 1)
+                    p = p[[1, 0, 2, 4, 3]] * [-1, 1] + [127, 0]
+                source = cv2.resize(face, (128 * scale,) * 2, interpolation=cv2.INTER_NEAREST)
+                before = source.copy()
+                result = _profile_shadow(source, crop, p)
+                np.testing.assert_array_equal(source, before)
+                y, x = np.nonzero(np.any(result != source, axis=2))
+                self.assertTrue(len(x))
+                self.assertTrue(np.all(x // scale == (71 if reverse else 56)))
+                # Linear upsampling spreads the edge by up to half a pixel.
+                self.assertGreater(y.min() / scale, 78)
+                self.assertLess(y.max() / scale, 88.5)
+                self.assertLessEqual(cv2.norm(source, result, cv2.NORM_INF), 22)
+
+    def test_keep_broad_shadows_isolated_dots_and_textured_background(self):
+        from studio.profile_render import _profile_shadow
+        varied = self.crop.copy()
+        varied[:, :50:2] = 80
+        self.assertIs(_profile_shadow(self.face, varied, self.anchors), self.face)
+        self.assertIs(_profile_shadow(self.face, self.crop, _ARC + [8, 0]), self.face)
+        for region in (np.s_[80:87, 53:59], np.s_[82, 56]):
+            face = np.full_like(self.face, 198)
+            face[region] = 124
+            self.assertIs(_profile_shadow(face, self.crop, self.anchors), face)

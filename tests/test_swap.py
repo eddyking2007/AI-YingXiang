@@ -51,6 +51,37 @@ class SwapTests(unittest.TestCase):
             self.assertTrue(np.all(np.diff(gains) >= 0))
             self.assertLess(max(np.diff(gains)), 0.026)
 
+    def test_profile_strength_ramps_up_only_for_a_sustained_turn(self):
+        for sign in (1, -1):
+            profile = np.float32([[58, 52], [70, 52], [64 + 16 * sign, 71], [61, 93], [72, 93]])
+            gains = [1.0]
+            for _ in range(14):
+                gains.append(_reference_gain(profile, gains[-1]))
+            self.assertTrue(np.all(np.diff(gains) >= 0))
+            self.assertLessEqual(max(np.diff(gains)), 0.045001)
+            self.assertAlmostEqual(gains[-1], 1.42)
+            self.assertEqual(_reference_gain(_ARC + [8, 0], gains[-1]), 1)
+            self.assertEqual(_reference_gain(profile), 1.25)
+
+    def test_new_detection_does_not_inherit_the_previous_profile_strength(self):
+        profile = np.float32([[58, 52], [70, 52], [80, 71], [61, 93], [72, 93]])
+        aligned = profile, self.img, np.eye(2, 3)
+        self.engine._swapper.run.return_value = [np.full((1, 3, 128, 128), 0.62, np.float32)]
+        with patch.object(self.engine, '_live_alignment', return_value=aligned) as detect:
+            for gain in (1.25, 1.295):
+                self.assertIsNotNone(self.engine.process(self.img))
+                self.assertAlmostEqual(self.engine._registration.gain, gain)
+                np.testing.assert_allclose(self.engine._swapper.run.call_args.args[1]['person'],
+                                           self.engine._latent * gain, atol=1e-6)
+            detect.side_effect = ValueError('多张人脸')
+            self.assertIsNone(self.engine.process(self.img))
+            detect.side_effect = None
+            self.assertIsNotNone(self.engine.process(self.img))
+            self.assertAlmostEqual(self.engine._registration.gain, 1.25)
+            self.engine._registration.stamp -= 1
+            self.assertIsNotNone(self.engine.process(self.img))
+            self.assertAlmostEqual(self.engine._registration.gain, 1.25)
+
     def test_no_missing_model_is_silently_ignored(self):
         with TemporaryDirectory() as root:
             with self.assertRaisesRegex(FileNotFoundError, "det_10g"):

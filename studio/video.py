@@ -107,6 +107,22 @@ _RENDER_GAP = 1.25
 _RENDER_TIMEOUT = 8.0
 
 
+class _CaptureTiming(NamedTuple):
+    seen: float      # Most recent valid read, including a repeated buffer.
+    changed: float   # Most recent distinct frame.
+    resumed: float   # First distinct frame after the last interruption.
+
+
+def _same_pixels(frame, previous):
+    if frame.shape != previous.shape:
+        return False
+    # Reject ordinary motion cheaply. Only compare the full buffer if the
+    # sparse grid matches; even one changed pixel between samples counts.
+    step = max(1, frame.shape[0] // 16)
+    return (np.array_equal(frame[::step, ::step], previous[::step, ::step])
+            and cv2.norm(frame, previous, cv2.NORM_INF) == 0)
+
+
 class LatestCamera:
     """Capture constantly and replace the last unread image to prevent stale queues."""
 
@@ -115,7 +131,8 @@ class LatestCamera:
         self.stop = threading.Event()
         self.changed = threading.Event()
         self.latest = None
-        self.last_seen = time.monotonic()
+        now = time.monotonic()
+        self.timing = _CaptureTiming(now, now, 0.0)
         self._lock = threading.Lock()
         self.thread = threading.Thread(target=self._read, daemon=True)
 
@@ -134,12 +151,24 @@ class LatestCamera:
                     # must not end a call. The output loop owns the timeout.
                     self.stop.wait(0.02)
                     continue
-                with self._lock:
-                    self.last_seen = time.monotonic()
-                    self.latest = (self.last_seen, frame)
-                    self.changed.set()
+                self._publish(frame, time.monotonic())
         finally:
             self.cap.release()
+
+    def _publish(self, frame, now):
+        timing = self.timing
+        if self.latest is not None and _same_pixels(frame, self.latest[1]):
+            # A responsive camera can repeat a frozen image. It cannot
+            # confirm re-entry, refresh a held pose or unmute a prior route.
+            self.timing = timing._replace(seen=now)
+            return
+        resumed = now if now - timing.changed >= _CAMERA_GAP else timing.resumed
+        # Some capture adapters refill the same buffer during the next read.
+        owned = frame.copy()
+        with self._lock:
+            self.timing = _CaptureTiming(now, now, resumed)
+            self.latest = (now, owned)
+            self.changed.set()
 
     def read(self):
         self.changed.wait()
@@ -196,7 +225,7 @@ class _Renderer:
                     return
                 captured, frame = packet
                 capture_size = (frame.shape[1], frame.shape[0])
-                if last_size and (last_size != capture_size or captured - last_time > _CAMERA_GAP):
+                if last_size and (last_size != capture_size or captured - last_time >= _CAMERA_GAP):
                     reset = getattr(engine, "reset_tracking", None)
                     if reset:
                         reset()
@@ -362,6 +391,7 @@ class VideoSession(QThread):
             guard = FrameGuard(self.waiting)
             samples, then, elapsed = 0, time.monotonic(), 0.0
             next_send = last_result = last_poll = then
+            last_resume = last_processed = 0.0
             route, accept_after = None, 0.0
             route_ready = True
             slow = False
@@ -411,14 +441,26 @@ class VideoSession(QThread):
                     text = "测试卡 · 不采集画面"
                 else:
                     result = renderer.get(delay)
+                    timing = camera.timing
                     now = time.monotonic()
-                    gap = now - camera.last_seen
-                    if gap >= _CAMERA_TIMEOUT:
+                    gap = now - timing.changed
+                    if now - timing.seen >= _CAMERA_TIMEOUT:
                         raise RuntimeError("摄像头已断开或没有返回画面。请检查设备后重新开启。")
-                    if now - last_result >= _RENDER_TIMEOUT:
+                    if timing.resumed > last_resume:
+                        # A gap can begin and end between two output polls.
+                        # Start confirmation and the render clock at the first
+                        # new capture, not at a later polling deadline.
+                        last_resume = timing.resumed
+                        accept_after = max(accept_after, last_resume)
+                        last_result, slow = max(last_result, last_resume), False
+                        out, text = guard.select(None, False, "正在等待新画面", now, route)
+                    # No work is due on a static camera once its last distinct
+                    # image was processed. A genuinely stuck job still times out.
+                    if timing.changed > last_processed and now - last_result >= _RENDER_TIMEOUT:
                         raise RuntimeError("视频处理超时。请改用均衡画质或重新启动预览。")
                     if result is not None:
                         last_result = now
+                        last_processed = result.captured
                         slow = result.elapsed > _RENDER_GAP or (
                             result.captured >= accept_after and now - result.captured > _RENDER_GAP
                         )
@@ -430,14 +472,15 @@ class VideoSession(QThread):
                         samples += 1
                     if gap >= _CAMERA_GAP or slow or now - last_result >= _RENDER_GAP:
                         if gap >= _CAMERA_GAP:
-                            reason = "正在等待摄像头恢复"
+                            reason = ("正在等待摄像头恢复" if now - timing.seen >= _CAMERA_GAP
+                                      else "摄像头画面未变化，正在等待新画面")
                         elif slow:
                             reason = "视频处理过慢，请切换到均衡画质"
                         else:
                             reason = "正在等待视频处理恢复"
                         out, text = guard.select(None, False, reason, now, route)
-                        if gap >= _CAMERA_GAP or not slow:
-                            accept_after = now
+                        if gap < _CAMERA_GAP and not slow:
+                            accept_after = max(accept_after, last_result + _RENDER_GAP)
                     elif result is not None and result.captured >= accept_after:
                         route_ready = True
                         out, text = guard.select(result.rendered, result.miss, result.reason, now, route)

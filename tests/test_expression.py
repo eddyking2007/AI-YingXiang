@@ -315,3 +315,77 @@ class ExpressionTests(TestCase):
             result, state = expr.retarget(current, mesh(), mesh(), ANCHORS, tone, history)
             self.assertGreater(np.linalg.norm(state[0]), 0)
             np.testing.assert_array_equal(result, current)
+
+
+class ProfileBlinkTests(TestCase):
+    @staticmethod
+    def anchors(index, span=22):
+        anchors = ANCHORS.copy()
+        anchors[1 - index, 0] = anchors[index, 0] + (1 - 2 * index) * span
+        anchors[2, 0] = anchors[:2, 0].mean() + (1 - 2 * index) * 15
+        return anchors
+
+    @staticmethod
+    def reading(points, score=30):
+        coords = np.zeros((478, 3), np.float32)
+        coords[:, :2] = points * 2 + 1
+        return coords.reshape(1, 1, 1, -1), np.float32(score)
+
+    def test_only_visible_eye_closes_in_both_directions_and_resolutions(self):
+        for scale in (1, 4):
+            for index in (0, 1):
+                with self.subTest(scale=scale, index=index):
+                    anchors = self.anchors(index)
+                    crop = np.full((128, 128, 3), (0, 255, 0), np.uint8)
+                    source = generated(scale)
+                    net = Mock()
+                    live = mesh(left=0) if index == 0 else mesh(right=0)
+                    net.run.side_effect = [self.reading(live), self.reading(mesh())]
+                    result = expr.profile_blink(net, crop, source, anchors)
+                    self.assertEqual(net.run.call_count, 2)
+                    np.testing.assert_array_equal(source, generated(scale))
+                    change = np.any(source != result, axis=2)
+                    y, x = np.nonzero(change)
+                    self.assertGreater(len(y), 20)
+                    self.assertLess(np.max(abs(x / scale - anchors[index, 0])), 14)
+                    self.assertLess(np.max(abs(y / scale - 52)), 15)
+                    self.assertFalse(np.any(np.all(result == (0, 255, 0), axis=2)))
+                    self.assertLess(np.count_nonzero(result[:, :, 1] < 30),
+                                    np.count_nonzero(source[:, :, 1] < 30))
+
+    def test_front_view_and_ambiguous_direction_do_not_invoke_mesh(self):
+        face = generated(1)
+        net = Mock()
+        for shift, span in ((0, 36), (3, 20), (17, 6)):
+            anchors = self.anchors(0, span)
+            anchors[2, 0] = anchors[:2, 0].mean() + shift
+            self.assertIs(expr.profile_blink(net, face, face, anchors), face)
+        net.run.assert_not_called()
+
+    def test_rejects_failed_geometry_and_does_not_repeat_a_blink(self):
+        face = generated(1)
+        closed, opened = mesh(left=0), mesh()
+        broken = {}
+        for label in ('width', 'angle', 'curve', 'negative', 'inconsistent'):
+            broken[label] = closed.copy()
+        broken['width'][133] = closed[33]
+        broken['angle'][133, 1] += 12
+        broken['curve'][[159, 145], 1] += 12
+        broken['negative'][145, 1] -= 2
+        broken['inconsistent'][145, 1] += 7
+        for invalid in (opened, mesh(right=0), closed + 14, *broken.values()):
+            net = Mock()
+            net.run.side_effect = [self.reading(invalid)]
+            self.assertIs(expr.profile_blink(net, face, face, self.anchors(0)), face)
+        for measurements in ((self.reading(closed, 2),),
+                             (self.reading(closed), self.reading(opened, 1)),
+                             (self.reading(closed), self.reading(closed))):
+            net = Mock()
+            net.run.side_effect = measurements
+            self.assertIs(expr.profile_blink(net, face, face, self.anchors(0)), face)
+
+    def test_foreshortening_alone_cannot_force_a_squint(self):
+        face = generated(1)
+        net = Mock()
+        net.run.side_effect = [self.reading(mesh(right=3))]
+        self.assertIs(expr.profile_blink(net, face, face, self.anchors(1, 11)), face)

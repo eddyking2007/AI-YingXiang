@@ -37,6 +37,15 @@ python -m tools.check_turns /path/to/head-pose-face-detection-female.mp4 --start
 
 ### 复测侧脸暗斑和停顿
 
+用同一张获准单人照替换下方的 `portrait.png`。这段包含两次侧脸闭眼。去掉 `--cpu` 可用自动加速另测一轮。
+
+```sh
+python -m tools.check_turns head-pose-face-detection-female.mp4 --start 1527 --count 20 --source portrait.png --cpu --measure-profile-eye --without-expression
+python -m tools.check_turns head-pose-face-detection-female.mp4 --start 1527 --count 20 --source portrait.png --cpu --measure-profile-eye
+```
+
+检查原片和成片在同一侧可见眼的开度。开度不超过 0.12 算闭眼，至少 0.22 算明显睁眼。输出含原片帧号、未测帧、闭眼命中和误闭。零配对返回非零退出码。这个命令复用了产品的定位模型，需要结合[人工逐帧检查](docs/turn-0.5.5.md)，不要只看命中率。模拟帧时钟不能用来衡量真实处理速度。
+
 先运行下列模拟测试。额外使用真实模型时，按[局部对照记录](docs/profile-0.5.4.md)复查女片 1494–1515 帧的可见嘴角、男片 1475–1477 帧的远侧睫毛和 1483–1493 帧的远侧眉梢。两版固定相同原片、参考照、分辨率、模型和播放顺序。记录不能定位的帧以及相邻帧的变化，不能只挑出图成功的截图。
 
 ```sh

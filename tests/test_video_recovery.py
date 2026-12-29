@@ -10,7 +10,7 @@ from unittest.mock import patch
 import numpy as np
 from PySide6.QtCore import Qt
 
-from studio.video import FrameGuard, VideoSession
+from studio.video import FrameGuard, LatestCamera, VideoSession
 
 SIZE = (192, 108)
 CARD = 34  # B channel of the waiting card outside the watermark
@@ -29,18 +29,25 @@ class Capture:
         self.feed = Queue()
         self.released = False
         self.auto = None
+        self.frozen = False
+        self.sequence = 0
 
     def read(self):
+        fresh = False
         try:
             item = self.feed.get(timeout=0.015)
         except Empty:
             item = self.auto
+            fresh = not self.frozen
         if isinstance(item, Exception):
             raise item
         if item is None:
             return False, None
         if isinstance(item, int):
             item = np.full((108, 192, 3), item, np.uint8)
+            if fresh:
+                self.sequence = self.sequence % 255 + 1
+                item[1, 1, 1] = self.sequence
         return True, item
 
     def release(self):
@@ -155,6 +162,85 @@ class VideoRecoveryTests(TestCase):
         wait_for(lambda: 113 in self.sent)
         self.assertEqual(self.video.capture_size, (384, 216))
         self.assertEqual(self.engine.resets, 2)
+        self.assertFalse(self.errors)
+
+    def test_static_pixels_do_not_confirm_reentry_or_cause_device_timeout(self):
+        self.enterContext(patch("studio.video._CAMERA_GAP", 0.15))
+        self.enterContext(patch("studio.video._CAMERA_TIMEOUT", 0.35))
+        self.enterContext(patch("studio.video._RENDER_TIMEOUT", 0.32))
+        self.cam.frozen = True
+        self.cam.auto = 10
+        self.start(10)
+        wait_for(lambda: 110 in self.sent)
+        wait_for(lambda: "未变化" in self.statuses[-1])
+        time.sleep(0.30)
+        self.assertTrue(self.video.isRunning())
+        self.assertIs(self.video.last, self.video.waiting)
+        self.assertEqual(self.engine.inputs, [10])
+        self.cam.auto = 11
+        wait_for(lambda: "重新确认" in self.statuses[-1])
+        time.sleep(0.06)
+        self.assertIs(self.video.last, self.video.waiting)
+        self.cam.auto = 12
+        wait_for(lambda: self.sent[-1] == 112)
+        self.assertNotIn(111, self.sent)
+        self.assertFalse(self.errors)
+
+    def test_old_camera_buffer_after_read_stall_cannot_uncover_the_face(self):
+        self.start(10)
+        wait_for(lambda: 110 in self.sent)
+        wait_for(lambda: self.sent[-1] == CARD)
+        start = len(self.sent)
+        self.cam.frozen = True
+        self.cam.auto = 10
+        wait_for(lambda: "未变化" in self.statuses[-1])
+        time.sleep(0.12)
+        self.assertEqual(self.engine.inputs, [10])
+        self.assertTrue(all(v == CARD for v in self.sent[start:]))
+        self.cam.auto = 11
+        wait_for(lambda: "重新确认" in self.statuses[-1])
+        self.cam.auto = 12
+        wait_for(lambda: self.sent[-1] == 112)
+        self.assertNotIn(110, self.sent[start:])
+        self.assertNotIn(111, self.sent)
+
+    def test_duplicate_preview_never_replayed_after_start_or_voice_unmute(self):
+        self.cam.frozen = True
+        self.cam.auto = 10
+        self.start(10, share=False)
+        wait_for(lambda: self.video.last is not None and self.video.last[-1, -1, 0] == 110)
+        self.video.sharing.set()
+        wait_for(lambda: len(self.sent) >= 3)
+        self.assertIs(self.video.last, self.video.waiting)
+        self.video.hold.set()
+        wait_for(lambda: len(self.sent) >= 5)
+        self.cam.auto = 11
+        wait_for(lambda: self.video.last[-1, -1, 0] == 111)
+        self.video.hold.clear()
+        offset = len(self.sent)
+        wait_for(lambda: len(self.sent) >= offset + 3)
+        self.assertTrue(all(v == CARD for v in self.sent))
+        self.assertIs(self.video.last, self.video.waiting)
+        self.cam.auto = 12
+        wait_for(lambda: self.sent[-1] == 112)
+        self.assertTrue(all(v in (CARD, 112) for v in self.sent))
+
+    def test_two_fresh_frames_suffice_even_after_long_empty_startup(self):
+        self.enterContext(patch("studio.video._RENDER_GAP", 0.24))
+        process = self.engine.process
+
+        def delayed(frame):
+            time.sleep(0.1)
+            return process(frame)
+
+        self.engine.process = delayed
+        self.start(None)
+        wait_for(lambda: any("等待摄像头恢复" in s for s in self.statuses))
+        self.cam.feed.put(11)
+        wait_for(lambda: "重新确认" in self.statuses[-1])
+        self.cam.feed.put(12)
+        wait_for(lambda: self.sent[-1] == 112)
+        self.assertNotIn(111, self.sent)
         self.assertFalse(self.errors)
 
     def test_multiple_faces_and_passthrough_output_clear_history(self):
@@ -323,8 +409,37 @@ class VideoRecoveryTests(TestCase):
         self.assertIn("视频处理超时", self.errors[0])
         self.assertTrue(self.closed)
 
+    def test_a_hung_provider_still_times_out_when_the_camera_repeats_the_same_frame(self):
+        self.enterContext(patch("studio.video._CAMERA_GAP", 0.12))
+        self.enterContext(patch("studio.video._RENDER_TIMEOUT", 0.30))
+        self.cam.auto = 5
+        self.cam.frozen = True
+        self.start(5)
+        self.assertTrue(self.engine.blocked.wait(1))
+        self.assertTrue(self.video.wait(1500))
+        self.assertIn("视频处理超时", self.errors[0])
+        self.assertTrue(all(v == CARD for v in self.sent))
+
 
 class ConfirmationTests(TestCase):
+    def test_capture_tracks_short_gaps_and_reused_buffers_between_output_polls(self):
+        camera = LatestCamera(Capture())
+        t = camera.timing.seen
+        frame = np.zeros((108, 192, 3), np.uint8)
+        camera._publish(frame, t + 0.01)
+        _, original = camera.read()
+        camera._publish(frame, t + 0.21)
+        self.assertFalse(camera.changed.is_set())
+        self.assertEqual(camera.timing.seen, t + 0.21)
+        self.assertEqual(camera.timing.changed, t + 0.01)
+        # One pixel outside the comparison grid changes in a reused buffer.
+        frame[1, 1, 1] = 1
+        camera._publish(frame, t + 0.471)
+        self.assertEqual(camera.timing.resumed, t + 0.471)
+        self.assertTrue(camera.changed.is_set())
+        self.assertEqual(original[1, 1, 1], 0)
+        self.assertEqual(camera.read()[1][1, 1, 1], 1)
+
     def test_route_roundtrip_between_inference_results_clears_history(self):
         guard = FrameGuard(CARD)
         live = (True, False)

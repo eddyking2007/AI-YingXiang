@@ -947,6 +947,14 @@ class Studio(QWidget):
         if not self.video and not self.closing:
             self.refresh_cams()
             self.select_mode(mode_index(self.prefs), user=False)
+            if result == Setup.LOCAL_PREVIEW:
+                if self.using_card:
+                    self.hint("换脸模型已就绪。请连接并选择实体摄像头，再选照片预览。")
+                else:
+                    (self.play if self.photo else self.pick).setFocus(Qt.OtherFocusReason)
+                    first = "点「开始预览」。" if self.photo else "选照片，再点「开始预览」。"
+                    self.hint(first + "本机预览无需虚拟设备。接入微信时点「安装与检测」继续。")
+                return
             if result == Setup.CHOOSE_VOICE:
                 self.tab(1, activate=False)
                 if self.sound.fail_note:

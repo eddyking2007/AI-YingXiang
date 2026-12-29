@@ -60,6 +60,9 @@ def run():
 
             check_models(data_root())
         if "--check-ui" in sys.argv:
+            from tools.self_check import check_setup
+
+            check_setup(app)
             window = Studio(data_root(), discover=lambda: [])
         else:
             window = Studio(data_root())

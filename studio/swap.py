@@ -27,7 +27,7 @@ from .glints import remove_glints
 from .motion import Registration, side_view
 from .occlusion import draw_foreground, foreground
 from .profile import ProfileCheck
-from .profile_render import _far_eye, _profile_corner, _profile_edge, _profile_lip, _smoothstep
+from .profile_render import _far_eye, _profile_corner, _profile_edge, _profile_lip, _profile_shadow, _smoothstep
 from .profile_model import profile_path
 
 _LOG = logging.getLogger(__name__)
@@ -121,13 +121,20 @@ def _normalized(row: np.ndarray) -> np.ndarray:
     return row / magnitude
 
 
-def _reference_gain(anchors):
+def _reference_gain(anchors, previous=None):
     # Blend continuously toward stronger conditioning as the far eye
     # disappears. Require both foreshortening and a displaced nose.
     width = anchors[1, 0] - anchors[0, 0]
     shift = abs(anchors[2, 0] - anchors[:2, 0].mean())
-    profile = _smoothstep((31 - width) / 15) * _smoothstep((shift - 8) / 7)
-    return float(1 + 0.25 * profile)
+    profile = _smoothstep((37 - width) / 20) * _smoothstep((shift - 3) / 8)
+    base = float(1 + 0.25 * profile)
+    # An extra boost helps at sustained, nearly full profile. Rate-limit
+    # its onset, never its release. A quick pass through a side view must
+    # not carry the boosted identity into the following frontal frame.
+    if previous is None:
+        return base
+    turned = _smoothstep((22 - width) / 8) * _smoothstep((shift - 11) / 4)
+    return float(min(base + 0.17 * turned, previous + 0.045))
 
 
 def _align(frame: np.ndarray, points: np.ndarray, size: int):
@@ -743,9 +750,11 @@ class SwapEngine:
                     _LOG.warning("表情测量已停用，继续使用基础融合", exc_info=True)
                     self._mesh = live = None
             data = cv2.dnn.blobFromImage(model_input, 1 / 255, swapRB=True)
+            last_gain = previous.gain if previous and previous.current(frame_bgr.shape) else None
+            gain = _reference_gain(anchors, last_gain)
             inputs = {
                 self._image.name: data.astype(_input_type(self._image), copy=False),
-                self._identity.name: self._latent * _reference_gain(anchors),
+                self._identity.name: self._latent * gain,
             }
             output = self._swapper.run(None, inputs)[0]
             if output.shape != (1, 3, 128, 128) or not np.isfinite(output).all():
@@ -782,7 +791,14 @@ class SwapEngine:
             face = _profile_lip(face, crop, anchors)
             face = _profile_edge(face, crop, anchors)
             if obstruction is None:
+                if getattr(self, "_mesh", None) is not None:
+                    try:
+                        face = expression.profile_blink(self._mesh, crop, face, anchors)
+                    except Exception:
+                        _LOG.warning("侧脸眨眼校正不可用，保留合成画面", exc_info=True)
+                        self._mesh = None
                 face = _far_eye(face, crop, anchors)
+                face = _profile_shadow(face, crop, anchors)
                 face = _profile_corner(face, anchors)
             if obstruction is not None:
                 face = draw_foreground(face, obstruction)
@@ -790,6 +806,7 @@ class SwapEngine:
             if obstruction is None:
                 self._registration = Registration.remember(crop, points, matrix, frame_bgr.shape)
                 self._registration.residual = residual
+                self._registration.gain = gain
         except ValueError as error:
             self.tracking_miss = isinstance(error, DetectionMiss)
             self.status = str(error)

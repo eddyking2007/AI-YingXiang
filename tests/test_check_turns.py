@@ -1,0 +1,115 @@
+"""Synthetic profile replay checks. No models, cameras or source clips required."""
+
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+from tools import check_turns as turns
+
+
+def _profile(index=0):
+    points = np.float32([[50, 52], [73, 52], [82, 72], [55, 91], [72, 91]])
+    if index:
+        points = points[[1, 0, 2, 4, 3]]
+        points[:, 0] = 127 - points[:, 0]
+    return points
+
+
+def _mesh_output(index, aperture):
+    # Only the visible eye has valid landmarks in the symmetric 128px view.
+    points = np.zeros((478, 3), np.float32)
+    center = 63.5 - (1 - 2 * index) * 17 * 1.10
+    ends = turns.expression._ENDS[index]
+    points[ends, :2] = [[center - 8, 52], [center + 8, 52]]
+    for curve, side in ((turns.expression._TOP, -1), (turns.expression._BOTTOM, 1)):
+        points[curve[index], 0] = [center - 3, center, center + 3]
+        points[curve[index], 1] = 52 + side * 8 * aperture
+    return (points * 2 + 1).reshape(1, 1, 1, 1434), np.array([10.0])
+
+
+class ProfileEyeTests(TestCase):
+    def test_both_directions_use_same_visible_eye_on_original_and_composite(self):
+        original = np.full((128, 128, 3), 45, np.uint8)
+        output = np.full_like(original, 185)
+        for index in (0, 1):
+            with self.subTest(index=index):
+                engine = Mock()
+                engine._live_alignment.return_value = _profile(index), original, np.eye(2, 3)
+                mesh = Mock()
+                mesh.run.side_effect = [_mesh_output(index, 0.25), _mesh_output(index, 0.08)]
+                values = turns.profile_eye(engine, mesh, original, output)
+                np.testing.assert_allclose(values, [0.25, 0.08], atol=1e-6)
+                engine._live_alignment.assert_called_once_with(original)
+                samples = [call.args[1]["input_12"][0, 128, 128, 0] for call in mesh.run.call_args_list]
+                np.testing.assert_allclose(samples, np.array([45, 185]) / 255)
+
+    def test_ineligible_profiles_and_unknown_measurements_are_distinct(self):
+        engine, mesh = Mock(), Mock()
+        frame = np.zeros((128, 128, 3), np.uint8)
+        for left, right, nose in ((46, 81, 73), (50, 73, 69), (51, 59, 82), (40, 78, 82)):
+            points = _profile()
+            points[:3, 0] = left, right, nose
+            engine._live_alignment.return_value = points, frame, np.eye(2, 3)
+            self.assertIsNone(turns.profile_eye(engine, mesh, frame, frame))
+        engine._live_alignment.return_value = _profile(), frame, np.eye(2, 3)
+        engine._registration = None
+        self.assertIsNone(turns.profile_eye(engine, mesh, frame, frame))
+        mesh.run.assert_not_called()
+        engine._registration = object()
+        mesh.run.side_effect = [_mesh_output(0, 0.1), (None, np.array([0.0]))]
+        live, output = turns.profile_eye(engine, mesh, frame, frame)
+        self.assertAlmostEqual(live, 0.1, places=5)
+        self.assertIsNone(output)
+
+    def test_absolute_frame_numbers_thresholds_and_missing_data(self):
+        states = ["hold", "new", "cover", "new", "confirm"] + ["new"] * 6
+        rows = [None, (0.12, 0.12), (0.22, 0.12), (0.10, 0.15), (0.10, None),
+                (0.21, 0.10), (None, 0.11), (0.25, 0.29)]
+        self.assertEqual(turns.profile_eye_errors(states, rows, 1470), dict(
+            paired=5, eligible=7, mae=0.06, closed=3, matched=[1473], missed=[1476],
+            open_paired=2, false_closed=[1475], missing=[1477, 1479]))
+        with self.assertRaises(ValueError):
+            turns.profile_eye_errors(states, rows[1:], 1470)
+
+    def test_cli_exclusive_modes(self):
+        with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit):
+            turns.main([__file__, "--measure-expression", "--measure-profile-eye"])
+        self.assertIn("--measure-expression", stderr.getvalue())
+        self.assertIn("--measure-profile-eye", stderr.getvalue())
+
+    def test_nonfinite_data_cannot_make_a_measured_pair(self):
+        stats = turns.profile_eye_errors(["new", "new"], [(np.nan, 0.1), (0.1, np.inf)], 3)
+        self.assertEqual(stats["missing"], [3, 4])
+        self.assertEqual(stats["paired"], 0)
+        self.assertIsNone(stats["mae"])
+        self.assertEqual(stats["closed"], 1)
+        self.assertEqual(stats["matched"], [])
+
+    def test_cli_without_expression_preserves_measurement_mesh_and_rejects_no_pairs(self):
+        engine, mesh = Mock(), Mock()
+        engine._mesh = mesh
+
+        def replay(*args, observe):
+            self.assertIsNone(engine._mesh)
+            observe("original", "output")
+            return ["hold", "new"], {}, [0, 0]
+
+        with (patch.object(turns, "SwapEngine", return_value=engine),
+              patch.object(turns, "verify", return_value=True), patch.object(turns, "_portrait"),
+              patch.object(turns, "replay", side_effect=replay), patch.object(turns, "profile_eye") as observe):
+            args = [__file__, "--measure-profile-eye", "--without-expression", "--start", "1475", "--count", "2"]
+            observe.return_value = (0.24, 0.10)
+            with redirect_stdout(StringIO()) as stdout:
+                self.assertEqual(turns.main(args), 0)
+            observe.assert_called_once_with(engine, mesh, "original", "output")
+            self.assertIn("open eyes falsely closed 1 of 1 paired open eyes [1476]", stdout.getvalue())
+            engine._mesh = mesh
+            observe.return_value = (0.1, None)
+            with redirect_stdout(StringIO()) as stdout:
+                self.assertEqual(turns.main(args), 1)
+            self.assertIn("mean absolute error None", stdout.getvalue())
+            self.assertIn("closed eyes matched 0 of 1", stdout.getvalue())
+            self.assertIn("unmeasurable profiles 1 [1476]", stdout.getvalue())

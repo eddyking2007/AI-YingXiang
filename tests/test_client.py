@@ -355,7 +355,9 @@ class DesktopTests(TestCase):
 
         def read():
             time.sleep(0.004)
-            return True, np.full((480, 640, 3), 255, np.uint8)
+            frame = np.full((480, 640, 3), 255, np.uint8)
+            frame[1, 1, 0] = cap.read.call_count % 256
+            return True, frame
 
         cap.read.side_effect = read
         model = Mock(provider="CPU", status="No face")
@@ -382,7 +384,9 @@ class DesktopTests(TestCase):
             self.assertTrue(np.array_equal(v.last, marked(frame, v.size)))
             self.assertTrue(all(np.array_equal(c.args[0], v.waiting) for c in sink.send.call_args_list))
             v.hold.clear()
-            until(lambda: np.array_equal(sink.send.call_args.args[0], v.last))
+            expected = marked(frame, v.size)
+            until(lambda: np.array_equal(sink.send.call_args.args[0], expected))
+            self.assertTrue(np.array_equal(v.last, expected))
         finally:
             v.stop()
             v.wait(3000)

@@ -91,6 +91,58 @@ class SetupTests(TestCase):
             self.assertIsNone(self.studio.video.spec)
             self.assertFalse(self.studio.video.sharing.is_set())
 
+    def test_local_preview_from_combined_mode_prepares_only_face(self):
+        d = self.make()
+        self.assertEqual(d.mode.currentIndex(), BOTH)
+        self.assertTrue(d.try_face.isVisible())
+        self.assertIn("同意换脸条款", d.try_face.text())
+        self.assertGreaterEqual(d.try_face.width(), d.try_face.sizeHint().width())
+        with (patch("studio.setup.models.prepare") as download,
+              patch.object(d.sound, "activate") as voice,
+              patch("studio.setup.drivers.fetch") as driver):
+            d.try_face.click()
+            until(lambda: not d.job and not d.isVisible())
+            download.assert_called_once()
+            driver.assert_not_called()
+            voice.assert_not_called()
+        self.assertEqual(d.result(), Setup.LOCAL_PREVIEW)
+        self.assertTrue(d.prefs.value(TERMS_KEY, False, type=bool))
+        self.assertFalse(d.prefs.contains(VOICE_KEY))
+        self.assertFalse(d.prefs.contains(RESUME_KEY))
+        self.assertIsNone(self.studio.video)
+        self.assertEqual(self.studio.mode, BOTH)
+
+    def test_preview_requires_visible_terms_and_never_downloads_cached_model(self):
+        d = self.make()
+        d.receive("face", "cached", "")
+        d.refresh()
+        with patch.object(d, "run_tasks") as run:
+            d.terms.hide()
+            d.try_face.click()
+            self.assertTrue(d.isVisible())
+            self.assertFalse(d.prefs.contains(TERMS_KEY))
+            d.try_face.click()
+            self.assertEqual(d.result(), Setup.LOCAL_PREVIEW)
+            run.assert_not_called()
+
+    def test_preview_error_retry_stays_face_only_and_voice_mode_hides_shortcut(self):
+        d = self.make()
+        switch_mode(d, VOICE)
+        self.assertFalse(d.try_face.isVisible())
+        switch_mode(d, FACE)
+        with (patch("studio.setup.models.prepare", side_effect=[OSError("离线"), None]) as download,
+              patch("studio.setup.drivers.fetch") as driver):
+            d.try_face.click()
+            until(lambda: not d.job)
+            self.assertTrue(d.isVisible())
+            self.assertEqual(d.selected(), {"face"})
+            self.assertIn("离线", d.note.text())
+            d.start.click()
+            until(lambda: not d.job)
+            self.assertEqual(d.result(), Setup.LOCAL_PREVIEW)
+            self.assertEqual(download.call_count, 2)
+            driver.assert_not_called()
+
     def test_decline_starts_no_tasks(self):
         d = self.make(obs=True, cable=True)
         self.assertFalse(d.boxes["obs"].isChecked())
