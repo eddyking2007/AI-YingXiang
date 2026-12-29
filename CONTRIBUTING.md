@@ -24,6 +24,17 @@ python -m tools.check_turns /path/to/head-pose-face-detection-female.mp4 --start
 
 第二条使用完整链路，第三条仅关闭侧脸复核，仍使用同版本的防抖和合成。加 `--mirror` 可复查镜像，加 `--fps 8` 以每秒 8 帧的时钟模拟遮挡逻辑。模拟时钟与模型实际速度分开。程序不连接摄像头、不写入画面。输出的 `+` 为新画面，`=` 为停留，`?` 为重新确认，`-` 为遮挡。检测结果和人眼观感需分别验收。
 
+### 复测眨眼和嘴型
+
+两端安装包都包含约 4.9 MB 的 Face Mesh V2。源码版可提前运行 `python -m studio.mesh_model` 缓存。运行前按上一节准备模型，以下命令不打开摄像头，不保存人脸或视频。
+
+```sh
+python -m tools.check_turns /path/to/head-pose-face-detection-female.mp4 --start 811 --count 9 --measure-expression --without-expression
+python -m tools.check_turns /path/to/head-pose-face-detection-female.mp4 --start 811 --count 9 --measure-expression
+```
+
+两次使用同一张参考照。第一条关闭校正，第二条开启。程序在最终输出上重测眼睛和嘴部的开合比例，报告可测帧数、平均绝对误差和闭眼命中。复用运行时模型会有测量偏差。该命令适合快速排查，不能直接复现使用另一套裁剪、全画面测量和参考照的[对照报告](docs/expression-0.5.3.md)。另请人工逐帧检查眼尾、牙齿和嘴角。
+
 ## 构建与反馈
 
 在 Apple 芯片 Mac 上，使用 Python 3.11 安装项目依赖和 PyInstaller 6.22.3 后运行 `python tools/build_macos.py`，生成本地签名的应用和用户级 PKG，未经过 Apple 公证。可用 `installer -dominfo -pkg dist/*-macOS-arm64.pkg` 确认安装范围为当前用户。

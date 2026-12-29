@@ -52,6 +52,24 @@ class VoiceTests(unittest.TestCase):
         self.assertIn("offline", _snapshot(data)["error"])
         self.assertEqual(_snapshot(data)["state"], "error")
 
+    def test_cancel_shared_download_preserves_ready_or_active_service(self):
+        self.voice._proc = Mock()
+        self.voice._proc.poll.return_value = None
+        self.voice._online = True
+        proc = self.voice._proc
+        for state, ready in (("running", False), ("loading", False), ("starting", False), ("stopped", True)):
+            with self.subTest(state=state), patch.object(
+                self.voice, "status", return_value={"ready": ready, "state": state}
+            ):
+                self.assertFalse(self.voice.cancel_preparation())
+                proc.stdin.close.assert_not_called()
+        with patch.object(self.voice, "status", return_value={"ready": False, "state": "stopped"}):
+            self.assertTrue(self.voice.cancel_preparation())
+        proc.stdin.close.assert_called_once()
+        proc.wait.assert_called_once()
+        self.assertFalse(self.voice._closed)
+        self.assertIsNone(self.voice._proc)
+
     def test_route_explicitly_disables_passthrough(self):
         devices = [
             {"id": "a", "input": "48k", "name": "mic", "default_input": True},

@@ -1,5 +1,6 @@
 """Synthetic BGR fixtures only. No physical camera or network needed."""
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -122,6 +123,59 @@ class SwapTests(unittest.TestCase):
             m = cv2.moments(frame[:, :, 0])
             return [m["m10"] / m["m00"], m["m01"] / m["m00"]]
         np.testing.assert_allclose(centre(low), centre(high), atol=0.1)
+
+    def test_optional_expression_failure_keeps_only_the_synthesized_face(self):
+        self.engine._swapper.run.return_value = [np.full((1, 3, 128, 128), 0.62, np.float32)]
+        baseline = self.engine.process(self.img)
+        self.assertFalse(np.array_equal(baseline, self.img))
+        for pool in (None, ThreadPoolExecutor(2)):
+            with self.subTest(pool=pool):
+                self.engine.reset_tracking()
+                self.engine._workers = pool
+                self.engine._mesh = Mock()
+                self.engine._mesh.run.side_effect = RuntimeError("optional measurement failed")
+                with self.assertLogs("studio.swap", level="WARNING"):
+                    output = self.engine.process(self.img)
+                self.assertIsNone(self.engine._mesh)
+                self.assertIsNone(self.engine._registration.residual)
+                np.testing.assert_array_equal(output, baseline)
+                if pool is not None:
+                    pool.shutdown()
+
+    @patch("studio.swap.expression.retarget")
+    @patch("studio.swap.expression.measure")
+    def test_expression_state_expires_on_miss_pause_and_source_change(self, measure, render):
+        self.engine._mesh = Mock()
+        self.engine._swapper.run.return_value = [np.full((1, 3, 128, 128), 0.62, np.float32)]
+        offset = (np.full((5, 2), 0.3, np.float32), 0.8)
+        measure.return_value = np.zeros((478, 2), np.float32)
+        render.side_effect = lambda face, *args: (face, offset)
+        for history in (None, offset):
+            self.assertIsNotNone(self.engine.process(self.img))
+            self.assertIs(render.call_args.args[-1], history)
+        self.engine._registration.stamp -= 1
+        self.assertIsNotNone(self.engine.process(self.img))
+        self.assertIsNone(render.call_args.args[-1])
+        self.engine._locate.side_effect = ValueError("多张人脸")
+        self.assertIsNone(self.engine.process(self.img))
+        self.assertIsNone(self.engine._registration)
+        self.assertEqual(measure.call_count, 6)
+        self.engine._locate.side_effect = None
+        self.assertIsNotNone(self.engine.process(self.img))
+        self.assertIsNone(render.call_args.args[-1])
+        self.engine._locate.side_effect = ValueError("无法识别照片")
+        with self.assertRaises(ValueError):
+            self.engine.set_source(self.img)
+        self.assertIsNone(self.engine._registration)
+        self.assertIsNone(self.engine.process(self.img))
+
+    def test_measurement_cannot_override_invalid_swap(self):
+        self.engine._mesh = Mock()
+        self.engine._swapper.run.return_value = [np.full((1, 3, 128, 128), np.nan)]
+        with patch("studio.swap.expression.retarget") as render:
+            self.assertIsNone(self.engine.process(self.img))
+            self.assertIsNone(self.engine._registration)
+            render.assert_not_called()
 
     def test_failures_never_pass_an_original_frame(self):
         self.engine._swapper.run.side_effect = [

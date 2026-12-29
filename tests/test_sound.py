@@ -63,6 +63,29 @@ class SoundTests(TestCase):
         self.sound.close()
         app.processEvents()
 
+    def test_cancel_pending_shared_preparation_then_explicit_retry(self):
+        s = self.sound
+        status = self.engine.status.return_value
+        status.update(ready=False, total=190, message="正在下载")
+        self.engine.prepare.return_value = status
+        s.cancel_preparation()
+        self.engine.cancel_preparation.assert_not_called()
+        s.activate()
+        s.cancel_preparation()
+        wait_for(lambda: not s.pending)
+        self.engine.cancel_preparation.assert_called_once()
+        self.assertEqual(self.engine.prepare.call_count, 1)
+        self.assertFalse(s.refresh_devices())
+        self.assertIn("已停止准备", s.route_problem())
+        self.assertEqual(s.refresh.text(), "重新检测")
+        status.update(ready=True, message="ready")
+        s.refresh.click()
+        wait_for(lambda: not s.pending and s.ready)
+        self.assertEqual(self.engine.prepare.call_count, 2)
+        self.engine.start.assert_not_called()
+        s.cancel_preparation()
+        self.engine.cancel_preparation.assert_called_once()
+
     def test_load_list_is_explicit_and_recovers_without_starting_stream(self):
         s = self.sound
         self.assertIn(s.load.text(), s.notice.text())

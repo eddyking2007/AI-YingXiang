@@ -55,6 +55,14 @@ class AudioWorker(QThread):
                     continue
                 try:
                     imported = None
+                    if name == "cancel_preparation":
+                        # Never prepare or retry a failed daemon to cancel it.
+                        if self.engine.cancel_preparation():
+                            ready = scan_only = False
+                            downloading = None
+                            last_rev = -1
+                            self.status.emit(self.engine.status())
+                        continue
                     if name == "devices" and not ready:
                         self.engine.prepare(cached_only=True)
                         ready = scan_only = True
@@ -135,6 +143,7 @@ class Sound(QWidget):
         self._missing_devices = {}
         self._unselected = set()
         self._progress = ""
+        self._paused = False
         l = QVBoxLayout(self)
         l.setContentsMargins(0, 0, 0, 0)
         l.setSpacing(8)
@@ -214,19 +223,25 @@ class Sound(QWidget):
     def reload(self):
         if self.pending or self.wanted_sample or self.state in ("running", "loading", "starting"):
             return
+        self._paused = False
         self.action("refresh")
+
+    def cancel_preparation(self):
+        if (self.activated and not self.ready and self.pending in ("", "refresh")
+                and self.state in ("stopped", "error") and not self.wanted_sample):
+            self.action("cancel_preparation")
 
     def refresh_devices(self) -> bool:
         """Rescan on foreground/manual refresh, without starting media or a download."""
         if self.pending or self.wanted_sample or self.state in ("running", "loading", "starting"):
             return False
-        if not self.activated and not can_scan_offline(self.root):
+        if self._paused or (not self.activated and not can_scan_offline(self.root)):
             return False
         self.action("devices")
         return True
 
     def _refresh_clicked(self):
-        if self.fail_note or self.state == "error":
+        if self._paused or self.fail_note or self.state == "error":
             self.reload()
         else:
             self.refresh_devices()
@@ -309,7 +324,10 @@ class Sound(QWidget):
                 "stop": "正在停止变声…",
                 "download_sample": "正在下载音色…",
                 "cancel_sample": "正在取消下载…",
+                "cancel_preparation": "正在停止准备语音组件…",
             }.get(self.pending, "正在更新声音设置…")
+        if self._paused:
+            return "已停止准备语音组件。点「重新检测」可继续。"
         if self.fail_note or self.state == "error":
             return "变声遇到问题。请点「重新检测」，再检查音色和设备。"
         if not self.ready:
@@ -379,7 +397,7 @@ class Sound(QWidget):
             ctrl.setEnabled(edit and self.activated and not self.wanted_sample)
         self.importer.setEnabled(edit and not self.wanted_sample)
         self.refresh.setEnabled(edit and not self.wanted_sample)
-        if self.fail_note or self.state == "error":
+        if self._paused or self.fail_note or self.state == "error":
             self.refresh.setText("重新检测")
         else:
             self.refresh.setText("刷新设备")
@@ -486,11 +504,15 @@ class Sound(QWidget):
     def done(self, name):
         if self.pending == name:
             self.pending = ""
+            if name == "cancel_preparation":
+                self._paused = not self.ready and not self.fail_note and self.state == "stopped"
         self.reflect()
 
     def update_status(self, info):
         prior = self.state
         self.ready = info["ready"]
+        if self.ready:
+            self._paused = False
         self.state = info["state"]
         self._progress = info["message"] if not self.ready else ""
         if self.state == "error" and prior != "error":

@@ -14,7 +14,7 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from studio import profile_model, superres, vcclient
+from studio import mesh_model, profile_model, superres, vcclient
 from tools.build_windows_installer import TARGET, WORK
 from tools.windows_runtime import resolve
 
@@ -70,16 +70,18 @@ def verify_payload(app: Path, runtime: Path):
             check_pe(file)
     model = app / "assets" / superres.NAME
     check(superres.valid(model), "安装包中的 Real-ESRGAN 模型缺失或校验失败。")
-    profile_model.verify_bundle(app / "assets")
-    profile = app / "assets" / profile_model.NAME
+    verified_models = {model}
+    for detector in (profile_model, mesh_model):
+        detector.verify_bundle(app / "assets")
+        verified_models.add(app / "assets" / detector.NAME)
     vcclient.verify_bundle(app / "assets", "windows-x86_64")
     check_pe(app / "assets/vcclient/vcclient-server.exe")
-    print("核对通过。内置 YuNet 模型及许可、VCClient x64 服务和两份许可声明。")
+    print("核对通过。内置 YuNet 和 Face Mesh 模型及许可、VCClient x64 服务和两份许可声明。")
     for file in app.rglob("*"):
-        if file == model or file == profile:
+        if file in verified_models:
             continue
         if file.name not in ("distutils-precedence.pth", "cacert.pem"):
-            check(file.suffix.lower() not in (".pt", ".pth", ".onnx", ".sys", ".inf", ".pem",
+            check(file.suffix.lower() not in (".pt", ".pth", ".onnx", ".pack", ".sys", ".inf", ".pem",
                                               ".wav", ".log", ".so", ".dylib"), f"意外文件。{file.name}")
 
     # Compare the expanded distributions with the actual offline wheels.

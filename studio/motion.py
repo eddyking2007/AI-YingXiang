@@ -84,14 +84,18 @@ class Registration:
     anchors: np.ndarray
     shape: tuple
     stamp: float
+    residual: tuple[np.ndarray, float] | None = None
 
     @classmethod
     def remember(cls, crop, points, matrix, shape):
         anchors = points @ matrix[:, :2].T + matrix[:, 2]
         return cls(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), anchors, shape, time.monotonic())
 
+    def current(self, shape):
+        return shape == self.shape and time.monotonic() - self.stamp <= 0.45
+
     def refine(self, crop, points, matrix, shape):
-        if shape != self.shape or time.monotonic() - self.stamp > 0.45:
+        if not self.current(shape):
             return None
         anchors = points @ matrix[:, :2].T + matrix[:, 2]
         change = np.max(np.linalg.norm(anchors - self.anchors, axis=1))

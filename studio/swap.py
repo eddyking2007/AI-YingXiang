@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 
@@ -22,6 +22,7 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 
+from . import expression, mesh_model
 from .motion import Registration, side_view
 from .occlusion import draw_foreground, foreground
 from .profile import ProfileCheck
@@ -511,6 +512,13 @@ class SwapEngine:
         self._detector = self._photo_detector
         self._live_side = _LIVE_CPU
         self._workers = None
+        self._mesh = None
+        mesh = mesh_model.model_path()
+        if mesh is not None:
+            try:
+                self._mesh = _session(mesh, "CPU")
+            except Exception:
+                _LOG.warning("表情校正不可用，继续使用基础融合", exc_info=True)
         self._profile = None
         path = profile_path()
         if path is not None:
@@ -685,6 +693,18 @@ class SwapEngine:
         crop, matrix = _align(frame, fused, 128)
         return fused, crop, matrix
 
+    def _measure_expression(self, crop):
+        # The two independent CPU measurements may overlap the accelerator
+        # on this frame only. No future is reused for a later camera frame.
+        if getattr(self, "_workers", None) is not None:
+            return self._workers.submit(expression.measure, self._mesh, crop)
+        done = Future()
+        try:
+            done.set_result(expression.measure(self._mesh, crop))
+        except Exception as exc:
+            done.set_exception(exc)
+        return done
+
     def process(self, frame_bgr: np.ndarray) -> np.ndarray | None:
         """Always detect the current frame. A missed detection clears all history."""
         previous = getattr(self, "_registration", None)
@@ -702,6 +722,10 @@ class SwapEngine:
                     crop = _sample(frame_bgr, matrix, 128)
             obstruction = foreground(crop, _soft_alpha())
             anchors = points @ matrix[:, :2].T + matrix[:, 2]
+            live = generated = residual = None
+            if (getattr(self, "_mesh", None) is not None and obstruction is None
+                    and expression.visibility(anchors)):
+                live = self._measure_expression(crop)
             data = cv2.dnn.blobFromImage(crop, 1 / 255, swapRB=True)
             inputs = {
                 self._image.name: data.astype(_input_type(self._image), copy=False),
@@ -716,6 +740,8 @@ class SwapEngine:
                 raise ValueError("人脸未成功替换，已暂停输出")
             face, mask = _match_light(face, crop)
             face = _balance_lower_face(face)
+            if live is not None:
+                generated = self._measure_expression(face)
             if self.enhancing:
                 try:
                     face = _restore(self._restorer, face)
@@ -725,6 +751,17 @@ class SwapEngine:
             if not self.enhancing:
                 face = _detail(face)
             face = _correct_corners(face, anchors[3:])
+            if generated is not None:
+                try:
+                    landmarks = live.result()
+                    tone = expression.oral_profile(crop, landmarks)
+                    history = previous.residual if previous and previous.current(frame_bgr.shape) else None
+                    face, residual = expression.retarget(
+                        face, landmarks, generated.result(), anchors, tone, history
+                    )
+                except Exception:
+                    _LOG.warning("表情校正已停用，继续使用基础融合", exc_info=True)
+                    self._mesh = None
             face = _profile_lip(face, crop, anchors)
             face = _profile_edge(face, crop, anchors)
             if obstruction is not None:
@@ -732,6 +769,7 @@ class SwapEngine:
             result = _composite(frame_bgr, face, matrix, mask)
             if obstruction is None:
                 self._registration = Registration.remember(crop, points, matrix, frame_bgr.shape)
+                self._registration.residual = residual
         except ValueError as error:
             self.tracking_miss = isinstance(error, DetectionMiss)
             self.status = str(error)

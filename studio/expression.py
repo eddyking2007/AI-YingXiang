@@ -1,0 +1,272 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Measure this frame twice. Only generated pixels can enter the retargeter."""
+
+from functools import lru_cache
+
+import cv2
+import numpy as np
+
+from .profile_render import _smoothstep as ease
+
+
+# Face Mesh V2. Curves run from screen left to screen right in the local
+# coordinate system of each feature. Aperture uses three perpendicular gaps.
+_CURVES = (
+    ([33, 246, 161, 160, 159, 158, 157, 173, 133], [33, 7, 163, 144, 145, 153, 154, 155, 133]),
+    ([362, 398, 384, 385, 386, 387, 388, 466, 263], [362, 382, 381, 380, 374, 373, 390, 249, 263]),
+    ([78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308], [78, 95, 88, 178, 87, 14, 317, 402, 318, 324, 308]),
+)
+_ENDS = np.array([[33, 133], [362, 263], [61, 291]])
+_TOP = np.array([[160, 159, 158], [385, 386, 387], [82, 13, 312]])
+_BOTTOM = np.array([[144, 145, 153], [380, 374, 373], [87, 14, 317]])
+
+
+def visibility(anchors):
+    """Fade out before a hidden eye can be mistaken for a blink."""
+    span = anchors[1, 0] - anchors[0, 0]
+    shift = abs(anchors[2, 0] - anchors[:2, 0].mean())
+    return float(ease((span - 24) / 7) * ease((16 - shift) / 6))
+
+
+def measure(net, crop):
+    """Return geometry in aligned 128-space. No additional camera access."""
+    rgb = cv2.cvtColor(cv2.resize(crop, (256, 256)), cv2.COLOR_BGR2RGB)
+    blob = rgb.astype(np.float32) * (1 / 255)
+    points, score = net.run(["Identity", "Identity_1"], {"input_12": blob[None]})
+    if not np.isfinite(score.item()) or score.item() < 6:
+        return None
+    if points.shape != (1, 1, 1, 1434) or not np.isfinite(points).all():
+        return None
+    return points.reshape(478, 3)[:, :2] * 0.5 - 0.5
+
+
+def _geometry(points, anchors):
+    if points.shape != (478, 2) or not np.isfinite(points).all():
+        return None
+    ends = points[_ENDS]
+    centers = np.vstack((ends[:2].mean(axis=1), points[[1, 61, 291]]))
+    if np.max(np.linalg.norm(centers - anchors, axis=1)) > 9:
+        return None
+    spans = ends[:, 1] - ends[:, 0]
+    width = np.linalg.norm(spans, axis=1)
+    if (np.any(width < [8, 8, 15]) or np.any(width > [24, 24, 46])
+            or np.any(spans[:, 0] < width * 0.86)):
+        return None
+    normal = np.column_stack((-spans[:, 1], spans[:, 0]))
+    middle = (points[_TOP] + points[_BOTTOM]) * 0.5
+    deviation = np.linalg.norm(middle - ends.mean(axis=1)[:, None], axis=-1)
+    if np.any(deviation > width[:, None] * 0.60):
+        return None
+    gaps = (points[_BOTTOM] - points[_TOP]).mean(axis=1)
+    return (normal * gaps).sum(axis=1) / width**2, centers
+
+
+def oral_profile(crop, live):
+    # Two averaged light measurements, no pixels passed to the renderer.
+    if live is None or live.shape != (478, 2):
+        return (1.0, 1.0)
+    selected = live[[13, 14, 78, 308]]
+    if not np.isfinite(selected).all() or np.any(selected < 1) or np.any(selected > 126):
+        return (1.0, 1.0)
+    top, bottom = live[13], live[14]
+    width = live[308] - live[78]
+    columns = np.linspace(-0.21, 0.21, 13, dtype=np.float32)
+    rows = np.array([0.18, 0.32, 0.63, 0.75], np.float32)
+    grid = top + (bottom - top) * rows[:, None, None] + width * columns[None, :, None]
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    light = max(cv2.mean(gray[65:75, 36:92])[0], 45)
+    bands = cv2.remap(gray, grid.astype(np.float32, copy=False), None, cv2.INTER_LINEAR).reshape(2, -1).mean(axis=1)
+    return tuple(map(float, bands / light))
+
+
+def _ratio(live, generated, mouth, weight, tone):
+    if not (-0.05 <= live <= 0.65 and 0.005 < generated <= 0.65):
+        return 1.0
+    if mouth:
+        # Leave matched lips alone. Do not try to invent a cavity in a
+        # fully sealed mouth or turn a speech transition into a hard cut.
+        gain = ease((abs(live - generated) - 0.012) / 0.05)
+        change = np.clip(live - generated, -0.13, 0.14) * gain
+        # A near-uniform, lightly parted lip can be measured too wide.
+        shadow = ease((0.74 - min(tone)) / 0.28)
+        reliable = max(shadow, ease((live - 0.15) / 0.09))
+        change *= 0.36 + 0.64 * reliable if change > 0 else 1
+        ratio = np.clip(1 + change * 1.14 / generated, 0.32, 1.45 + 2.7 * reliable)
+    else:
+        # Eye shape belongs to the reference. Only restore lost closure.
+        gain = ease((0.33 - live) / 0.14) * ease((generated - live - 0.017) / 0.056)
+        ratio = np.clip(1 + (live - generated - 0.053) * gain / generated, 0.008, 1)
+    return float(1 + weight * (ratio - 1))
+
+
+@lru_cache(maxsize=4)
+def _grid(h, w, scale):
+    y, x = np.indices((h * scale, w * scale), dtype=np.float32)
+    return (x + 0.5) / scale - 0.5, (y + 0.5) / scale - 0.5
+
+
+def _lip_light(patch, fraction, pos, upper, lower, scale, weight, tone):
+    """Soften short dark creases and narrow gaps bracketed by tooth highlights."""
+    edge = np.minimum(fraction, 1 - fraction)
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    highlight = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, np.ones((1, 4 * scale + 1), np.uint8))
+    support = ease((highlight - 100) / 58) * ease((lower - upper - 2) / 3)
+    support *= ease((pos - upper) / 1.8) * ease((lower - pos) / 1.5) * ease((edge - 0.04) / 0.15)
+    lift = np.clip(highlight - gray, 0, 100) * 0.55 * support
+    corners = ease((0.30 - np.abs(edge)) / 0.19) * ease((5.2 - np.abs(pos)) / 3.5)
+    local = cv2.blur(gray, (10 * scale + 1, 8 * scale + 1))
+    delta = np.clip(local - gray - 6, 0, 40) * corners * 0.48
+    inc = delta + lift
+    adjustment = np.dstack((inc, inc - 0.10 * delta, inc + 0.22 * delta))
+    # Do not stretch a narrow row of upper teeth into the shadow below.
+    gap = lower - upper
+    middle = ease((pos - upper) / 1.15) * ease((lower - pos) / 1.15)
+    inside = middle * ease((edge - 0.015) / 0.15) * ease((gap - 0.7) / 1.8)
+    tooth = float(ease((tone[0] - 0.25) / 0.55))
+    depth = float(ease((0.83 - tone[1]) / 0.48))
+    row = (pos - upper) / np.maximum(gap, 0.1)
+    start = 0.25 * tooth + 0.36 * float(ease((tone[1] - 0.36) / 0.25))
+    cavity = ease((row - start) / 0.25) * depth
+    deficit = np.clip(gray + lift - 40, 0, 115)
+    shade = inside * cavity * deficit * 0.90
+    adjustment -= shade[:, :, None]
+    # A shadow over enamel needs to lose the blue/green tooth tint too.
+    neutral = patch.astype(np.float32) - gray[:, :, None]
+    tint = np.array([-1, -6, 12], np.float32)
+    adjustment += (tint - neutral) * (inside * cavity * ease((gray - 47) / 28))[:, :, None]
+    # Keep teeth warm even when sharpening produced a green colour cast.
+    b, g, r = cv2.split(patch.astype(np.float32))
+    green = np.clip(g - (b + r) * 0.5, 0, 12) * inside * ease((gray - 61) / 40)
+    adjustment[:, :, 1] -= green * 0.8
+    adjustment[:, :, 2] += green
+    return cv2.add(patch, adjustment * weight, dtype=cv2.CV_8U)
+
+
+def _lid(patch, ratio, gap, distance, scale):
+    # Antialias the compressed iris, keep a soft eyelash shadow that
+    # tapers towards both ends of the lid and follows its curvature.
+    strength = ease((0.48 - ratio) / 0.43) * ease(gap / 3.8)
+    blur = cv2.GaussianBlur(patch, (0, 0), 0.68 * scale)
+    weight = strength * ease((2.2 - np.abs(distance)) / 1.35)
+    gray = cv2.cvtColor(blur, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    shadow = np.clip((gray - 45) * 0.32, 0, 32) * np.exp(-(distance / 1.1) ** 2)
+    change = cv2.subtract(blur, patch, dtype=cv2.CV_32F) - shadow[:, :, None]
+    return cv2.add(patch, weight[:, :, None] * change, dtype=cv2.CV_8U)
+
+
+def _reshape(result, points, index, ratio, weight, tone):
+    mouth = index == 2
+    top, bottom = _CURVES[index]
+    curve = points[top + bottom]
+    start, end = curve[0], curve[len(top) - 1]
+    width = np.linalg.norm(end - start)
+    if width < (13 if mouth else 8):
+        return
+    right = (end - start) / width
+    down = np.array([-right[1], right[0]], np.float32)
+    u, v = (curve - start) @ right, (curve - start) @ down
+    n = len(top)
+    if (np.any(np.diff(u[:n]) <= 0) or np.any(np.diff(u[n:]) <= 0)
+            or np.max(np.abs(v)) > 0.55 * width):
+        return
+    h, w = (48, 66) if mouth else (32, 36)
+    x0, y0 = map(round, (start + end) / 2 - [w / 2, h / 2])
+    if not (0 <= x0 <= 128 - w and 0 <= y0 <= 128 - h):
+        return
+    scale = len(result) // 128
+    patch = result[y0 * scale:(y0 + h) * scale, x0 * scale:(x0 + w) * scale]
+    x, y = _grid(h, w, scale)
+    dx, dy = x + (x0 - start[0]), y + (y0 - start[1])
+    across = dx * right[0] + dy * right[1]
+    pos = dx * down[0] + dy * down[1]
+    upper = np.interp(across, u[:n], v[:n]).astype(np.float32)
+    lower = np.interp(across, u[n:], v[n:]).astype(np.float32)
+    gap = np.maximum(lower - upper, 0)
+    if mouth:
+        patch[:] = _lip_light(patch, across / width, pos, upper, lower, scale, weight, tone)
+    if abs(ratio - 1) < 0.005:
+        return
+    # Piecewise inverse map. The upper eyelid does most of the moving.
+    # Displacement is zero at the corners and falls off into nearby skin.
+    center = upper + gap * (0.42 if mouth else 0.87)
+    top_new = center + (upper - center) * ratio
+    bottom_new = center + (lower - center) * ratio
+    above = (upper - top_new) * ease(1 - (top_new - pos) / (width * (0.31 if mouth else 0.68)))
+    below = (lower - bottom_new) * ease(1 - (pos - bottom_new) / (width * (0.35 if mouth else 0.48)))
+    step = np.where(pos < top_new, above,
+                    np.where(pos > bottom_new, below, (pos - center) * (1 / ratio - 1)))
+    step *= ease(np.minimum(y + 0.5, h - 0.5 - y) / 3)
+    step *= ease(np.minimum(x + 0.5, w - 0.5 - x) / 3)
+    tx = (x + down[0] * step + 0.5) * scale - 0.5
+    ty = (y + down[1] * step + 0.5) * scale - 0.5
+    patch[:] = cv2.remap(patch, tx, ty, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    if mouth and ratio > 1.25:
+        # A very small original gap can contain too little contrast
+        # once enlarged. Keep the visible seam confined to the opening.
+        depth = float(ease((0.67 - min(tone)) / 0.22) * ease((ratio - 1.25) / 1.4))
+        inside = ease((pos - top_new) / 1.5) * ease((bottom_new - pos) / 1.5)
+        gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        shade = np.clip(gray - 42, 0, 28) * inside * depth * 0.55
+        patch[:] = cv2.subtract(patch, cv2.cvtColor(shade, cv2.COLOR_GRAY2BGR), dtype=cv2.CV_8U)
+    if not mouth and ratio < 0.48:
+        tip = ease((0.48 - ratio) / 0.43) * ease((0.24 - abs(across / width - (0 if index == 0 else 1))) / 0.18)
+        tip *= ease((4.2 - abs(pos)) / 2.9)
+        soft = cv2.GaussianBlur(patch, (0, 0), 1.75 * scale)
+        delta = cv2.subtract(soft, patch, dtype=cv2.CV_32F)
+        patch[:] = cv2.add(patch, delta * (0.75 * tip)[:, :, None], dtype=cv2.CV_8U)
+        patch[:] = _lid(patch, ratio, gap, pos - top_new, scale)
+
+
+@lru_cache(maxsize=2)
+def _field(scale):
+    # Five smooth, overlapping regions of influence in canonical space.
+    # Pin the outer skin to zero displacement to keep the matte stationary.
+    y, x = np.indices((80, 80), np.float32)
+    edge = np.maximum(abs(x - 39.5), abs(y - 39.5))
+    mask = ease((38 - edge) / 13)
+    centers = np.array([[46, 52], [82, 52], [64, 72], [50, 92], [78, 92]], np.float32)
+    dist = (x[:, :, None] + 24 - centers[:, 0])**2 + (y[:, :, None] + 32 - centers[:, 1])**2
+    weights = np.exp(-dist / 225)
+    weights *= mask[:, :, None] / weights.sum(axis=2, keepdims=True)
+    v, u = np.indices((80 * scale, 80 * scale), np.float32)
+    return np.dstack((u, v)), weights.reshape(-1, 5)
+
+
+def _stabilize(result, delta, weight, previous):
+    # Filter only synthesis error, never screen coordinates or the eye
+    # and lip gaps. At most 0.7 aligned pixels of correction per feature.
+    if previous is None:
+        return delta, weight
+    old, confidence = previous
+    residual = old - delta
+    length = np.linalg.norm(residual, axis=1, keepdims=True)
+    # Small independent fluctuations in the two measurements are common
+    # even for a rigid translation. Do not turn that noise into motion.
+    strength = float(ease((length.max() - 0.16) / 0.26))
+    offset = residual * np.minimum(1, 1.4 / np.maximum(0.001, length)) * (0.5 * min(weight, confidence))
+    offset *= strength
+    if np.max(abs(offset)) < 0.045:
+        return delta, weight
+    scale = len(result) // 128
+    base, weights = _field(scale)
+    shift = (weights @ offset.astype(np.float32)).reshape(80, 80, 2)
+    if scale > 1:
+        shift = cv2.resize(shift, None, fx=scale, fy=scale)
+    box = result[32 * scale:112 * scale, 24 * scale:104 * scale]
+    box[:] = cv2.remap(box, base - shift * scale, None, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+    return delta + offset, weight
+
+
+def retarget(face, live, generated, anchors, tone, previous=None):
+    weight = visibility(anchors)
+    if not weight or live is None or generated is None:
+        return face, None
+    source, target = _geometry(live, anchors), _geometry(generated, anchors)
+    if source is None or target is None:
+        return face, None
+    result = face.copy()
+    for index, (a, b) in enumerate(zip(source[0], target[0])):
+        ratio = _ratio(a, b, index == 2, weight, tone)
+        if index == 2 or ratio < 0.995:
+            _reshape(result, generated, index, ratio, weight, tone)
+    return result, _stabilize(result, target[1] - source[1], weight, previous)

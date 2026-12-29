@@ -10,6 +10,7 @@ import cv2
 import numpy as np
 
 from studio.models import FILES, verify
+from studio import expression
 from studio.swap import SwapEngine
 from studio.video import FrameGuard, fit, marked, read_image
 from tools.self_check import _portrait
@@ -24,7 +25,30 @@ def summarize(states):
                 confirming=counts["confirm"], longest_gap=max(runs, default=0), switches=changes)
 
 
-def replay(engine, clip, start, count, fps, mirror):
+def apertures(engine, mesh, original, output):
+    """Measure final rendered pixels, excluding held, obstructed or unmeasurable frames."""
+    if engine._registration is None:
+        return None
+    from studio.swap import _sample
+
+    try:
+        points, crop, matrix = engine._live_alignment(original)
+    except ValueError:
+        return None
+    anchors = points @ matrix[:, :2].T + matrix[:, 2]
+    if not expression.visibility(anchors):
+        return None
+    values = []
+    for sample in (crop, _sample(output, matrix, 128)):
+        points = expression.measure(mesh, sample)
+        data = expression._geometry(points, anchors) if points is not None else None
+        if data is None:
+            return None
+        values.extend((float(data[0][:2].mean()), float(data[0][2])))
+    return values
+
+
+def replay(engine, clip, start, count, fps, mirror, *, observe=None):
     camera = cv2.VideoCapture(str(clip))
     waiting = object()
     guard = FrameGuard(waiting)
@@ -54,6 +78,8 @@ def replay(engine, clip, start, count, fps, mirror):
                 states.append("cover" if output is None else "confirm")
             else:
                 states.append("new" if output is shown else "hold")
+            if observe is not None and states[-1] == "new":
+                observe(frame, result)
     finally:
         camera.release()
     return states, failures, np.percentile(times, [50, 95]).round(2).tolist()
@@ -70,22 +96,46 @@ def main():
     parser.add_argument("--mirror", action="store_true")
     parser.add_argument("--cpu", action="store_true")
     parser.add_argument("--primary-only", action="store_true")
+    parser.add_argument("--without-expression", action="store_true", help="render without expression correction")
+    parser.add_argument("--measure-expression", action="store_true", help="report paired eye/lip aperture errors")
     args = parser.parse_args()
     if not args.clip.is_file() or args.start < 0 or args.count < 1 or not 0 < args.fps <= 240:
         parser.error("需要本地视频、非负起始帧、正帧数和 0 到 240 之间的模拟帧率")
     if not all(verify(args.models / Path(k).name, *v) for k, v in FILES.items()):
         parser.error("请先在软件中准备并校验模型")
     engine = SwapEngine(args.models, provider="CPU" if args.cpu else "auto", enhance=True)
+    mesh = engine._mesh
+    if args.measure_expression and mesh is None:
+        parser.error("未加载表情检测模型，请先运行 python -m studio.mesh_model")
+    if args.without_expression:
+        engine._mesh = None
     if args.primary_only:
         engine._profile = None
     elif engine._profile is None:
         parser.error("未加载侧脸复核模型，请先运行 python -m studio.profile_model")
     engine.set_source(read_image(args.source) if args.source else _portrait(1))
-    states, failures, ms = replay(engine, args.clip, args.start, args.count, args.fps, args.mirror)
-    print(engine.provider, "profile", engine._profile is not None, "render ms p50/p95", ms)
+    pairs = []
+
+    def observe(frame, result):
+        values = apertures(engine, mesh, frame, result)
+        if values is not None:
+            pairs.append(values)
+
+    states, failures, ms = replay(engine, args.clip, args.start, args.count, args.fps, args.mirror,
+                                 observe=observe if args.measure_expression else None)
+    print(engine.provider, "profile", engine._profile is not None, "expression", engine._mesh is not None,
+          "render ms p50/p95", ms)
     print(summarize(states), "reasons", dict(failures))
     print("new +, hold =, confirming ?, cover -")
     print("".join(dict(new="+", hold="=", confirm="?", cover="-")[x] for x in states))
+    if args.measure_expression:
+        print("paired", len(pairs), "of", args.count)
+        if not pairs or (not args.without_expression and engine._mesh is None):
+            return 1
+        eye, mouth, out_eye, out_mouth = np.asarray(pairs).T
+        print("mean absolute error", "eye", round(abs(eye - out_eye).mean(), 5),
+              "mouth", round(abs(mouth - out_mouth).mean(), 5))
+        print("closed eyes matched", int(((eye <= 0.12) & (out_eye <= 0.12)).sum()), "of", int((eye <= 0.12).sum()))
     return 0 if "new" in states else 1
 
 

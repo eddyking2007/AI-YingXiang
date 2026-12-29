@@ -1,4 +1,4 @@
-"""Package Windows x64 wheels, Python and YuNet. Research models require --private."""
+"""Package Python, Windows wheels and local detectors. Research models require --private."""
 
 import argparse
 import hashlib
@@ -44,7 +44,7 @@ def private_files():
 
 
 def package_files(stage: Path, private: bool = False):
-    from studio import profile_model
+    from studio import mesh_model, profile_model
 
     names = ["main.py", "README.md", "requirements.txt", "LICENSE", "THIRD_PARTY.md", "Windows启动.bat"]
     inputs = {name: ROOT / name for name in names}
@@ -54,8 +54,9 @@ def package_files(stage: Path, private: bool = False):
                 inputs[file.relative_to(ROOT).as_posix()] = file
     for name in ("assets/Icon.icns", "assets/preview.png", "CONTRIBUTING.md", "CHANGELOG.md"):
         inputs[name] = ROOT / name
-    for source in profile_model.bundle_files():
-        inputs["assets/" + source.name] = source
+    for detector in (profile_model, mesh_model):
+        for source in detector.bundle_files():
+            inputs["assets/" + source.name] = source
 
     win = stage / "runtime/win-x64"
     archive = win / "python311.tar.gz"

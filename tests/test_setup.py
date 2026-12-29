@@ -10,10 +10,12 @@ from threading import Event
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QSettings, Qt
+from PySide6.QtCore import QSettings, Qt, QTimer
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog
 
 from studio.window import Studio
+from studio import drivers
 from studio.setup import (
     RESUME_KEY, SAMPLE, VOICE_KEY, VOICE_TERMS, WIZARD_KEY, Setup,
     has_local_voice, should_show_setup,
@@ -40,6 +42,11 @@ def until(fn):
             raise TimeoutError("setup worker did not finish")
         time.sleep(0.01)
     app.processEvents()
+
+
+def switch_mode(dialog, mode):
+    dialog.mode.group.button(mode).click()
+    until(lambda: not dialog.job)
 
 
 class SetupTests(TestCase):
@@ -158,7 +165,7 @@ class SetupTests(TestCase):
 
     def check_mode(self, mode, expected):
         d = self.make()
-        d.mode.setCurrentIndex(mode)
+        switch_mode(d, mode)
         self.assertEqual(d.selected(), expected)
         self.assertEqual({k for k, row in d.rows.items() if row.isVisible()}, expected)
         self.assertFalse(any(c.isVisible() for c in d.boxes.values()))
@@ -196,9 +203,94 @@ class SetupTests(TestCase):
     def test_voice_mode_does_not_prepare_video(self):
         self.check_mode(VOICE, {"voice", "cable"})
 
+    def test_device_enumeration_skips_the_other_route(self):
+        for platform, audio_name, device in (
+            ("darwin", "_mac_audio", "VB-Cable"),
+            ("win32", "_windows_audio", "CABLE Input (VB-Audio Virtual Cable)"),
+        ):
+            with (
+                self.subTest(platform=platform),
+                patch.object(sys, "platform", platform),
+                patch.object(drivers, "_cameras", return_value=["OBS Virtual Camera"]) as video,
+                patch.object(drivers, audio_name, return_value=[device]) as audio,
+            ):
+                self.assertEqual(drivers.detect(("cable",)), {"cable": True})
+                video.assert_not_called()
+                audio.assert_called_once()
+                self.assertEqual(drivers.detect(("obs",)), {"obs": True})
+                video.assert_called_once()
+                audio.assert_called_once()
+                self.assertEqual(drivers.detect(), {"obs": True, "cable": True})
+
+    def test_only_selected_route_inspects_installers_and_models(self):
+        self.studio.prefs.setValue(MODE_KEY, VOICE)
+        with (
+            patch("studio.setup.models.verify", return_value=False) as verify,
+            patch("studio.setup.drivers.fetch", return_value=None) as fetch,
+            patch("studio.setup.has_local_voice", return_value=False) as voice,
+        ):
+            d = self.make()
+            d.rescan.click()
+            until(lambda: not d.job)
+            self.assertEqual(set(d.outcome), {"cable", "voice"})
+            self.assertEqual(drivers.detect.call_args.args[0], ("cable",))
+            self.assertEqual(self.installation.call_args.args[0], ("cable",))
+            cable = "vbmac" if sys.platform == "darwin" else "cable"
+            self.assertEqual([call.args[0] for call in fetch.call_args_list], [cable, cable])
+            verify.assert_not_called()
+            voice.reset_mock()
+            fetch.reset_mock()
+            switch_mode(d, FACE)
+            voice.assert_not_called()
+            self.assertEqual(drivers.detect.call_args.args[0], ("obs",))
+            self.assertEqual(self.installation.call_args.args[0], ("obs",))
+            self.assertEqual(verify.call_count, len(FILES))
+            fetch.assert_called_once()
+            self.assertEqual(fetch.call_args.args[0], "obs")
+            self.assertTrue(fetch.call_args.kwargs["offline"])
+            drivers.detect.return_value = {"obs": True, "cable": True}
+            switch_mode(d, BOTH)
+            self.assertEqual(drivers.detect.call_args.args[0], ("obs", "cable"))
+            self.assertEqual(d.selected(), {"face", "voice"})
+            self.assertIn("2 / 4", d.summary_title.text())
+            self.assertFalse(self.studio.sound.activated)
+
+    def test_switch_during_scan_rechecks_last_mode_and_abandons_old_work(self):
+        started, release = Event(), Event()
+
+        def detect(keys):
+            if len(keys) == 2:
+                started.set()
+                release.wait(2)
+                return {}
+            return {"cable": True}
+
+        with (
+            patch("studio.setup.drivers.detect", side_effect=detect) as check,
+            patch("studio.setup.drivers.fetch") as installer,
+            patch("studio.setup.models.verify") as verify,
+        ):
+            self.dialog = d = Setup(self.studio)
+            d.show()
+            try:
+                until(started.is_set)
+                self.assertTrue(d.mode.isEnabled())
+                self.assertFalse(d.start.isEnabled())
+                d.mode.group.button(FACE).click()
+                d.mode.group.button(VOICE).click()
+            finally:
+                release.set()
+            until(lambda: not d.job)
+            self.assertEqual([call.args[0] for call in check.call_args_list], [("obs", "cable"), ("cable",)])
+            self.assertEqual(d.selected(), {"voice"})
+            self.assertIn("1 / 2", d.summary_title.text())
+            self.assertNotIn(TERMS, d.terms.text())
+            installer.assert_not_called()
+            verify.assert_not_called()
+
     def test_custom_skip_and_mode_persistence(self):
         d = self.make()
-        d.mode.setCurrentIndex(FACE)
+        switch_mode(d, FACE)
         d.customize.click()
         self.assertTrue(d.boxes["obs"].isVisible())
         d.boxes["obs"].click()
@@ -213,7 +305,7 @@ class SetupTests(TestCase):
 
     def test_retry_only_failed_then_require_explicit_install_and_rescan(self):
         d = self.make()
-        d.mode.setCurrentIndex(FACE)
+        switch_mode(d, FACE)
         d.prefs.setValue(TERMS_KEY, True)
         package = self.root / "verified"
         package.touch()
@@ -297,7 +389,7 @@ class SetupTests(TestCase):
 
     def test_installation_between_scan_and_download_prevents_redownload(self):
         d = self.make(cable=True)
-        d.mode.setCurrentIndex(FACE)
+        switch_mode(d, FACE)
         d.boxes["face"].setChecked(False)
         self.installation.return_value = {"obs": self.root / "OBS.app"}
         with patch("studio.setup.drivers.fetch") as fetch:
@@ -337,12 +429,131 @@ class SetupTests(TestCase):
         with patch.object(sound, "missing_model", return_value=True), patch.object(sound, "action") as action:
             d.voice_step()
             action.assert_not_called()
-            self.assertEqual(d.outcome["voice"], "error")
+            self.assertEqual(d.outcome["voice"], "choose")
             self.assertIn("重新选择", d.note.text())
+            self.assertEqual(d.start.text(), "去声音页选择音色")
+
+    def test_choose_voice_button_opens_working_sound_page_without_starting_media(self):
+        sound = self.studio.sound
+        self.studio.prefs.setValue("model", "old")
+        self.studio.prefs.setValue(TERMS_KEY, True)
+        sound.ready = sound.activated = True
+        sound.update_list({"inputs": [], "outputs": [], "models": [{"id": "alternative"}], "samples": []})
+        self.assertTrue(sound.missing_model())
+        # Drive the real modal dialog and its main-window continuation.
+        clicked = []
+        timer = QTimer()
+        deadline = time.monotonic() + 4
+
+        def choose():
+            wizard = self.studio.findChild(Setup)
+            if not wizard:
+                return
+            if time.monotonic() > deadline:
+                timer.stop()
+                wizard.reject()
+            elif not clicked and not wizard.job and wizard.start.text() == "去声音页选择音色":
+                clicked.append(wizard.start.isEnabled())
+                QTest.mouseClick(wizard.start, Qt.LeftButton)
+
+        timer.timeout.connect(choose)
+        self.enterContext(patch("studio.setup.drivers.detect", return_value={"obs": True, "cable": True}))
+        with (
+            patch("studio.setup.models.verify", return_value=True),
+            patch("studio.window.request_access") as access,
+            patch.object(sound, "action") as action,
+        ):
+            timer.start(20)
+            try:
+                self.studio.setup_btn.click()
+            finally:
+                timer.stop()
+            self.assertEqual(clicked, [True])
+            self.assertEqual(self.studio.mode, BOTH)
+            self.assertIs(self.studio.stack.currentWidget(), sound)
+            self.assertTrue(self.studio.tabs[1].isChecked())
+            self.assertTrue(sound.models.isVisible() and sound.models.isEnabled())
+            self.assertTrue(sound.importer.isEnabled())
+            self.assertTrue(sound.missing_model())
+            QTest.keyClick(sound.models, Qt.Key_Down)
+            self.assertEqual(sound.current_model(), "alternative")
+            d = self.make(obs=True, cable=True)
+            self.assertEqual(d.outcome["voice"], "ready")
+            self.assertEqual(d.start.text(), "进入主界面")
+            self.assertFalse(d.prefs.contains(VOICE_KEY))
+            action.assert_not_called()
+            access.assert_not_called()
+            self.assertIsNone(self.studio.video)
+
+    def test_changed_terms_keep_installer_progress_and_never_retry_sample(self):
+        prefs = self.studio.prefs
+        prefs.setValue(MODE_KEY, VOICE)
+        prefs.setValue(RESUME_KEY, True)
+        sound = self.studio.sound
+        sound.ready = True
+        sound.samples = [{"id": SAMPLE, "terms_url": "https://invalid.example/changed"}]
+        with (
+            patch("studio.setup.drivers.fetch", return_value=self.root / "installer") as fetch,
+            patch.object(sound, "action") as action,
+        ):
+            d = self.make()
+            d.check_on_return()
+            until(lambda: not d.job)
+            self.assertTrue(d.actions["cable"].isVisible())
+            self.assertEqual(d.start.text(), "去声音页选择音色")
+            self.assertTrue(d.terms.isHidden())
+            d.start.click()
+            self.assertEqual(d.result(), Setup.CHOOSE_VOICE)
+            self.assertTrue(prefs.value(RESUME_KEY, type=bool))
+            self.assertFalse(prefs.contains(VOICE_KEY))
+            self.assertTrue(all(call.kwargs["offline"] for call in fetch.call_args_list))
+            action.assert_not_called()
+
+    def test_voice_network_failure_still_retries(self):
+        self.studio.prefs.setValue(MODE_KEY, VOICE)
+        d = self.make(cable=True)
+        d.sample_requested = True
+        d.sound.ready = True
+        d.sound.samples = [{"id": SAMPLE, "terms_url": VOICE_TERMS}]
+        d.sound.fail_note = "网络异常"
+        d.voice_step()
+        self.assertEqual(d.outcome["voice"], "error")
+        self.assertIn("重试", d.start.text())
+        self.assertIn("网络异常", d.note.text())
+
+    def test_sample_disappearing_during_a_download_redirects_after_recheck(self):
+        self.studio.prefs.setValue(MODE_KEY, VOICE)
+        d = self.make(cable=True)
+        d.sample_requested = True
+        d.sound.ready = True
+        d.sound.samples = []
+        d.sound.fail_note = "音色已从列表移除。请刷新后重新选择。"
+        d.voice_step()
+        self.assertEqual(d.outcome["voice"], "choose")
+        d.check_on_return()
+        until(lambda: not d.job)
+        self.assertEqual(d.start.text(), "去声音页选择音色")
+
+    def test_stop_during_shared_voice_preparation_reaches_the_audio_worker(self):
+        self.studio.prefs.setValue(MODE_KEY, VOICE)
+        d = self.make(cable=True)
+        d.sound.activated = True
+        with patch.object(d.sound.worker, "post") as post:
+            d.start.click()
+            until(lambda: not d.job)
+            self.assertTrue(d.pending_voice)
+            self.assertFalse(d.mode.isEnabled())
+            self.assertIsNone(d.sound.wanted_sample)
+            self.assertEqual(d.skip.text(), "停止准备")
+            d.skip.click()
+            self.assertEqual([call.args[0] for call in post.call_args_list], ["refresh", "cancel_preparation"])
+            self.assertFalse(d.isVisible())
+            self.assertFalse(d.pulse.isActive())
+            self.assertFalse(d.prefs.contains(RESUME_KEY))
 
     def test_sample_finishes_once_and_is_recognized_on_rescan(self):
         d = self.make(cable=True)
-        d.mode.setCurrentIndex(VOICE)
+        switch_mode(d, VOICE)
         sound = self.studio.sound
         sound.ready = True
         sample = {"id": SAMPLE, "terms_url": VOICE_TERMS, "name": "Test", "bytes": 100}
@@ -373,12 +584,12 @@ class SetupTests(TestCase):
         self.assertIn(VOICE_TERMS, d.terms.text())
         self.assertTrue(d.terms.openExternalLinks())
         self.assertEqual(d.start.text(), "同意并一键准备")
-        d.mode.group.button(FACE).click()
+        switch_mode(d, FACE)
         self.assertTrue(d.demo.isVisible())
         self.assertEqual(d.selected(), {"face", "obs"})
         self.assertIn(TERMS, d.terms.text())
         self.assertNotIn(VOICE_TERMS, d.terms.text())
-        d.mode.group.button(VOICE).click()
+        switch_mode(d, VOICE)
         self.assertTrue(d.demo.isHidden())
         self.assertEqual(d.selected(), {"voice", "cable"})
         self.assertNotIn(TERMS, d.terms.text())
@@ -389,7 +600,7 @@ class SetupTests(TestCase):
 
     def test_face_only_one_click_no_voice_no_extra_confirmation(self):
         d = self.make(obs=True)
-        d.mode.group.button(FACE).click()
+        switch_mode(d, FACE)
         with (patch("studio.setup.models.prepare") as download,
               patch.object(d.sound, "activate") as voice,
               patch("studio.setup.drivers.fetch") as driver):
@@ -423,7 +634,7 @@ class SetupTests(TestCase):
 
     def test_network_jobs_overlap_without_auto_opening_an_installer(self):
         d = self.make()
-        d.mode.group.button(FACE).click()
+        switch_mode(d, FACE)
         driver_started = Event()
         overlap = []
 
@@ -480,6 +691,8 @@ class SetupTests(TestCase):
             verify.reset_mock()
             d.check_on_return()
             until(lambda: not d.job)
+            switch_mode(d, VOICE)
+            switch_mode(d, FACE)
             verify.assert_not_called()
             target.unlink()
             verify.side_effect = lambda path, *_: path.exists()

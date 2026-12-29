@@ -214,6 +214,18 @@ class VoiceEngine:
     def retry_download(self) -> None:
         self._request("POST", "shared-models/download")
 
+    def cancel_preparation(self) -> bool:
+        """Stop our idle downloader without closing the reusable worker."""
+        with self._lock:
+            if self._alive():
+                info = self.status()
+                if info["ready"] or info["state"] not in ("stopped", "error"):
+                    return False
+            # Shared-model transfers belong to this private daemon, not
+            # the Qt task. Closing its input also stops those transfers.
+            self._shutdown()
+            return True
+
     def download_sample(self, sample_id: str) -> None:
         self._request("POST", f"samples/{quote(sample_id, safe='')}/download")
 

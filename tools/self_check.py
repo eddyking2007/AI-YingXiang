@@ -63,6 +63,7 @@ def check(root: Path):
         engine.provider,
         "super-resolution", engine.enhancing,
         "profile-check", engine._profile is not None,
+        "face-mesh", getattr(engine, "_mesh", None) is not None,
         "1280x720 synthetic frames per second",
         round(fps, 1),
         flush=True,

@@ -1,0 +1,282 @@
+"""Synthetic expression landmarks and generated pixels only. No models or camera."""
+
+from unittest import TestCase
+from unittest.mock import Mock
+
+import cv2
+import numpy as np
+
+from studio import expression as expr
+
+
+ANCHORS = np.array([[46, 52], [82, 52], [64, 72], [48, 92], [80, 92]], np.float32)
+NEUTRAL = (1.0, 1.0)
+
+
+def mesh(left=6, right=6, mouth=8):
+    """Flat central apertures taper to zero at the corners in aligned 128-space."""
+    points = np.zeros((478, 2), np.float32)
+    points[[1, 61, 291]] = ANCHORS[2:]
+    for (top, bottom), (x, y, width, gap) in zip(
+        expr._CURVES, ((46, 52, 16, left), (82, 52, 16, right), (64, 92, 28, mouth))
+    ):
+        t = np.linspace(-1, 1, len(top), dtype=np.float32)
+        dy = 0.5 * gap * np.minimum(1, 2 * (1 - abs(t)))
+        points[top] = np.column_stack((x + width * 0.5 * t, y - dy))
+        points[bottom] = np.column_stack((x + width * 0.5 * t, y + dy))
+    return points
+
+
+def generated(scale, mouth=8):
+    image = np.full((128, 128, 3), (102, 125, 149), np.uint8)
+    for x in (46, 82):
+        image[49:55, x - 6:x + 7] = 221
+        image[49:55, x - 2:x + 3] = 24
+    image[92 - mouth // 2:92 + mouth // 2, 54:75] = (36, 27, 53)
+    return cv2.resize(image, (128 * scale,) * 2, interpolation=cv2.INTER_NEAREST)
+
+
+class MeasurementTests(TestCase):
+    def test_measure_rgb_input_and_128_space_coordinates(self):
+        points = mesh()
+        output = np.zeros((478, 3), np.float32)
+        output[:, :2] = points * 2 + 1
+        output[:, 2] = -8
+        net = Mock()
+        net.run.return_value = (output.reshape(1, 1, 1, -1), np.float32(9))
+        crop = np.full((128, 128, 3), (17, 51, 238), np.uint8)
+        result = expr.measure(net, crop)
+        names, data = net.run.call_args.args
+        self.assertEqual(names, ["Identity", "Identity_1"])
+        blob = data["input_12"]
+        self.assertEqual(blob.shape, (1, 256, 256, 3))
+        self.assertEqual(blob.dtype, np.float32)
+        np.testing.assert_allclose(blob[0, 0, 0], np.array([238, 51, 17]) / 255, atol=1e-6)
+        self.assertEqual(result.dtype, np.float32)
+        np.testing.assert_allclose(result, points)
+
+    def test_low_confidence_nonfinite_and_wrong_shape_are_discarded(self):
+        net = Mock()
+        crop = generated(1)
+        points = np.zeros((1, 1, 1, 1434), np.float32)
+        bad = points.copy()
+        bad[..., 13 * 3] = np.nan
+        for output, score in ((points, 5.9), (points, np.nan), (points, np.inf),
+                              (bad, 12), (points.reshape(478, 3), 12), (points[..., :-1], 12)):
+            net.run.return_value = (output, np.float32(score))
+            self.assertIsNone(expr.measure(net, crop))
+
+    def test_oral_profile_uses_two_relative_light_bands_only(self):
+        crop = np.full((128, 128, 3), 128, np.uint8)
+        crop[87:92, 55:74] = 192
+        crop[92:96, 55:74] = 32
+        live = mesh(mouth=12)
+        self.assertEqual(expr.oral_profile(crop, None), NEUTRAL)
+        tone = expr.oral_profile(crop, live)
+        self.assertEqual(tone, (1.5, 0.25))
+        self.assertTrue(all(isinstance(x, float) for x in tone))
+        self.assertEqual(expr.oral_profile(crop // 2, live), tone)
+        crop.fill(0)
+        self.assertTrue(np.isfinite(expr.oral_profile(crop, live)).all())
+
+    def test_geometry_uses_perpendicular_distances_and_rejects_bad_spans(self):
+        points = mesh(left=0, right=4, mouth=8)
+        rotate = np.array([[0.96, -0.28], [0.28, 0.96]], np.float32)
+        for matrix in (np.eye(2, dtype=np.float32), rotate):
+            anchors = ANCHORS @ matrix
+            gaps, centers = expr._geometry(points @ matrix, anchors)
+            np.testing.assert_allclose(gaps, [0, 4 / 16, 8 / 32], atol=1e-6)
+            np.testing.assert_allclose(centers, anchors, atol=1e-5)
+        for ids, xy in (([1], (64, 83)), ([33, 133], (46, 52)), ([61], (67, 92)),
+                        ([33, 133], [[54, 52], [38, 52]]), ([33, 133], [[46, 44], [46, 60]])):
+            invalid = points.copy()
+            invalid[ids] = xy
+            self.assertIsNone(expr._geometry(invalid, ANCHORS))
+
+    def test_visibility_fades_symmetrically_before_profile(self):
+        for sign in (-1, 1):
+            levels = []
+            for shift in (0, 11, 13, 15, 16):
+                anchors = ANCHORS.copy()
+                anchors[2, 0] += sign * shift
+                levels.append(expr.visibility(anchors))
+            self.assertEqual((levels[0], levels[-1]), (1, 0))
+            self.assertTrue(np.all(np.diff(levels) < 0))
+        narrow = ANCHORS.copy()
+        narrow[:2, 0] = [52, 76]
+        self.assertEqual(expr.visibility(narrow), 0)
+
+
+class ExpressionTests(TestCase):
+    def test_ratio_distinguishes_a_shadow_from_slightly_parted_lips(self):
+        dark = (0.4, 0.3)
+        bright_ratio = expr._ratio(4 / 32, 2 / 32, True, 1, NEUTRAL)
+        dark_ratio = expr._ratio(4 / 32, 2 / 32, True, 1, dark)
+        self.assertTrue(1 < bright_ratio < 1.5)
+        self.assertGreater(dark_ratio, bright_ratio)
+        self.assertEqual(expr._ratio(0.4, 0, True, 1, dark), 1)
+        self.assertEqual(expr._ratio(0.1, 0.11, True, 1, dark), 1)
+        self.assertEqual(expr._ratio(0.8, 0.35, False, 1, NEUTRAL), 1)
+        self.assertEqual(expr._ratio(0.36, 0.2, False, 1, NEUTRAL), 1)
+        self.assertLess(expr._ratio(0, 0.36, False, 1, NEUTRAL), 0.05)
+        self.assertEqual(expr._ratio(0, 0.36, False, 0, NEUTRAL), 1)
+
+    def test_rejected_landmarks_leave_generated_face_untouched_and_clear_history(self):
+        face = generated(1)
+        original = face.copy()
+        points = mesh()
+        offscreen = points.copy()
+        offscreen[1] = (-80, -90)
+        hidden = ANCHORS.copy()
+        hidden[2, 0] += 17
+        old = np.ones((5, 2), np.float32), 1
+        for live, target, anchors in ((None, points, ANCHORS), (points, None, ANCHORS),
+                                      (points, offscreen, ANCHORS), (offscreen, points, ANCHORS),
+                                      (points, points, hidden)):
+            result, history = expr.retarget(face, live, target, anchors, NEUTRAL, old)
+            self.assertIsNone(history)
+            np.testing.assert_array_equal(result, original)
+
+    def test_wink_only_compresses_the_requested_eye_at_both_resolutions(self):
+        for scale in (1, 4):
+            face = generated(scale)
+            backup = face.copy()
+            for live, x in ((mesh(left=0), 46), (mesh(right=0), 82)):
+                with self.subTest(scale=scale, eye=x):
+                    result, state = expr.retarget(face, live, mesh(), ANCHORS, NEUTRAL)
+                    self.assertEqual(result.shape, face.shape)
+                    self.assertEqual(result.dtype, np.uint8)
+                    self.assertIsNotNone(state)
+                    eye = np.s_[48*scale:56*scale, (x-6)*scale:(x+7)*scale, 0]
+                    bright = np.count_nonzero(result[eye] > 190)
+                    self.assertLess(bright, np.count_nonzero(face[eye] > 190) / 3)
+                    other = 128 - x
+                    area = np.s_[32*scale:68*scale, (other-16)*scale:(other+16)*scale]
+                    np.testing.assert_array_equal(result[area], face[area])
+                    np.testing.assert_array_equal(face, backup)
+
+    def test_small_mouth_opens_locally_without_extending_past_the_corners(self):
+        for scale in (1, 4):
+            face = generated(scale, mouth=2)
+            result, _ = expr.retarget(face, mesh(mouth=4), mesh(mouth=2), ANCHORS, (0.3, 0.3))
+            center = np.s_[86*scale:98*scale, 61*scale:67*scale, 1]
+            self.assertGreater(np.count_nonzero(result[center] < 80), np.count_nonzero(face[center] < 80))
+            np.testing.assert_array_equal(result[:68*scale], face[:68*scale])
+            np.testing.assert_array_equal(result[:, :40*scale], face[:, :40*scale])
+            np.testing.assert_array_equal(result[:, 88*scale:], face[:, 88*scale:])
+
+    def test_closure_narrows_the_opening_but_keeps_a_lip_seam(self):
+        for scale in (1, 4):
+            face = generated(scale, mouth=10)
+            result, _ = expr.retarget(face, mesh(mouth=0), mesh(mouth=10), ANCHORS, NEUTRAL)
+            inside = np.s_[83*scale:101*scale, 60*scale:68*scale, 1]
+            before = np.count_nonzero(face[inside] < 80)
+            after = np.count_nonzero(result[inside] < 80)
+            self.assertTrue(0 < after < before * 0.8)
+
+    def test_both_dark_corners_are_lifted_without_bleaching_the_seam(self):
+        for scale in (1, 4):
+            face = generated(scale, mouth=6)
+            for x in (50, 78):
+                face[91*scale:94*scale, (x-2)*scale:(x+2)*scale] = (5, 15, 31)
+            result, _ = expr.retarget(face, mesh(mouth=6), mesh(mouth=6), ANCHORS, NEUTRAL)
+            for x in (50, 78):
+                blue, green, red = result[92*scale, x*scale]
+                self.assertTrue(5 < blue < green < red < 85)
+            np.testing.assert_array_equal(result[92*scale, 64*scale], face[92*scale, 64*scale])
+
+    def test_tilted_float32_landmarks_and_strided_crops_use_valid_remap_coordinates(self):
+        matrix = cv2.getRotationMatrix2D((64, 64), 12, 1).astype(np.float32)
+
+        def tilt(points):
+            return points @ matrix[:, :2].T + matrix[:, 2]
+
+        live, target, anchors = tilt(mesh(left=0, mouth=9)), tilt(mesh(mouth=2)), tilt(ANCHORS)
+        base = cv2.warpAffine(generated(1, mouth=2), matrix, (128, 128), borderMode=cv2.BORDER_REPLICATE)
+        for scale in (1, 4):
+            side = scale * 128
+            padded = np.zeros((side, side + 5, 3), np.uint8)
+            face = padded[:, :side]
+            face[:] = cv2.resize(base, (side, side))
+            tone = expr.oral_profile(face[::scale, ::scale], live)
+            result, history = expr.retarget(face, live, target, anchors, tone)
+            self.assertEqual(history[0].dtype, np.float32)
+            self.assertGreater(cv2.norm(result, face, cv2.NORM_INF), 20)
+            self.assertFalse(padded[:, side:].any())
+
+    def test_teeth_lose_green_tint_without_filling_the_lower_shadow(self):
+        for scale in (1, 4):
+            face = generated(scale, mouth=12)
+            face[86*scale:98*scale, 54*scale:75*scale] = [180, 202, 180]
+            result, _ = expr.retarget(face, mesh(mouth=12), mesh(mouth=12), ANCHORS, (1.2, 0.2))
+            upper = result[88*scale:89*scale, 61*scale:67*scale].mean(axis=(0, 1))
+            lower = result[94*scale:95*scale, 61*scale:67*scale].mean(axis=(0, 1))
+            self.assertLess(upper[1] - upper[2], 12)
+            self.assertGreater(upper.min(), 155)
+            self.assertLess(lower.max(), upper.min() - 40)
+            self.assertGreater(lower[2], lower[1])
+            np.testing.assert_array_equal(result[:80*scale], face[:80*scale])
+
+    def test_offscreen_inner_lip_points_cannot_paint_a_black_shadow_on_teeth(self):
+        # Both points move together. Lip opening, eye and outer lip anchors
+        # are still plausible, but sampling the black remap border is unsafe.
+        crop = np.full((128, 128, 3), 160, np.uint8)
+        for offset in ((0, -155), (0, 61), (-84, 0), (84, 0)):
+            live = mesh()
+            live[[13, 14]] += np.array(offset, np.float32)
+            tone = expr.oral_profile(crop, live)
+            self.assertEqual(tone, NEUTRAL)
+            self.assertIsNone(expr._geometry(live, ANCHORS))
+            face = generated(1)
+            face[88:96, 54:75] = (180, 190, 185)
+            result, _ = expr.retarget(face, live, mesh(), ANCHORS, tone)
+            self.assertGreater(result[94, 64].min(), 150)
+
+    def test_reshape_skips_folded_excessive_narrow_and_out_of_bounds_curves(self):
+        for scale in (1, 4):
+            face = generated(scale)
+            backup = face.copy()
+            for index, ids, xy in ((0, [160], (53, 52)), (2, [13], (64, 30)),
+                                   (2, [78, 308], [[59, 92], [69, 92]])):
+                bad = mesh()
+                bad[ids] = xy
+                expr._reshape(face, bad, index, 0.3, 1, NEUTRAL)
+                np.testing.assert_array_equal(face, backup)
+            for offset in ((-38, 0), (38, 0), (0, -74), (0, 20)):
+                bad = mesh() + np.array(offset, np.float32)
+                expr._reshape(face, bad, 2, 0.3, 1, NEUTRAL)
+                np.testing.assert_array_equal(face, backup)
+
+    def test_stabilization_bounds_displacement_and_leaves_the_matte_pinned(self):
+        for scale in (1, 4):
+            face = generated(scale)
+            original = face.copy()
+            delta = np.zeros((5, 2), np.float32)
+            old = np.full_like(delta, (12, -16))
+            expr._stabilize(face, delta, 1, None)
+            noise = np.full_like(delta, (0.08, -0.09))
+            expr._stabilize(face, delta, 1, (noise, 1))
+            expr._stabilize(face, delta, 1, (old, 0))
+            np.testing.assert_array_equal(face, original)
+            correction, weight = expr._stabilize(face, delta, 1, (old, 0.5))
+            self.assertEqual(weight, 1)
+            np.testing.assert_allclose(np.linalg.norm(correction, axis=1), 0.35, atol=1e-6)
+            self.assertGreater(cv2.norm(original, face, cv2.NORM_INF), 0)
+            np.testing.assert_array_equal(face[:32*scale], original[:32*scale])
+            np.testing.assert_array_equal(face[112*scale:], original[112*scale:])
+            np.testing.assert_array_equal(face[:, :24*scale], original[:, :24*scale])
+            np.testing.assert_array_equal(face[:, 104*scale:], original[:, 104*scale:])
+
+    def test_history_carries_geometry_only_and_cannot_replay_original_or_old_pixels(self):
+        for scale in (1, 4):
+            old = np.full_like(generated(scale), (255, 0, 255))
+            shifted = mesh() + np.array([2, 0], np.float32)
+            _, history = expr.retarget(old, mesh(), shifted, ANCHORS, NEUTRAL)
+            self.assertEqual(history[0].shape, (5, 2))
+            self.assertEqual(history[1], 1)
+            current = np.full_like(old, 120)
+            live_crop = np.full((128, 128, 3), (0, 255, 0), np.uint8)
+            tone = expr.oral_profile(live_crop, mesh())
+            result, state = expr.retarget(current, mesh(), mesh(), ANCHORS, tone, history)
+            self.assertGreater(np.linalg.norm(state[0]), 0)
+            np.testing.assert_array_equal(result, current)

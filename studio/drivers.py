@@ -86,15 +86,18 @@ def _windows_audio():
             yield caps.name
 
 
-def detect() -> dict[str, bool]:
+def detect(keys=("obs", "cable")) -> dict[str, bool]:
     """Enumerate names only. Visibility does not imply WeChat has selected a device."""
-    found = {"obs": False, "cable": False}
+    found = dict.fromkeys(keys, False)
     if sys.platform not in ("darwin", "win32"):
         return found
-    try:
-        found["obs"] = any(str(name).strip().casefold() == "obs virtual camera" for name in _cameras())
-    except Exception:
-        pass  # A backend can be missing or not yet authorized.
+    if "obs" in found:
+        try:
+            found["obs"] = any(str(name).strip().casefold() == "obs virtual camera" for name in _cameras())
+        except Exception:
+            pass  # A backend can be missing or not yet authorized.
+    if "cable" not in found:
+        return found
     try:
         if sys.platform == "darwin":
             found["cable"] = any(name.strip().casefold() in ("blackhole 2ch", "vb-cable") for name in _mac_audio())
@@ -105,7 +108,7 @@ def detect() -> dict[str, bool]:
     return found
 
 
-def _windows_registered():
+def _windows_registered(keys):
     """OBS can be installed outside Program Files. Check the VB-CABLE service too."""
     try:
         import winreg
@@ -113,13 +116,16 @@ def _windows_registered():
         return None, False
     obs = None
     cable = False
-    try:
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\OBS Studio") as key:
-            value, _ = winreg.QueryValueEx(key, None)
-            if value and Path(value).is_absolute():
-                obs = Path(value) / "bin/64bit/obs64.exe"
-    except OSError:
-        pass
+    if "obs" in keys:
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\OBS Studio") as key:
+                value, _ = winreg.QueryValueEx(key, None)
+                if value and Path(value).is_absolute():
+                    obs = Path(value) / "bin/64bit/obs64.exe"
+        except OSError:
+            pass
+    if "cable" not in keys:
+        return obs, cable
     try:
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services\VBAudioVACMME"):
             cable = True
@@ -128,7 +134,7 @@ def _windows_registered():
     return obs, cable
 
 
-def installed() -> dict[str, Path | bool | None]:
+def installed(keys=("obs", "cable")) -> dict[str, Path | bool | None]:
     """Recognize installed software independently of enumerated virtual devices.
 
     The OBS path is suitable for an explicit user request to open the installed
@@ -137,23 +143,26 @@ def installed() -> dict[str, Path | bool | None]:
     obs = None
     cable = False
     if sys.platform == "darwin":
-        for base in (Path("/Applications"), Path.home() / "Applications"):
-            bundle = base / "OBS.app"
-            if (bundle / "Contents/MacOS/OBS").is_file():
-                obs = bundle
-                break
-        hal = Path("/Library/Audio/Plug-Ins/HAL")
-        cable = any((hal / name).is_dir() for name in ("VBCable.driver", "BlackHole2ch.driver"))
+        if "obs" in keys:
+            for base in (Path("/Applications"), Path.home() / "Applications"):
+                bundle = base / "OBS.app"
+                if (bundle / "Contents/MacOS/OBS").is_file():
+                    obs = bundle
+                    break
+        if "cable" in keys:
+            hal = Path("/Library/Audio/Plug-Ins/HAL")
+            cable = any((hal / name).is_dir() for name in ("VBCable.driver", "BlackHole2ch.driver"))
     elif sys.platform == "win32":
-        registered, cable = _windows_registered()
-        roots = [Path(os.environ[k]) for k in ("ProgramW6432", "ProgramFiles") if os.environ.get(k)]
-        candidates = [registered, *(r / "obs-studio/bin/64bit/obs64.exe" for r in roots)]
-        obs = next((p for p in candidates if p and p.is_file()), None)
+        registered, cable = _windows_registered(keys)
+        if "obs" in keys:
+            roots = [Path(os.environ[k]) for k in ("ProgramW6432", "ProgramFiles") if os.environ.get(k)]
+            candidates = [registered, *(r / "obs-studio/bin/64bit/obs64.exe" for r in roots)]
+            obs = next((p for p in candidates if p and p.is_file()), None)
         # Older drivers live in System32; newer drivers run from DriverStore.
-        if not cable and os.environ.get("SystemRoot"):
+        if "cable" in keys and not cable and os.environ.get("SystemRoot"):
             folder = Path(os.environ["SystemRoot"]) / "System32/drivers"
             cable = any((folder / f"vbaudio_cable64_{version}.sys").is_file() for version in ("win10", "win7"))
-    return {"obs": obs, "cable": cable}
+    return {key: value for key, value in (("obs", obs), ("cable", cable)) if key in keys}
 
 
 def _check(cancelled):

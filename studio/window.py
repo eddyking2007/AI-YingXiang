@@ -937,7 +937,8 @@ class Studio(QWidget):
             self.hint("请先停止预览、输出或音色下载，再打开安装与检测。")
             return
         wizard = Setup(self)
-        completed = wizard.exec() == QDialog.Accepted and not wizard.skipped
+        result = wizard.exec()
+        completed = result == QDialog.Accepted and not wizard.skipped
         self.prefs.setValue(WIZARD_KEY, True)
         wizard.deleteLater()
         self.local_voice = has_local_voice(self.root)
@@ -946,6 +947,13 @@ class Studio(QWidget):
         if not self.video and not self.closing:
             self.refresh_cams()
             self.select_mode(mode_index(self.prefs), user=False)
+            if result == Setup.CHOOSE_VOICE:
+                self.tab(1, activate=False)
+                if self.sound.fail_note:
+                    self.sound.refresh_devices()
+                self.sound.models.setFocus(Qt.OtherFocusReason)
+                self.hint("请选择 AI 音色，或点「导入本地音色」。如有未完成的项目，点「安装与检测」继续。")
+                return
             if self.mode != FACE and (self.sound.activated or (completed and self.local_voice)) and not self.sound.pending:
                 self.sound.refresh_devices()
             if completed and not self.card_return:

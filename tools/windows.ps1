@@ -48,9 +48,9 @@ foreach ($name in 'studio','tools','assets') {
 $runtime = Join-Path $root 'runtime\win-x64'
 Copy-Item -LiteralPath (Join-Path $runtime 'python311.tar.gz') -Destination $portableRuntime
 $python = Join-Path $runtime 'python\python.exe'
-# Only the pinned MIT profile detector and its license enter the public tree.
-& $python -IB -X utf8 -c "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from studio.profile_model import bundle; bundle(Path(sys.argv[2]) / 'assets')" $root $dest
-if ($LASTEXITCODE) { throw 'YuNet asset verification failed.' }
+# Stage only the pinned detector models and their licenses.
+& $python -IB -X utf8 -c "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from studio import profile_model, mesh_model; assets=Path(sys.argv[2]) / 'assets'; profile_model.bundle(assets); mesh_model.bundle(assets)" $root $dest
+if ($LASTEXITCODE) { throw 'Face detector asset verification failed.' }
 $options = @()
 if (Test-Path -LiteralPath (Join-Path $runtime 'wheels') -PathType Container) {
     $options = @('--no-index', '--find-links', (Join-Path $runtime 'wheels'))
