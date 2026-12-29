@@ -131,6 +131,39 @@ class LatestCamera:
         self.thread.join(1)
 
 
+class FrameGuard:
+    """Debounce brief detection gaps using only finished, labelled frames."""
+
+    def __init__(self, waiting):
+        self.waiting = waiting
+        self.previous = None
+        self.valid_until = 0.0
+        self.recovering = False
+        self.confirming = False
+        self.route = None
+
+    def select(self, rendered, tracking_miss, reason, now, route):
+        if route != self.route:
+            # Never replay a preview frame after starting or unmuting output.
+            self.previous = None
+            self.confirming = False
+            self.route = route
+        if rendered is not None:
+            if self.recovering and not self.confirming:
+                self.confirming = True
+                return self.waiting, "正在重新确认人脸…"
+            self.recovering = self.confirming = False
+            self.previous = rendered
+            self.valid_until = now + 0.18
+            return rendered, "正在换脸"
+        self.confirming = False
+        if tracking_miss and self.previous is not None and now < self.valid_until:
+            return self.previous, "正在重新定位…"
+        self.previous = None
+        self.recovering = True
+        return self.waiting, "已遮挡 · " + (reason or "未识别到单人脸")
+
+
 class VideoSession(QThread):
     status = Signal(str)
     problem = Signal(str)
@@ -206,6 +239,7 @@ class VideoSession(QThread):
                 self.status.emit("正在连接摄像头…")
                 camera = LatestCamera(self._camera(self.spec))
                 camera.thread.start()
+            guard = FrameGuard(self.waiting)
             samples, then, elapsed = 0, time.monotonic(), 0.0
             prev = ""
             while not self.cancel.is_set():
@@ -223,6 +257,7 @@ class VideoSession(QThread):
                     self._close_device(device)
                     device = None
                     self.output.emit(False, "")
+                held = self.hold.is_set()
                 if calibration:
                     self.cancel.wait(0.04)
                     out = self.waiting
@@ -242,13 +277,12 @@ class VideoSession(QThread):
                         self._last_backend = backend
                     elapsed += time.monotonic() - start
                     samples += 1
-                    if swapped is None:
-                        out = self.waiting
-                        text = "已遮挡 · " + (engine.status or "未识别到单人脸")
-                    else:
-                        out = marked(swapped, self.size)
-                        text = "正在换脸"
+                    rendered = None if swapped is None else marked(swapped, self.size)
                     now = time.monotonic()
+                    out, text = guard.select(
+                        rendered, getattr(engine, "tracking_miss", False) is True, getattr(engine, "status", ""),
+                        now, (device is not None, held),
+                    )
                     if now - then >= 1:
                         self.stats.emit(samples / (now - then), elapsed * 1000 / samples)
                         samples, then, elapsed = 0, now, 0.0
@@ -260,7 +294,7 @@ class VideoSession(QThread):
                 self.last = out
                 if device is not None and self.sharing.is_set():
                     try:
-                        device.send(self.waiting if self.hold.is_set() else out)
+                        device.send(self.waiting if held or self.hold.is_set() else out)
                     except Exception as e:
                         self._close_device(device)
                         device = None

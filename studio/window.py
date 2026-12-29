@@ -275,7 +275,7 @@ class Studio(QWidget):
         self.options.hide()
         col.addWidget(self.options)
         col.addStretch()
-        self.backend = label("未检测到单人脸时，画面自动切换为遮挡卡。输出带有 AI 标识。", "dim", True)
+        self.backend = label("短暂失焦时画面会暂停，持续失焦或多人入镜时遮挡。输出带有 AI 标识。", "dim", True)
         col.addWidget(self.backend)
         self.video_settings = [
             self.pick,
@@ -672,7 +672,7 @@ class Studio(QWidget):
         self.output_label()
 
     def show_backend(self, name):
-        self.backend.setText(name + "  ·  检测不到单人脸时会显示遮挡卡。输出带有 AI 标识。")
+        self.backend.setText(name + "  ·  短暂失焦时暂停画面，持续失焦或多人入镜时遮挡。输出带有 AI 标识。")
 
     def show_stats(self, fps=None, ms=None):
         if not self.video:

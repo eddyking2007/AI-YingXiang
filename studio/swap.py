@@ -26,6 +26,12 @@ _LOG = logging.getLogger(__name__)
 # fallback uses a smaller square, keeping the same confidence threshold.
 _LIVE_GPU = 416
 _LIVE_CPU = 320
+
+
+class DetectionMiss(ValueError):
+    """A transient tracking failure, never a multi-face or inference error."""
+
+
 # ArcFace's five-point 112x112 alignment. INSwapper adds 8px on each side.
 _ARC = np.array(
     [[38.2946, 51.6963], [73.5318, 51.5014], [56.0252, 71.7366], [41.5493, 92.3655], [70.7299, 92.2041]],
@@ -106,14 +112,14 @@ def _align(frame: np.ndarray, points: np.ndarray, size: int):
     dest = target - target.mean(axis=0)
     scale = float(np.sum(src * src))
     if not np.isfinite(scale) or scale < 1:
-        raise ValueError("面部位置不稳定，请正对镜头")
+        raise DetectionMiss("面部位置不稳定，请正对镜头")
     a = np.sum(src * dest) / scale
     b = np.sum(src[:, 0] * dest[:, 1] - src[:, 1] * dest[:, 0]) / scale
     linear = np.array([[a, -b], [b, a]])
     matrix = np.column_stack((linear, target.mean(axis=0) - linear @ center))
     residual = src @ linear.T - dest
     if not np.isfinite(matrix).all() or np.mean(residual**2) > 50:
-        raise ValueError("面部角度过大或被遮挡，请正对镜头")
+        raise DetectionMiss("面部角度过大或被遮挡，请正对镜头")
     # Affine linear interpolation alone aliases eyelashes and beards on near
     # faces. Average a 2x sampling grid while keeping the exact same pixel centres.
     if a * a + b * b < 0.45:
@@ -187,11 +193,81 @@ def _match_light(face, crop):
     return toned, mask
 
 
+@lru_cache(maxsize=1)
+def _lower_face():
+    y, x = np.indices((40, 64), dtype=np.float32)
+    dx = np.abs(x - 32)
+    edge = _smoothstep((1 - (dx / 31) ** 2 - ((y - 21) / 20) ** 2) / 0.43)
+    # Fade below the nostrils. Exclude the middle of the mouth even when
+    # the generated lips have very little colour.
+    edge *= _smoothstep((y - 4) / 6)
+    edge *= _smoothstep(((dx / 18) ** 2 + ((y - 20) / 7) ** 2 - 0.55) / 0.65)
+    return edge, _smoothstep((x - 8) / 48)[:, :, None]
+
+
+def _balance_lower_face(face):
+    """Soften dark grey stubble casts without borrowing the live mouth."""
+    # Compare against lit and shadow cheeks of the *generated* face. Use
+    # only broad colour statistics, never transfer texture across the lips.
+    left = np.median(face[65:77, 36:47], axis=(0, 1)).astype(np.float32)
+    right = np.median(face[65:77, 81:92], axis=(0, 1)).astype(np.float32)
+    edge, mix = _lower_face()
+    skin = left + (right - left) * mix
+    region = face[72:112, 32:96]
+    smooth = cv2.GaussianBlur(region, (5, 5), 1.0).astype(np.float32)
+    gray = cv2.cvtColor(smooth, cv2.COLOR_BGR2GRAY)
+    target = cv2.cvtColor(skin, cv2.COLOR_BGR2GRAY)
+    # Protect lip reds, highlights, and deep shadows inside an open mouth.
+    red = smooth[:, :, 2] - smooth[:, :, 1]
+    skin_red = skin[:, :, 2] - skin[:, :, 1]
+    skin_weight = 1 - _smoothstep((red - skin_red - 2) / 14)
+    skin_weight *= _smoothstep((gray / np.maximum(target, 1) - 0.42) / 0.27)
+    shadow = _smoothstep((target - gray - 4) / 20)
+    delta = np.clip((skin - smooth) * 0.38, 0, 22)
+    # Red and green can collapse together under the bottom lip. Match
+    # a fraction of the adjacent skin chroma without recolouring the lips.
+    delta[:, :, 2] += np.clip((skin_red - red) * 0.52, 0, 13)
+    result = face.copy()
+    result[72:112, 32:96] = cv2.add(
+        region, delta * (edge * shadow * skin_weight)[:, :, None], dtype=cv2.CV_8U
+    )
+    return result
+
+
+@lru_cache(maxsize=2)
+def _mouth_weights(scale):
+    # Aligned mouth corners lie near (50, 92) and (79, 92). Work only on
+    # their neighbourhood, with a soft falloff to absorb speech motion.
+    y, x = (np.indices((40 * scale, 64 * scale), dtype=np.float32) + 0.5) / scale - 0.5
+    return _smoothstep((1 - ((x - 32) / 31) ** 2 - ((y - 20) / 18) ** 2) / 0.44)
+
+
+def _protect_mouth(base, enhanced):
+    """Limit extra shadow from sharpening. Both inputs are generated faces."""
+    scale = base.shape[0] // 128
+    region = np.s_[72 * scale:112 * scale, 32 * scale:96 * scale]
+    before = cv2.cvtColor(base[region], cv2.COLOR_BGR2GRAY).astype(np.float32)
+    after = cv2.cvtColor(enhanced[region], cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gain = _mouth_weights(scale) * _smoothstep((124 - after) / 64)
+    # A short shadow toe also avoids crushed blacks already in the
+    # generated mouth. Highlights receive no adjustment.
+    toe = 10 * _smoothstep((82 - before) / 68)
+    lift = (np.clip(before - after - 2, 0, 32) + toe) * gain
+    # Avoid washing the corners grey. Retain the chroma of the unsharpened
+    # lips where the restoration model clipped one colour channel.
+    change = cv2.subtract(base[region], enhanced[region], dtype=cv2.CV_32F)
+    chroma = np.clip(change - (before - after)[:, :, None], -12, 12)
+    adjustment = lift[:, :, None] + chroma * (0.8 * gain)[:, :, None]
+    enhanced[region] = cv2.add(enhanced[region], adjustment, dtype=cv2.CV_8U)
+    return enhanced
+
+
 def _detail(face):
     # A bounded luma-only enhancement for the fast path.
     gray = cv2.cvtColor(face, cv2.COLOR_BGR2GRAY)
     band = cv2.subtract(gray, cv2.GaussianBlur(gray, (5, 5), 1.0), dtype=cv2.CV_32F)
-    return cv2.add(face, cv2.cvtColor(np.clip(band * 0.23, -6, 6), cv2.COLOR_GRAY2BGR), dtype=cv2.CV_8U)
+    sharp = cv2.add(face, cv2.cvtColor(np.clip(band * 0.23, -6, 6), cv2.COLOR_GRAY2BGR), dtype=cv2.CV_8U)
+    return _protect_mouth(face, sharp)
 
 
 def _restore(net, face):
@@ -203,7 +279,8 @@ def _restore(net, face):
     # Blend back part of the model's fine detail, keeping the corrected tone.
     restored = cv2.cvtColor(output[0].transpose(1, 2, 0), cv2.COLOR_RGB2BGR)
     base = cv2.resize(face, (512, 512), interpolation=cv2.INTER_CUBIC)
-    return cv2.addWeighted(base, 0.38, restored, 255 * 0.62, 0, dtype=cv2.CV_8U)
+    enhanced = cv2.addWeighted(base, 0.38, restored, 255 * 0.62, 0, dtype=cv2.CV_8U)
+    return _protect_mouth(base, enhanced)
 
 
 @lru_cache(maxsize=1)
@@ -279,15 +356,15 @@ def _landmarks(outputs: list[np.ndarray], side: int) -> np.ndarray:
         offsets = outputs[idx + 6].reshape(-1, 5, 2)[keep] * stride
         points.extend(anchor[:, None, :] + offsets)
     if not boxes:
-        raise ValueError("没有检测到人脸")
+        raise DetectionMiss("没有检测到人脸")
     selected = cv2.dnn.NMSBoxes(boxes, scores, 0.44, 0.4)
     if len(selected) > 1:
         raise ValueError("检测到多张人脸，请保持单人入镜")
     if not len(selected):
-        raise ValueError("没有检测到人脸")
+        raise DetectionMiss("没有检测到人脸")
     index = int(np.asarray(selected).item())
     if scores[index] < 0.60:
-        raise ValueError("面部不清晰，请正对镜头")
+        raise DetectionMiss("面部不清晰，请正对镜头")
     # NMS can switch between nearby anchors from frame to frame. Average
     # only mutually consistent estimates for this detection, after rejecting
     # multiple people. No stale landmarks are carried across frames.
@@ -306,7 +383,7 @@ def _input_type(node) -> type:
 
 
 class SwapEngine:
-    """BGR uint8 input/output. A None result must be displayed as a privacy card."""
+    """BGR uint8 input/output. Never publish an input when the result is None."""
 
     def __init__(self, model_dir: str | Path, provider: str = "auto", *, enhance=False):
         root = Path(model_dir)
@@ -375,12 +452,25 @@ class SwapEngine:
         h, w = frame.shape[:2]
         scale = side / max(h, w)
         rh, rw = max(round(h * scale), 1), max(round(w * scale), 1)
-        img = np.zeros((side, side, 3), np.uint8)
-        img[:rh, :rw] = cv2.resize(frame, (rw, rh))
-        blob = cv2.dnn.blobFromImage(img, 1 / 128, mean=(127.5,) * 3, swapRB=True)
+        resized = cv2.resize(frame, (rw, rh))
         detector = self._detector if side == self._live_side else self._photo_detector
-        inputs = {detector.get_inputs()[0].name: blob}
-        points = _landmarks(detector.run(None, inputs), side) / scale
+
+        def locate(dx, dy):
+            img = np.zeros((side, side, 3), np.uint8)
+            img[dy:dy + rh, dx:dx + rw] = resized
+            blob = cv2.dnn.blobFromImage(img, 1 / 128, mean=(127.5,) * 3, swapRB=True)
+            inputs = {detector.get_inputs()[0].name: blob}
+            return (_landmarks(detector.run(None, inputs), side) - np.float32([dx, dy])) / scale
+
+        try:
+            points = locate(0, 0)
+        except DetectionMiss:
+            # Recheck the same frame at a different detector-grid offset.
+            # Preserve the whole field of view, thresholds and multi-face gate.
+            dx, dy = min(12, side - rw), min(12, side - rh)
+            if side != self._live_side or not (dx or dy):
+                raise
+            points = locate(dx, dy)
         if (
             not np.isfinite(points).all()
             or (points < 0).any()
@@ -407,6 +497,7 @@ class SwapEngine:
 
     def process(self, frame_bgr: np.ndarray) -> np.ndarray | None:
         """Always re-detect. Never reuse the previous landmarks on a new frame."""
+        self.tracking_miss = False
         if self._latent is None:
             self.status = "请先选择有效的单人照片"
             return None
@@ -425,6 +516,7 @@ class SwapEngine:
             if cv2.norm(face, crop, cv2.NORM_INF) <= 1:
                 raise ValueError("人脸未成功替换，已暂停输出")
             face, mask = _match_light(face, crop)
+            face = _balance_lower_face(face)
             if self.enhancing:
                 try:
                     face = _restore(self._restorer, face)
@@ -435,6 +527,7 @@ class SwapEngine:
                 face = _detail(face)
             result = _composite(frame_bgr, face, matrix, mask)
         except ValueError as error:
+            self.tracking_miss = isinstance(error, DetectionMiss)
             self.status = str(error)
             return None
         except Exception as error:
