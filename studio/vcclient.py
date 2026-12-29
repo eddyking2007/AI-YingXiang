@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,7 @@ import zipfile
 from pathlib import Path
 
 VERSION = "3.0.5"
+ROOT = Path(__file__).resolve().parents[1]
 # Published SHA-256 digests of the official release archives, then the exact executable.
 # https://github.com/w-okada/voice-changer/releases/tag/v.3.0.5
 ARTIFACTS = {
@@ -28,6 +30,73 @@ ARTIFACTS = {
         "vcclient-server.exe",
     ),
 }
+
+# Preserve each release's original license bytes, including Windows line endings.
+_NOTICES = {
+    "macos-arm64": (
+        "45c233e8bd24914f2585fb31c4d495783f4552ab62ac74d4d9c7db63365fbb5f",
+        "134b16127381bad4b89341e33b6cc8393ff19a3932c38df13f6974bfa56114a1",
+    ),
+    "windows-x86_64": (
+        "be7eefeb76b68292b83db99d2e3119cb0b5eaf51f7445641dc81e3638e845aec",
+        "05a559c682b808216931b4598cd5463ce2925fd9af92c53b149cc5ce8489a173",
+    ),
+}
+
+
+def _payload(tag):
+    _, digest, member = ARTIFACTS[tag]
+    license_sha, third_party_sha = _NOTICES[tag]
+    return {"LICENSE.txt": license_sha, "THIRD-PARTY-LICENSES.txt": third_party_sha,
+            Path(member).name: digest}
+
+
+def _valid(path, digest):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 32 * 1024 * 1024:
+        return False
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest() == digest
+
+
+def _assets() -> Path | None:
+    if getattr(sys, "frozen", False) and sys.platform == "darwin":
+        return Path(sys.executable).parent.parent / "Resources/assets"
+    if (ROOT / ".installed").is_file():
+        return ROOT / "assets"
+    return None
+
+
+def bundled_server(tag: str) -> Path | None:
+    """Cheap UI presence check. install_server verifies bytes before use."""
+    assets = _assets()
+    if assets is not None:
+        path = assets / "vcclient" / Path(ARTIFACTS[tag][2]).name
+        if path.is_file() and not path.is_symlink():
+            return path
+    return None
+
+
+def verify_bundle(assets: Path, tag: str) -> None:
+    folder = assets / "vcclient"
+    files = _payload(tag)
+    if (folder.is_symlink() or not folder.is_dir()
+            or {file.name for file in folder.iterdir()} != set(files)
+            or not all(_valid(folder / name, digest) for name, digest in files.items())):
+        raise RuntimeError("内置变声引擎或许可文件校验失败，请重新安装 AI映像。")
+
+
+def bundle(assets: Path, tag: str) -> None:
+    """Build from a verified cache or pristine release. Never copy the voice data tree."""
+    source = ROOT / "runtime/voice" / tag
+    files = _payload(tag)
+    target = assets / "vcclient"
+    target.mkdir(parents=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        if not all(_valid(source / name, digest) for name, digest in files.items()):
+            source = install_server(Path(tmp), tag).parent
+        for name in files:
+            shutil.copyfile(source / name, target / name)
+    verify_bundle(assets, tag)
 
 
 def system_tag() -> str:
@@ -44,34 +113,44 @@ def install_server(directory: Path, tag: str | None = None, archive: Path | None
     checksum, exe_checksum, member = ARTIFACTS[tag]
     folder = directory / tag
     binary = folder / Path(member).name
-    if binary.is_file() and hashlib.sha256(binary.read_bytes()).hexdigest() == exe_checksum:
+    if _valid(binary, exe_checksum) and os.access(binary, os.X_OK):
         return binary
-    if cached_only:
+    assets = _assets() if archive is None else None
+    if cached_only and assets is None:
         raise RuntimeError("本机变声引擎缺失或校验失败，请先准备变声组件。")
 
     name = f"vcclient-{VERSION}-{tag}"
     source = f"https://github.com/w-okada/voice-changer/releases/download/v.{VERSION}/{name}.zip"
-    folder.mkdir(parents=True, exist_ok=True)
     try:
+        folder.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=folder) as tmp:
-            if archive is None:
-                archive = Path(tmp) / f"{name}.zip"
-                with urllib.request.urlopen(source, timeout=60) as response:
-                    raw = response.read(32 * 1024 * 1024)
-                archive.write_bytes(raw)
-            if hashlib.sha256(archive.read_bytes()).hexdigest() != checksum:
-                raise RuntimeError("VCClient 安装包校验失败，请重试。")
-            # Only extract the headless engine and its notices. The GUI is ours.
-            with zipfile.ZipFile(archive) as bundle:
-                for part in ("LICENSE.txt", "THIRD-PARTY-LICENSES.txt", member):
-                    path = Path(tmp) / Path(part).name
-                    path.write_bytes(bundle.read(f"{name}/{part}"))
-                    if part == member:
-                        if hashlib.sha256(path.read_bytes()).hexdigest() != exe_checksum:
-                            raise RuntimeError("VCClient 文件校验失败。")
-                        path.chmod(0o755)
-                    os.replace(path, folder / path.name)
+            stage = Path(tmp)
+            files = _payload(tag)
+            if assets is not None:
+                verify_bundle(assets, tag)
+                for part in files:
+                    shutil.copyfile(assets / "vcclient" / part, stage / part)
+            else:
+                if archive is None:
+                    archive = stage / f"{name}.zip"
+                    with urllib.request.urlopen(source, timeout=60) as response:
+                        if not response.geturl().startswith("https://"):
+                            raise RuntimeError("变声引擎仅支持 HTTPS 下载。")
+                        archive.write_bytes(response.read(32 * 1024 * 1024 + 1))
+                if not _valid(archive, checksum):
+                    raise RuntimeError("VCClient 安装包校验失败，请重试。")
+                with zipfile.ZipFile(archive) as release:
+                    for part in ("LICENSE.txt", "THIRD-PARTY-LICENSES.txt", member):
+                        (stage / Path(part).name).write_bytes(release.read(f"{name}/{part}"))
+            # Verify all staged bytes before replacing any file. Publish the executable last.
+            if not all(_valid(stage / part, digest) for part, digest in files.items()):
+                raise RuntimeError("VCClient 引擎或许可文件校验失败。")
+            (stage / binary.name).chmod(0o755)
+            for part in files:
+                os.replace(stage / part, folder / part)
     except OSError as exc:
+        if assets is not None:
+            raise RuntimeError("无法展开内置变声引擎，请检查磁盘空间与个人目录权限。") from exc
         raise RuntimeError(f"无法安装 VCClient {VERSION}，请检查网络和目录权限。{exc}") from exc
     return binary
 

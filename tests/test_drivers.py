@@ -2,7 +2,9 @@
 
 import hashlib
 import io
+import os
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -171,8 +173,110 @@ class DownloadTests(TestCase):
         with (
             patch.object(drivers.sys, "platform", "darwin"),
             patch.dict(drivers._PACKAGES, {("darwin", "vbmac"): info}),
+            patch.object(drivers, "_hdiutil") as command,
         ):
             dmg = drivers.fetch("vbmac", self.folder, self.progress, lambda: False)
+        command.assert_not_called()
         self.assertEqual(dmg.name, new)
         self.assertEqual(dmg.stat().st_size, 2366044)
         self.assertFalse((self.folder / old).exists())
+
+
+class MacCableTests(TestCase):
+    """Simulate a private mount without invoking hdiutil, even on a Mac."""
+
+    def setUp(self):
+        self.folder = Path(self.enterContext(TemporaryDirectory()))
+        self.image = bytes(2366044)
+        self.package = b"test driver"
+        self.volume = None
+        self.zip = self.folder / "driver.zip"
+        with zipfile.ZipFile(self.zip, "w", zipfile.ZIP_DEFLATED) as bundle:
+            bundle.writestr("VBCable_MACDriver_Pack108.dmg", self.image)
+        digest = hashlib.sha256(self.zip.read_bytes()).hexdigest()
+        info = ("https://example.org/driver.zip", digest, self.zip.stat().st_size)
+        self.enterContext(patch.object(drivers.sys, "platform", "darwin"))
+        self.enterContext(patch.dict(drivers._PACKAGES, {("darwin", "vbmac"): info}))
+        self.enterContext(patch.multiple(
+            drivers, _VB_MAC_ZIP_SHA=digest, _VB_MAC_DMG_SHA=hashlib.sha256(self.image).hexdigest(),
+            _VB_MAC_PKG_SIZE=len(self.package), _VB_MAC_PKG_SHA=hashlib.sha256(self.package).hexdigest(),
+        ))
+        self.enterContext(patch.object(type(self.folder), "is_mount", autospec=True,
+                                       side_effect=lambda p: p == self.volume))
+        self.command = self.enterContext(patch.object(drivers, "_hdiutil", side_effect=self.mount))
+        self.network = self.enterContext(patch.object(drivers.urllib.request, "urlopen"))
+
+    def mount(self, verb, *args):
+        if verb == "attach":
+            self.assertEqual(args[:-2], ("-readonly", "-nobrowse", "-noautoopen", "-mountpoint"))
+            path, image = args[-2:]
+            self.assertEqual(image.read_bytes(), self.image)
+            self.assertNotEqual(image.parent, self.folder)
+            self.assertEqual(list(path.iterdir()), [])
+            if os.name == "posix":
+                self.assertEqual(path.parent.stat().st_mode & 0o077, 0)
+            self.volume = path
+            (path / drivers._VB_MAC_PKG).write_bytes(self.package)
+        else:
+            self.assertEqual(verb, "detach")
+            self.assertEqual(args[-1], self.volume)
+            (self.volume / drivers._VB_MAC_PKG).unlink()
+            self.volume = None
+
+    def fetch(self, cancelled=lambda: False):
+        return drivers.fetch("vbmac", self.folder, lambda text: None, cancelled, offline=True)
+
+    def test_verified_installer_reused_without_archive_and_repaired_from_zip(self):
+        result = self.fetch()
+        self.assertEqual(result, self.folder / "vb-cable-installer.pkg")
+        self.assertEqual(result.read_bytes(), self.package)
+        self.assertIsNone(self.volume)
+        first_mount = self.command.call_args_list[0].args[-2]
+        self.assertFalse(first_mount.parent.exists())
+        result.write_bytes(b"bad package")
+        self.assertEqual(self.fetch().read_bytes(), self.package)
+        self.assertNotEqual(first_mount, self.command.call_args_list[2].args[-2])
+        self.zip.unlink()
+        self.assertEqual(self.fetch(), result)
+        self.assertEqual(self.command.call_count, 4)
+        self.network.assert_not_called()
+
+    def test_wrong_image_never_mounted(self):
+        with patch.object(drivers, "_VB_MAC_DMG_SHA", "0" * 64), self.assertRaisesRegex(ValueError, "校验失败"):
+            self.fetch()
+        self.command.assert_not_called()
+        self.assertEqual(list(self.folder.iterdir()), [self.zip])
+
+    def test_rejects_modified_package_and_falls_back_to_verified_image(self):
+        self.package = b"bad package"
+        result = self.fetch()
+        self.assertIsNone(self.volume)
+        self.assertEqual(result.suffix, ".dmg")
+        self.assertEqual(result.read_bytes(), self.image)
+        self.assertFalse((self.folder / drivers._VB_MAC_PKG).exists())
+
+    def test_attach_timeout_still_detaches_our_volume_and_falls_back(self):
+        def timeout(verb, *args):
+            self.mount(verb, *args)
+            if verb == "attach":
+                raise subprocess.TimeoutExpired("hdiutil", 25)
+        self.command.side_effect = timeout
+        self.assertEqual(self.fetch().suffix, ".dmg")
+        self.assertIsNone(self.volume)
+        self.assertEqual(self.command.call_count, 2)
+
+    def test_cancel_after_attach_cleans_mount_without_offering_any_file(self):
+        with self.assertRaises(InterruptedError):
+            self.fetch(lambda: self.volume is not None)
+        self.assertIsNone(self.volume)
+        self.assertEqual(list(self.folder.iterdir()), [self.zip])
+
+    def test_busy_mount_is_retried_only_at_our_new_private_path(self):
+        def busy(verb, *args):
+            if verb == "detach" and "-force" not in args:
+                raise subprocess.CalledProcessError(1, "hdiutil")
+            self.mount(verb, *args)
+        self.command.side_effect = busy
+        self.assertEqual(self.fetch().suffix, ".pkg")
+        self.assertEqual(self.command.call_count, 3)
+        self.assertIsNone(self.volume)

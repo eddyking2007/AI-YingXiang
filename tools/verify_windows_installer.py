@@ -14,7 +14,7 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from studio import superres
+from studio import superres, vcclient
 from tools.build_windows_installer import TARGET, WORK
 from tools.windows_runtime import resolve
 
@@ -70,6 +70,9 @@ def verify_payload(app: Path, runtime: Path):
             check_pe(file)
     model = app / "assets" / superres.NAME
     check(superres.valid(model), "安装包中的 Real-ESRGAN 模型缺失或校验失败。")
+    vcclient.verify_bundle(app / "assets", "windows-x86_64")
+    check_pe(app / "assets/vcclient/vcclient-server.exe")
+    print("核对通过。内置 VCClient x64 服务和两份许可声明。")
     for file in app.rglob("*"):
         if file == model:
             continue

@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
-from .vcclient import ARTIFACTS, VERSION, install_server, supervise, system_tag
+from .vcclient import ARTIFACTS, VERSION, bundled_server, install_server, supervise, system_tag
 
 
 def can_scan_offline(root: Path) -> bool:
@@ -24,8 +24,9 @@ def can_scan_offline(root: Path) -> bool:
         tag = system_tag()
         folder = Path(root) / "runtime" / "voice"
         shared = folder / "data" / "shared"
+        engine = bundled_server(tag) or folder / tag / Path(ARTIFACTS[tag][2]).name
         return (
-            (folder / tag / Path(ARTIFACTS[tag][2]).name).is_file()
+            engine.is_file() and engine.stat().st_size > 0
             and (shared / "hubert_base.pt").stat().st_size == 189507909
             and (shared / "astraf0.pt").stat().st_size == 4335412
         )

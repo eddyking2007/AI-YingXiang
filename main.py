@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from studio import __version__
 from studio.visuals import STYLE
 from studio.window import Studio
-from studio.setup import WIZARD_KEY
+from studio.setup import should_show_setup
 
 ROOT = Path(__file__).resolve().parent
 
@@ -74,7 +74,7 @@ def run():
     result = 0
     if not smoke:
         QTimer.singleShot(800, window.updates.startup)
-    if not smoke and not window.prefs.value(WIZARD_KEY, False, type=bool):
+    if not smoke and should_show_setup(window.prefs):
         QTimer.singleShot(0, window.setup_components)
     if smoke:
         import pyvirtualcam

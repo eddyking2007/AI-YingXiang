@@ -909,7 +909,7 @@ class Studio(QWidget):
             self.hint("请先停止预览、输出或音色下载，再打开安装与检测。")
             return
         wizard = Setup(self)
-        wizard.exec()
+        completed = wizard.exec() == QDialog.Accepted and not wizard.skipped
         self.prefs.setValue(WIZARD_KEY, True)
         wizard.deleteLater()
         self.local_voice = has_local_voice(self.root)
@@ -918,8 +918,16 @@ class Studio(QWidget):
         if not self.video and not self.closing:
             self.refresh_cams()
             self.select_mode(mode_index(self.prefs), user=False)
-            if self.mode != FACE and self.sound.activated and not self.sound.pending:
+            if self.mode != FACE and (self.sound.activated or (completed and self.local_voice)) and not self.sound.pending:
                 self.sound.refresh_devices()
+            if completed and not self.card_return:
+                if self.mode == VOICE:
+                    self.hint("请确认麦克风和虚拟声卡，点「开启微信变声」。微信的麦克风也要选虚拟声卡。")
+                elif self.using_card:
+                    self.hint("目前选中了测试卡。请连接并选择实体摄像头，再选照片预览。")
+                else:
+                    first = "点「开始预览」确认效果。" if self.photo else "先点「选择照片」，再点「开始预览」。"
+                    self.hint(first + "开启输出后，微信摄像头请选择 OBS Virtual Camera。")
 
     def guide(self):
         dialog = QDialog(self)

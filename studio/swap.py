@@ -262,6 +262,74 @@ def _protect_mouth(base, enhanced):
     return enhanced
 
 
+@lru_cache(maxsize=2)
+def _lip_grid(scale):
+    y, x = np.indices((40 * scale, 64 * scale), dtype=np.float32)
+    return 31.5 + (x + 0.5) / scale, 71.5 + (y + 0.5) / scale
+
+
+def _correct_corners(face, corners):
+    """Relight the generated lip corners, never paste through the camera mouth.
+
+    Track the two endpoints in aligned 128-space. The synthesized crease can
+    end several pixels inside the detector landmarks, especially on a smile.
+    Use a continuous weight instead of choosing a single darkest pixel.
+    """
+    (lx, ly), (rx, ry) = np.asarray(corners, dtype=np.float32)
+    width = rx - lx
+    if not (16 <= width <= 48 and 36 < lx < rx < 92 and 80 < min(ly, ry)
+            and max(ly, ry) < 104 and abs(ry - ly) < 13):
+        return face
+    scale = face.shape[0] // 128
+    box = np.s_[72 * scale:112 * scale, 32 * scale:96 * scale]
+    area = face[box]
+    gray = cv2.cvtColor(area, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    x, y = _lip_grid(scale)
+    # Estimate light independently on each side. Use only generated skin
+    # outside the lips. Averaging an area avoids anchor-dependent flicker.
+    def side_light(cx, cy, direction):
+        side = (x - cx) * direction
+        w = _smoothstep((side + 2) / 5) * _smoothstep((10 - side) / 4)
+        w *= _smoothstep((cy - y + 4) / 5) * _smoothstep((y - cy + 10) / 5)
+        return (gray * w).sum() / max(1, w.sum())
+
+    left = side_light(lx, ly, -1)
+    right = side_light(rx, ry, 1)
+    t = (x - lx) / width
+    skin = np.maximum(1, left + (right - left) * _smoothstep(t))
+    across = np.abs(2 * t - 1)
+    height = y - (ly + t * (ry - ly))
+    band = _smoothstep((8 - np.abs(height)) / 5)
+    band *= _smoothstep((1.46 - across) / 0.32) * _smoothstep((y - 78) / 5)
+    corner = _smoothstep((across - 0.32) / 0.48)
+    # A thin, closed seam needs some relief too. As the dark cavity gets
+    # taller, fade that relief out continuously, leaving the interior alone.
+    relative = gray / skin
+    inner = _smoothstep((0.54 - across) / 0.20) * band
+    depth = (inner * _smoothstep((0.42 - relative) / 0.22)).sum() / max(1, inner.sum())
+    closed = 1 - _smoothstep((depth - 0.09) / 0.22)
+    # Keep the depth of broad areas of oral shadow, even when teeth split
+    # the cavity in two. A short angular crease gets more correction.
+    dark = _smoothstep((0.57 - relative) / 0.32)
+    extent = cv2.blur(dark, (2 * scale + 1, 8 * scale + 1))
+    wide = _smoothstep((extent - 0.22) / 0.51)
+    strength = 0.16 * closed + corner * (0.39 + 0.045 * closed)
+    strength *= 1 - 0.35 * wide
+    # Compress only the shadow tail. Keep a nonzero slope in deep tones so
+    # a dark wedge becomes a shaded lip crease rather than a flat grey patch.
+    deficit = np.maximum(0.72 * skin - gray, 0)
+    curve = deficit * deficit / (deficit + 0.18 * skin + 1)
+    lift = np.minimum(curve, 62) * band * strength
+    # Warm neutral black from the synthesis model. Taper the correction for
+    # naturally saturated lips. Tooth highlights receive exactly zero gain.
+    red = cv2.subtract(area[:, :, 2], area[:, :, 1], dtype=cv2.CV_32F)
+    warm = lift * (1 - _smoothstep((red - 12) / 26))
+    adjustment = np.dstack((lift - 0.02 * warm, lift - 0.20 * warm, lift + 0.40 * warm))
+    result = face.copy()
+    result[box] = cv2.add(area, adjustment, dtype=cv2.CV_8U)
+    return result
+
+
 def _detail(face):
     # A bounded luma-only enhancement for the fast path.
     gray = cv2.cvtColor(face, cv2.COLOR_BGR2GRAY)
@@ -502,7 +570,9 @@ class SwapEngine:
             self.status = "请先选择有效的单人照片"
             return None
         try:
-            crop, matrix = _align(frame_bgr, self._locate(frame_bgr, self._live_side), 128)
+            points = self._locate(frame_bgr, self._live_side)
+            crop, matrix = _align(frame_bgr, points, 128)
+            corners = points[3:] @ matrix[:, :2].T + matrix[:, 2]
             data = cv2.dnn.blobFromImage(crop, 1 / 255, swapRB=True)
             inputs = {
                 self._image.name: data.astype(_input_type(self._image), copy=False),
@@ -525,6 +595,7 @@ class SwapEngine:
                     self._restorer = None
             if not self.enhancing:
                 face = _detail(face)
+            face = _correct_corners(face, corners)
             result = _composite(frame_bgr, face, matrix, mask)
         except ValueError as error:
             self.tracking_miss = isinstance(error, DetectionMiss)

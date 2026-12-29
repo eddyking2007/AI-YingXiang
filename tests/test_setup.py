@@ -6,19 +6,30 @@ from unittest.mock import patch
 import tempfile
 from pathlib import Path
 import time
+from threading import Event
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QSettings, Qt
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QDialog
 
 from studio.window import Studio
-from studio.setup import Setup, SAMPLE, VOICE_KEY, VOICE_TERMS, has_local_voice
+from studio.setup import (
+    RESUME_KEY, SAMPLE, VOICE_KEY, VOICE_TERMS, WIZARD_KEY, Setup,
+    has_local_voice, should_show_setup,
+)
 from studio.modes import BOTH, FACE, VOICE, MODE_KEY
-from studio.models import TERMS_KEY
+from studio.models import FILES, TERMS_KEY, TERMS
 import main
 
 app = QApplication.instance() or QApplication([])
+
+
+def voice_file(path):
+    path.parent.mkdir(exist_ok=True, parents=True)
+    sizes = {"hubert_base.pt": 189507909, "astraf0.pt": 4335412}
+    with path.open("wb") as stream:
+        stream.truncate(sizes.get(path.name, 1))
 
 
 def until(fn):
@@ -96,7 +107,9 @@ class SetupTests(TestCase):
             self.assertEqual(fetch.call_args.args[0], "vbmac" if sys.platform == "darwin" else "cable")
             launch.assert_not_called()
             self.assertEqual(d.outcome["cable"], "installer")
-            d.actions["cable"].click()
+            self.assertTrue(d.actions["cable"].isHidden())
+            self.assertIn("声卡安装包", d.start.text())
+            d.start.click()
             launch.assert_called_once()
 
     def test_bad_network_can_retry_without_opening_installer(self):
@@ -299,11 +312,10 @@ class SetupTests(TestCase):
         for item in ("macos-arm64/vcclient-server", "data/shared/hubert_base.pt", "data/shared/astraf0.pt",
                      "data/models/tone/meta.json", "data/models/tone/voice.pth"):
             path = folder / item
-            path.parent.mkdir(exist_ok=True, parents=True)
-            path.write_bytes(b"x")
+            voice_file(path)
         self.studio.prefs.setValue(MODE_KEY, VOICE)
         with (
-            patch("studio.setup.vcclient.system_tag", return_value="macos-arm64"),
+            patch("studio.voice.system_tag", return_value="macos-arm64"),
             patch("urllib.request.urlopen", side_effect=AssertionError("unexpected network")),
         ):
             d = self.make(cable=True)
@@ -347,7 +359,203 @@ class SetupTests(TestCase):
             sound.update_list(inventory)
             until(lambda: not d.pending_voice)
             self.assertEqual(d.outcome["voice"], "ready")
-            d.rescan.click()
-            until(lambda: not d.job)
+            self.assertEqual(d.result(), QDialog.Accepted)
+            d = self.make(cable=True)
             self.assertEqual(d.start.text(), "进入主界面")
             action.assert_called_once()
+
+    def test_three_modes_are_visible_and_terms_match_the_selected_features(self):
+        d = self.make()
+        self.assertLessEqual(d.height(), 625)
+        self.assertLessEqual(d.width(), 900)
+        self.assertTrue(all(b.isVisible() for b in d.mode.group.buttons()))
+        self.assertIn(TERMS, d.terms.text())
+        self.assertIn(VOICE_TERMS, d.terms.text())
+        self.assertTrue(d.terms.openExternalLinks())
+        self.assertEqual(d.start.text(), "同意并一键准备")
+        d.mode.group.button(FACE).click()
+        self.assertTrue(d.demo.isVisible())
+        self.assertEqual(d.selected(), {"face", "obs"})
+        self.assertIn(TERMS, d.terms.text())
+        self.assertNotIn(VOICE_TERMS, d.terms.text())
+        d.mode.group.button(VOICE).click()
+        self.assertTrue(d.demo.isHidden())
+        self.assertEqual(d.selected(), {"voice", "cable"})
+        self.assertNotIn(TERMS, d.terms.text())
+        self.assertIn(VOICE_TERMS, d.terms.text())
+        d.skip.click()
+        self.assertFalse(d.prefs.contains(VOICE_KEY))
+        self.assertFalse(d.prefs.contains(TERMS_KEY))
+
+    def test_face_only_one_click_no_voice_no_extra_confirmation(self):
+        d = self.make(obs=True)
+        d.mode.group.button(FACE).click()
+        with (patch("studio.setup.models.prepare") as download,
+              patch.object(d.sound, "activate") as voice,
+              patch("studio.setup.drivers.fetch") as driver):
+            d.start.click()
+            until(lambda: not d.job and not d.isVisible())
+            download.assert_called_once()
+            voice.assert_not_called()
+            driver.assert_not_called()
+        self.assertTrue(d.prefs.value(TERMS_KEY, type=bool))
+        self.assertFalse(d.prefs.contains(VOICE_KEY))
+        self.assertFalse(d.prefs.contains(RESUME_KEY))
+        self.assertEqual(d.result(), QDialog.Accepted)
+
+    def test_cached_face_only_accepts_terms_without_any_work(self):
+        self.studio.prefs.setValue(MODE_KEY, FACE)
+        with patch("studio.setup.models.verify", return_value=True):
+            d = self.make(obs=True)
+        self.assertEqual(d.start.text(), "同意并继续")
+        with patch.object(d, "run_tasks") as work:
+            d.start.click()
+            work.assert_not_called()
+        self.assertTrue(d.prefs.value(TERMS_KEY, type=bool))
+        self.assertEqual(d.result(), QDialog.Accepted)
+
+    def test_cached_models_are_not_all_counted_as_missing(self):
+        with patch("studio.setup.models.verify", side_effect=[True, True, False]):
+            d = self.make()
+        missing = list(FILES.values())[-1][0]
+        self.assertIn(f"{missing / 1e6:.0f} MB", d.states["face"].text())
+        self.assertEqual(d.remaining_bytes, missing)
+
+    def test_network_jobs_overlap_without_auto_opening_an_installer(self):
+        d = self.make()
+        d.mode.group.button(FACE).click()
+        driver_started = Event()
+        overlap = []
+
+        def face(*_):
+            overlap.append(driver_started.wait(2))
+
+        def driver(*_):
+            driver_started.set()
+            return self.root / "obs"
+
+        with (patch("studio.setup.models.prepare", side_effect=face),
+              patch("studio.setup.drivers.fetch", side_effect=driver),
+              patch("studio.setup.QDesktopServices.openUrl") as launch):
+            d.start.click()
+            until(lambda: not d.job)
+            self.assertEqual(overlap, [True])
+            self.assertTrue(d.isVisible())
+            self.assertIn("摄像头安装包", d.start.text())
+            self.assertTrue(d.actions["obs"].isHidden())
+            self.assertIn("1 / 2", d.summary_title.text())
+            launch.assert_not_called()
+
+    def test_resume_after_external_install_and_explicit_skip(self):
+        prefs = self.studio.prefs
+        self.assertTrue(should_show_setup(prefs))
+        prefs.setValue(WIZARD_KEY, True)
+        self.assertFalse(should_show_setup(prefs))
+        prefs.setValue(MODE_KEY, FACE)
+        prefs.setValue(TERMS_KEY, True)
+        package = self.root / "obs.dmg"
+        package.touch()
+        with (patch("studio.setup.models.verify", return_value=True),
+              patch("studio.setup.drivers.fetch", return_value=package),
+              patch("studio.setup.QDesktopServices.openUrl", return_value=True)):
+            d = self.make()
+            d.start.click()
+            self.assertTrue(should_show_setup(prefs))
+            self.assertTrue(d.start.isVisible())
+            d.skip.click()
+            self.assertFalse(should_show_setup(prefs))
+            prefs.setValue(RESUME_KEY, True)
+            resumed = self.make(obs=True)
+            self.assertEqual(resumed.result(), QDialog.Accepted)
+            self.assertFalse(should_show_setup(prefs))
+
+    def test_unchanged_face_models_skip_foreground_rehash_but_removal_invalidates(self):
+        folder = self.root / "runtime/models"
+        folder.mkdir(parents=True)
+        for key in FILES:
+            target = folder / Path(key).name
+            target.touch()
+        with patch("studio.setup.models.verify", return_value=True) as verify:
+            d = self.make(obs=True, cable=True)
+            verify.reset_mock()
+            d.check_on_return()
+            until(lambda: not d.job)
+            verify.assert_not_called()
+            target.unlink()
+            verify.side_effect = lambda path, *_: path.exists()
+            d.check_on_return()
+            until(lambda: not d.job)
+            self.assertEqual(verify.call_count, len(FILES))
+            self.assertEqual(d.outcome["face"], "missing")
+
+    def test_bundled_engine_reuses_existing_voice_without_starting_or_downloading(self):
+        folder = self.root / "runtime/voice/data"
+        for item in ("shared/hubert_base.pt", "shared/astraf0.pt", "models/tone/meta.json", "models/tone/voice.pth"):
+            voice_file(folder / item)
+        exe = self.root / "app-engine"
+        exe.write_bytes(b"embedded")
+        self.studio.prefs.setValue(MODE_KEY, VOICE)
+        with (patch("studio.setup.vcclient.system_tag", return_value="macos-arm64"),
+              patch("studio.setup.vcclient.bundled_server", return_value=exe),
+              patch("studio.voice.system_tag", return_value="macos-arm64"),
+              patch("studio.voice.bundled_server", return_value=exe),
+              patch.object(self.studio.sound, "activate") as start):
+            d = self.make(cable=True)
+            self.assertEqual(d.outcome["voice"], "local")
+            self.assertEqual(d.selected(), set())
+            self.assertFalse(d.terms.isVisible())
+            start.assert_not_called()
+
+            exe.write_bytes(b"")
+            self.assertFalse(has_local_voice(self.root))
+            exe.write_bytes(b"embedded")
+            (folder / "shared/astraf0.pt").write_bytes(b"truncated")
+            self.assertFalse(has_local_voice(self.root))
+            d.rescan.click()
+            until(lambda: not d.job)
+            self.assertEqual(d.selected(), {"voice"})
+
+    def test_main_window_points_to_the_next_step_without_starting_media(self):
+        self.studio.discover = lambda: [("Mock Cam", (0, 0))]
+        with (patch("studio.window.Setup") as dialog,
+              patch("studio.window.request_access") as access,
+              patch.object(self.studio.sound, "refresh_devices") as refresh):
+            dialog.return_value.exec.return_value = QDialog.Accepted
+            dialog.return_value.skipped = set()
+            self.studio.prefs.setValue(MODE_KEY, FACE)
+            self.studio.setup_components()
+            self.assertIn("测试卡", self.studio.message.text())
+            self.studio.camera.setCurrentIndex(0)
+            self.studio.setup_components()
+            self.assertIn("选择照片", self.studio.message.text())
+            self.assertIn("OBS Virtual Camera", self.studio.message.text())
+            self.assertTrue(self.studio.prefs.value(WIZARD_KEY, type=bool))
+            refresh.assert_not_called()
+            self.studio.prefs.setValue(MODE_KEY, VOICE)
+            with patch("studio.window.has_local_voice", return_value=True):
+                self.studio.setup_components()
+                refresh.assert_called_once_with()
+                self.assertIn("开启微信变声", self.studio.message.text())
+            access.assert_not_called()
+            self.assertIsNone(self.studio.video)
+            self.assertFalse(self.studio.audio_active)
+
+    def test_confirming_only_face_terms_keeps_unfinished_installer_available(self):
+        package = self.root / "obs.dmg"
+        package.touch()
+        self.studio.prefs.setValue(MODE_KEY, FACE)
+        with (patch("studio.setup.models.verify", return_value=True),
+              patch("studio.setup.drivers.fetch", return_value=package),
+              patch("studio.setup.QDesktopServices.openUrl") as launch):
+            d = self.make()
+            self.assertEqual(d.start.text(), "同意并继续")
+            d.start.click()
+            self.assertTrue(d.isVisible())
+            self.assertIn("摄像头安装包", d.start.text())
+            self.assertTrue(d.terms.isHidden())
+            launch.assert_not_called()
+            with patch("studio.setup.drivers.detect", return_value={"obs": True}):
+                d.rescan.click()
+                until(lambda: not d.job)
+                self.assertEqual(d.result(), QDialog.Accepted)
+                self.assertFalse(d.isVisible())

@@ -18,6 +18,11 @@ import urllib.request
 import zipfile
 
 _OBS = "https://github.com/obsproject/obs-studio/releases/download/33.0.3/"
+_VB_MAC_ZIP_SHA = "e46b41c6876995403cb1da37d7c0d566f59edd83aa9fcbcdc3a205eb0b6e05c7"
+_VB_MAC_DMG_SHA = "9de5ecc1bc4df1a7ec179eed4a89d66b3f197081936ec34d58054bd54350aa80"
+_VB_MAC_PKG_SHA = "6d6d90e1393bd5a1d5ae58dd7200b2aea93599021ae59cb3179c8f423bdba7ac"
+_VB_MAC_PKG = "vb-cable-installer.pkg"
+_VB_MAC_PKG_SIZE = 2225330
 # URL, SHA-256, maximum download size. Do not silently follow a new release.
 _PACKAGES = {
     ("darwin", "obs"): (
@@ -32,7 +37,7 @@ _PACKAGES = {
     ),
     ("darwin", "vbmac"): (
         "https://download.vb-audio.com/Download_MAC/VBCable_MACDriver_Pack108.zip",
-        "e46b41c6876995403cb1da37d7c0d566f59edd83aa9fcbcdc3a205eb0b6e05c7",
+        _VB_MAC_ZIP_SHA,
         4544257,
     ),
     ("darwin", "cable"): (
@@ -208,6 +213,87 @@ def _vb_setup(archive, cancelled):
         raise
 
 
+def _verified_mac_pkg(path):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size != _VB_MAC_PKG_SIZE:
+        return False
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest() == _VB_MAC_PKG_SHA
+
+
+def _hdiutil(*args):
+    subprocess.run(
+        ["/usr/bin/hdiutil", *args], check=True, timeout=25,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+
+def _copy_mac_pkg(image, partial, cancelled):
+    # Keep the mount outside the staging directory. A failed detach must never
+    # send a recursive directory cleanup into a mounted filesystem.
+    private = Path(tempfile.mkdtemp(prefix="AIYingXiang-VB-"))
+    mount = private / "volume"
+    try:
+        mount.mkdir(mode=0o700)
+        try:
+            _hdiutil("attach", "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", mount, image)
+            _check(cancelled)
+            if not mount.is_mount():
+                return False
+            source = mount / _VB_MAC_PKG
+            if source.is_symlink() or not source.is_file() or source.stat().st_size != _VB_MAC_PKG_SIZE:
+                return False
+            shutil.copyfile(source, partial)
+        finally:
+            # An attach timeout can still leave a volume mounted. Never detach
+            # an existing user mount, even if it is the same image/version.
+            if mount.is_mount():
+                try:
+                    _hdiutil("detach", mount)
+                except (OSError, subprocess.SubprocessError):
+                    if mount.is_mount():
+                        _hdiutil("detach", "-force", mount)
+    finally:
+        for empty in (mount, private):
+            try:
+                empty.rmdir()
+            except OSError:
+                pass
+    return _verified_mac_pkg(partial)
+
+
+def _vb_mac_setup(archive, expected, progress, cancelled):
+    # The adjacent 107 image is Intel-only. Mount only a pinned 108 image
+    # extracted from the verified official ZIP, never a saved DMG or /Volumes.
+    name = "VBCable_MACDriver_Pack108.dmg"
+    folder = archive.parent
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        with zipfile.ZipFile(archive) as bundle:
+            if bundle.getinfo(name).file_size != 2366044:
+                raise ValueError("Mac 声卡镜像大小不匹配。")
+            data = bundle.read(name)
+        _check(cancelled)
+        image = Path(tmp) / name
+        image.write_bytes(data)
+        if sys.platform == "darwin" and expected == _VB_MAC_ZIP_SHA:
+            if hashlib.sha256(data).hexdigest() != _VB_MAC_DMG_SHA:
+                raise ValueError("Mac 声卡镜像校验失败。")
+            progress("正在提取虚拟声卡安装包…")
+            partial = Path(tmp) / _VB_MAC_PKG
+            try:
+                if _copy_mac_pkg(image, partial, cancelled):
+                    _check(cancelled)
+                    os.replace(partial, folder / _VB_MAC_PKG)
+                    return folder / _VB_MAC_PKG
+            except InterruptedError:
+                raise
+            except (OSError, subprocess.SubprocessError):
+                pass
+            progress("请在声卡镜像内双击安装包。")
+        _check(cancelled)
+        os.replace(image, folder / name)
+        return folder / name
+
+
 def fetch(key: str, folder: Path, progress: Callable[[str], None], cancelled: Callable[[], bool],
           *, offline=False) -> Path | None:
     """Return the installer for an explicit user action. Never open or elevate it."""
@@ -216,6 +302,10 @@ def fetch(key: str, folder: Path, progress: Callable[[str], None], cancelled: Ca
     url, expected, limit = _PACKAGES[sys.platform, key]
     _check(cancelled)
     folder = Path(folder).absolute()
+    if key == "vbmac" and _verified_mac_pkg(folder / _VB_MAC_PKG):
+        _check(cancelled)
+        progress("安装包校验通过。")
+        return folder / _VB_MAC_PKG
     target = folder / url.rsplit("/", 1)[1]
     ready = False
     if target.is_file() and not target.is_symlink() and target.stat().st_size <= limit:
@@ -244,13 +334,5 @@ def fetch(key: str, folder: Path, progress: Callable[[str], None], cancelled: Ca
     _check(cancelled)
     progress("安装包校验通过。")
     if key == "vbmac":
-        # Only the 108 disk image targets Apple Silicon. Ignore the Intel-only image.
-        with zipfile.ZipFile(target) as bundle, tempfile.TemporaryDirectory(dir=folder) as tmp:
-            name = "VBCable_MACDriver_Pack108.dmg"
-            if bundle.getinfo(name).file_size != 2366044:
-                raise ValueError("Mac 声卡镜像大小不匹配。")
-            dmg = Path(tmp) / name
-            dmg.write_bytes(bundle.read(name))
-            os.replace(dmg, folder / name)
-            return folder / name
+        return _vb_mac_setup(target, expected, progress, cancelled)
     return _vb_setup(target, cancelled) if target.suffix == ".zip" else target
