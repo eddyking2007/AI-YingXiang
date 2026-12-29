@@ -10,15 +10,7 @@ from PySide6.QtCore import Qt, QSignalBlocker, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QSlider, QFileDialog, QMessageBox, QDialog
 from .visuals import label, button, Picker
-from .voice import VoiceEngine
-
-
-def virtual_audio(name):
-    """Recognize both ends of common loopbacks, neither is a physical mic."""
-    return any(
-        token in name.lower()
-        for token in ("blackhole", "cable input", "cable output", "vb-audio", "virtual cable", "vb-cable")
-    )
+from .voice import VoiceEngine, can_scan_offline, virtual_audio
 
 
 def call_output(name):
@@ -48,6 +40,7 @@ class AudioWorker(QThread):
 
     def run(self):
         ready = False
+        scan_only = False
         last_rev = -1
         downloading = None
         try:
@@ -62,15 +55,21 @@ class AudioWorker(QThread):
                     continue
                 try:
                     imported = None
-                    if name == "refresh" or (not ready and name != "stop"):
+                    if name == "devices" and not ready:
+                        self.engine.prepare(cached_only=True)
+                        ready = scan_only = True
+                    elif name == "refresh" or (not ready and name != "stop") or (
+                        scan_only and name in ("start", "import_model", "download_sample")
+                    ):
                         info = self.engine.prepare()
+                        scan_only = False
                         if name == "refresh" and info.get("error") and not info.get("ready"):
                             self.engine.retry_download()
                         ready = True
                         last_rev = -1
                     if self.quit_flag.is_set():
                         break
-                    if name not in ("poll", "refresh"):
+                    if name not in ("poll", "refresh", "devices"):
                         result = getattr(self.engine, name)(*args)
                         if name == "import_model":
                             imported = result
@@ -81,7 +80,7 @@ class AudioWorker(QThread):
                     info = self.engine.status()
                     if name == "start" and info["state"] == "stopped":
                         raise RuntimeError("变声未启动，请重新检查音色和设备。")
-                    if info["models_rev"] != last_rev or name == "import_model" or downloading:
+                    if info["models_rev"] != last_rev or name in ("devices", "import_model") or downloading:
                         inv = self.engine.inventory()
                         if imported:
                             inv["imported"] = imported
@@ -100,7 +99,7 @@ class AudioWorker(QThread):
                         ready = False
                     self.status.emit(info)
                 except Exception as exc:
-                    if name in ("refresh", "poll"):
+                    if name in ("refresh", "devices", "poll"):
                         ready = False
                     downloading = None
                     if name in ("poll", "start", "set_pitch"):
@@ -119,6 +118,7 @@ class Sound(QWidget):
 
     def __init__(self, root, prefs):
         super().__init__()
+        self.root = Path(root)
         self.worker = AudioWorker(root)
         self.worker.inventory.connect(self.update_list)
         self.worker.status.connect(self.update_status)
@@ -173,7 +173,7 @@ class Sound(QWidget):
         row = QHBoxLayout()
         row.addWidget(label("麦克风输入", "key"))
         row.addStretch()
-        self.refresh = button("刷新设备", self.reload, "link", 24)
+        self.refresh = button("刷新设备", self._refresh_clicked, "link", 24)
         row.addWidget(self.refresh)
         l.addLayout(row)
         self.source = Picker()
@@ -215,6 +215,21 @@ class Sound(QWidget):
         if self.pending or self.wanted_sample or self.state in ("running", "loading", "starting"):
             return
         self.action("refresh")
+
+    def refresh_devices(self) -> bool:
+        """Rescan on foreground/manual refresh, without starting media or a download."""
+        if self.pending or self.wanted_sample or self.state in ("running", "loading", "starting"):
+            return False
+        if not self.activated and not can_scan_offline(self.root):
+            return False
+        self.action("devices")
+        return True
+
+    def _refresh_clicked(self):
+        if self.fail_note or self.state == "error":
+            self.reload()
+        else:
+            self.refresh_devices()
 
     def tune(self, n):
         self.pitch_value.setText(f"{n:+} 半音" if n else "0 半音")
@@ -288,6 +303,7 @@ class Sound(QWidget):
         if self.pending:
             return {
                 "refresh": "正在准备变声组件和音频设备…",
+                "devices": "正在重新检测麦克风和输出设备…",
                 "import_model": "正在导入音色…",
                 "start": "正在启动变声…",
                 "stop": "正在停止变声…",
@@ -306,8 +322,11 @@ class Sound(QWidget):
             return "上次音色已不可用。请重新选择或导入本地音色。"
         if not self.current_model():
             if self.select_sample():
+                if not any(self.models.itemData(i)[0] == "local" for i in range(self.models.count())
+                           if self.models.itemData(i)):
+                    return "本机还没有音色，变声未启动。请下载所选音色或导入本地音色。"
                 return "请先下载所选音色，或导入本地音色。"
-            return "请先选择音色，或点「导入本地音色」。"
+            return "变声未启动。请先选择音色，或点「导入本地音色」。"
         if not self.source.currentData() or virtual_audio(self.source.currentText()):
             if "inputs" in self._missing_devices:
                 return "上次的麦克风已断开。请重新选择或连接后刷新设备。"
@@ -437,7 +456,7 @@ class Sound(QWidget):
         ctrl.addItem("请选择麦克风" if is_mic else "请选择虚拟声卡或耳机", None)
         candidates = []
         for obj in devices:
-            if is_mic and virtual_audio(obj["name"]):
+            if virtual_audio(obj["name"]) and (is_mic or not call_output(obj["name"])):
                 continue
             ctrl.addItem(obj["name"], obj["id"])
             if (is_mic and obj.get("default")) or (

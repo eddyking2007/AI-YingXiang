@@ -27,6 +27,32 @@ def archive(*names):
 
 
 class DeviceDetection(TestCase):
+    def test_mac_installation_is_independent_of_virtual_devices(self):
+        with (
+            patch.object(drivers.sys, "platform", "darwin"),
+            patch.object(Path, "is_file", autospec=True, side_effect=lambda path: path.as_posix() == "/Applications/OBS.app/Contents/MacOS/OBS"),
+            patch.object(Path, "is_dir", autospec=True, side_effect=lambda path: path.name == "VBCable.driver"),
+            patch.object(drivers, "_cameras", return_value=[]),
+            patch.object(drivers, "_mac_audio", return_value=[]),
+        ):
+            self.assertEqual(drivers.installed(), {"obs": Path("/Applications/OBS.app"), "cable": True})
+            self.assertEqual(drivers.detect(), {"obs": False, "cable": False})
+
+    def test_windows_default_install_and_driver_store_service(self):
+        with (
+            TemporaryDirectory() as folder,
+            patch.object(drivers.sys, "platform", "win32"),
+            patch.object(drivers, "_windows_registered", return_value=(None, True)) as registry,
+            patch.dict(drivers.os.environ, {"ProgramFiles": folder, "ProgramW6432": folder, "SystemRoot": folder}),
+        ):
+            exe = Path(folder) / "obs-studio/bin/64bit/obs64.exe"
+            exe.parent.mkdir(parents=True)
+            exe.touch()
+            self.assertEqual(drivers.installed(), {"obs": exe, "cable": True})
+            exe.unlink()
+            registry.return_value = (None, False)
+            self.assertEqual(drivers.installed(), {"obs": None, "cable": False})
+
     def test_mac(self):
         with (
             patch.object(drivers.sys, "platform", "darwin"),

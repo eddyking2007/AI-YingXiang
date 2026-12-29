@@ -100,6 +100,57 @@ def detect() -> dict[str, bool]:
     return found
 
 
+def _windows_registered():
+    """OBS can be installed outside Program Files. Check the VB-CABLE service too."""
+    try:
+        import winreg
+    except ImportError:
+        return None, False
+    obs = None
+    cable = False
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\OBS Studio") as key:
+            value, _ = winreg.QueryValueEx(key, None)
+            if value and Path(value).is_absolute():
+                obs = Path(value) / "bin/64bit/obs64.exe"
+    except OSError:
+        pass
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services\VBAudioVACMME"):
+            cable = True
+    except OSError:
+        pass
+    return obs, cable
+
+
+def installed() -> dict[str, Path | bool | None]:
+    """Recognize installed software independently of enumerated virtual devices.
+
+    The OBS path is suitable for an explicit user request to open the installed
+    application. A file or service alone never marks a device as available.
+    """
+    obs = None
+    cable = False
+    if sys.platform == "darwin":
+        for base in (Path("/Applications"), Path.home() / "Applications"):
+            bundle = base / "OBS.app"
+            if (bundle / "Contents/MacOS/OBS").is_file():
+                obs = bundle
+                break
+        hal = Path("/Library/Audio/Plug-Ins/HAL")
+        cable = any((hal / name).is_dir() for name in ("VBCable.driver", "BlackHole2ch.driver"))
+    elif sys.platform == "win32":
+        registered, cable = _windows_registered()
+        roots = [Path(os.environ[k]) for k in ("ProgramW6432", "ProgramFiles") if os.environ.get(k)]
+        candidates = [registered, *(r / "obs-studio/bin/64bit/obs64.exe" for r in roots)]
+        obs = next((p for p in candidates if p and p.is_file()), None)
+        # Older drivers live in System32; newer drivers run from DriverStore.
+        if not cable and os.environ.get("SystemRoot"):
+            folder = Path(os.environ["SystemRoot"]) / "System32/drivers"
+            cable = any((folder / f"vbaudio_cable64_{version}.sys").is_file() for version in ("win10", "win7"))
+    return {"obs": obs, "cable": cable}
+
+
 def _check(cancelled):
     if cancelled():
         raise InterruptedError("已取消下载安装包。")

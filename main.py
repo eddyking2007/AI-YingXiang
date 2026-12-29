@@ -42,6 +42,9 @@ def run():
         QMessageBox.information(None, "AI映像", "AI映像已在运行，请切换到原窗口。")
         return 1
     try:
+        if "--check-inputs" in sys.argv:
+            from studio.inputs import check_inputs
+            return check_inputs(app)
         if "--check-models" in sys.argv:
             from tools.self_check import check as check_models
 

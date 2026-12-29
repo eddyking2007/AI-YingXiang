@@ -37,6 +37,7 @@ def until(f):
 
 class DesktopTests(TestCase):
     def setUp(self):
+        self.enterContext(patch("studio.window.request_access"))
         self.temp = TemporaryDirectory()
         self.root = Path(self.temp.name)
         self.settings = QSettings(str(self.root / "prefs.ini"), QSettings.IniFormat)

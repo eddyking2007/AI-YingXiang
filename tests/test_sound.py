@@ -14,7 +14,8 @@ from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from studio.sound import Sound
-from studio.voice import VoiceEngine
+from studio.voice import VoiceEngine, _snapshot
+from studio.vcclient import install_server
 
 app = QApplication.instance() or QApplication([])
 VIRTUAL = "VB-Cable" if sys.platform == "darwin" else "CABLE Input"
@@ -78,6 +79,89 @@ class SoundTests(TestCase):
         self.assertEqual(s.route_problem(), "")
         self.assertTrue(s.run_btn.isEnabled())
         self.engine.start.assert_not_called()
+
+    def test_foreground_without_local_components_never_activates_service(self):
+        self.assertFalse(self.sound.refresh_devices())
+        self.assertFalse(self.sound.activated)
+        self.assertEqual(self.engine.mock_calls, [])
+        with patch("urllib.request.urlopen", side_effect=AssertionError("unexpected download")):
+            with self.assertRaisesRegex(RuntimeError, "引擎缺失"):
+                install_server(self.root, tag="macos-arm64", cached_only=True)
+
+    def test_foreground_rescans_unchanged_revision_and_keeps_stream_idle(self):
+        s = self.sound
+        data = inventory()
+        data["outputs"] = []
+        data["models"] = []
+        data["samples"] = [{"name": "示例音色", "id": "demo"}]
+        self.engine.inventory.return_value = data
+        with patch("studio.sound.can_scan_offline", return_value=True):
+            self.assertTrue(s.refresh_devices())
+        wait_for(lambda: not s.pending)
+        self.engine.prepare.assert_called_once_with(cached_only=True)
+        self.assertIn("变声未启动", s.notice.text())
+        self.assertIsNone(s.sink.currentData())
+        data["outputs"] = inventory()["outputs"]
+        s.refresh.click()
+        wait_for(lambda: not s.pending)
+        self.assertEqual(s.sink.currentData(), "output")
+        self.assertEqual(self.engine.inventory.call_count, 2)
+        self.engine.prepare.assert_called_once_with(cached_only=True)
+        self.engine.download_sample.assert_not_called()
+        self.engine.start.assert_not_called()
+        s.reload()
+        wait_for(lambda: not s.pending)
+        self.engine.prepare.assert_called_with()
+
+    def test_foreground_never_interrupts_an_existing_stream_or_download(self):
+        s = self.sound
+        for state in ("loading", "running", "starting"):
+            s.state = state
+            self.assertFalse(s.refresh_devices())
+        s.state = "stopped"
+        s.pending = "start"
+        self.assertFalse(s.refresh_devices())
+        s.pending = ""
+        s.wanted_sample = "demo"
+        self.assertFalse(s.refresh_devices())
+        self.assertEqual(self.engine.mock_calls, [])
+
+    def test_mac_duplex_virtual_devices_are_not_physical_mics(self):
+        s = self.sound
+        s.ready = True
+        data = inventory()
+        virtual = [
+            {"id": "remote", "name": "OrayVirtualAudioDevice"},
+            {"id": "vb", "name": "VB-Cable"},
+        ]
+        data["inputs"].extend(virtual)
+        data["outputs"] = virtual
+        with patch("studio.sound.sys.platform", "darwin"):
+            s.update_list(data)
+            self.assertEqual(s.source.count(), 2)
+            self.assertEqual(s.source.currentData(), "input")
+            self.assertEqual(s.sink.currentData(), "vb")
+            self.assertEqual(s.route_problem(), "")
+            self.assertNotIn("remote", [s.sink.itemData(i) for i in range(s.sink.count())])
+
+    def test_engine_rejects_virtual_input_before_selecting_a_voice(self):
+        engine = VoiceEngine(self.root)
+        self.addCleanup(engine.close)
+        devices = [{"id": "vb", "name": "VB-Cable", "input": "48k", "output": "48k"}]
+        with patch.object(engine, "status", return_value={"ready": True, "state": "stopped"}), \
+                patch.object(engine, "_request", return_value={"devices": devices}) as request:
+            with self.assertRaisesRegex(ValueError, "实体麦克风"):
+                engine.start("tone", "vb", "ear")
+            request.assert_called_once_with("GET", "audio/devices")
+
+    def test_device_conflict_reports_actionable_endpoint(self):
+        shared = {"state": "ready", "bytes": 1, "total": 1}
+        info = _snapshot({
+            "state": "error", "device_error": {"kind": "device_busy", "direction": "output"},
+            "shared_models": {"hubert": shared, "astraf0": shared},
+        })
+        self.assertIn("输出设备", info["error"])
+        self.assertIn("占用", info["error"])
 
     def test_import_before_activation_selects_the_explicitly_imported_voice(self):
         s = self.sound

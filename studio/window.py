@@ -2,10 +2,12 @@
 
 from pathlib import Path
 import sys
+import time
 
 from PySide6.QtCore import Qt, QTimer, QSettings, QSize
 from PySide6.QtGui import QPixmap, QIcon
 from PySide6.QtWidgets import (
+    QApplication,
     QWidget,
     QFrame,
     QVBoxLayout,
@@ -20,6 +22,7 @@ from PySide6.QtWidgets import (
 from .visuals import Screen, Picker, Meter, brand, button, label
 from .sound import Sound, call_output
 from .video import cameras, VideoSession
+from .inputs import CAMERA, MIC, InputChecks, request_access
 from .models import TERMS, TERMS_KEY
 from .setup import Setup, WIZARD_KEY, has_local_voice
 from .modes import BOTH, FACE, VOICE, MODES, MODE_KEY, mode_index
@@ -88,6 +91,13 @@ class Studio(QWidget):
         self.voice_timeout = QTimer(self)
         self.voice_timeout.setSingleShot(True)
         self.voice_timeout.timeout.connect(self.start_timeout)
+        self.requesting = False
+        self.refreshing_audio = False
+        self.last_unavailable = ""
+        self.recheck = QTimer(self)
+        self.recheck.setSingleShot(True)
+        self.recheck.timeout.connect(self.returned)
+        QApplication.instance().applicationStateChanged.connect(self.application_state)
         self.setAcceptDrops(True)
         page = QVBoxLayout(self)
         page.setContentsMargins(25, 20, 25, 19)
@@ -109,8 +119,10 @@ class Studio(QWidget):
             switch.addWidget(option)
         self.modes.button(mode_index(self.prefs)).setChecked(True)
         self.setup_btn = button("安装与检测", self.setup_components, "regular", 36)
+        self.check_btn = button("设备实测", self.check_inputs, "regular", 36)
+        self.reload_btn = button("刷新设备", self.refresh_all, "quiet", 36)
         head = row(
-            mark, title, None, choices, None, self.setup_btn,
+            mark, title, None, choices, None, self.reload_btn, self.check_btn, self.setup_btn,
             button("微信怎么选", self.guide, "quiet", 36),
         )
         page.addLayout(head)
@@ -190,6 +202,7 @@ class Studio(QWidget):
         self.ticker.start(33)
         self.refresh_cams()
         self.camera.currentIndexChanged.connect(self.output_label)
+        self.sound.worker.complete.connect(self.refreshed)
         self.sound.worker.complete.connect(self.check_voice)
         self.sound.changed.connect(self.check_voice)
         for picker in (self.sound.source, self.sound.sink, self.sound.models):
@@ -222,6 +235,7 @@ class Studio(QWidget):
         col.addLayout(row(label("摄像头输入", "key"), None, self.test_card, self.refresh_camera))
         self.camera = Picker()
         self.camera.setAccessibleName("实体摄像头或测试卡")
+        self.camera.activated.connect(lambda _: setattr(self, "last_unavailable", ""))
         col.addWidget(self.camera)
         self.quality = Picker()
         self.quality.addItem("流畅  ·  640 × 480", (640, 480))
@@ -319,6 +333,8 @@ class Studio(QWidget):
         self.halt.setEnabled(busy)
         self.play.setVisible(self.mode != VOICE and not self.waiting_voice and not self.shared)
         self.setup_btn.setEnabled(not busy and not self.sound.pending and not self.sound.wanted_sample)
+        self.check_btn.setEnabled(not busy and not self.sound.pending)
+        self.reload_btn.setEnabled(not busy and not self.sound.pending and not self.refreshing_audio)
         self.aquick.setEnabled(not self.sound.pending and not self.waiting_voice)
         if self.waiting_voice:
             title = "取消启动"
@@ -369,8 +385,71 @@ class Studio(QWidget):
         self.camera.setCurrentIndex(self.camera.count() - 1)
         self.begin(False)
 
+    def application_state(self, state):
+        if state == Qt.ApplicationActive and self.isVisible():
+            self.recheck.start(650)
+
+    def returned(self):
+        if (not self.closing and not self.requesting and self.isActiveWindow()
+                and not QApplication.activeModalWidget() and self.reload_btn.isEnabled()):
+            self.refresh_all(quiet=True)
+
+    def refresh_all(self, checked=False, *, quiet=False):
+        if self.waiting_voice or self.audio_active or self.video or self.refreshing_audio:
+            return
+        self.refresh_cams()
+        self.local_voice = has_local_voice(self.root)
+        self.refreshing_audio = self.mode != FACE and self.sound.refresh_devices()
+        self.reload_btn.setText("检测中…" if self.refreshing_audio else "刷新设备")
+        self.output_label()
+        self.announce_refresh = not quiet
+        if not self.refreshing_audio:
+            self.refreshed("devices")
+
+    def refreshed(self, action):
+        if action != "devices":
+            return
+        self.refreshing_audio = False
+        self.reload_btn.setText("刷新设备")
+        self.output_label()
+        if self.closing or self.waiting_voice or self.video or self.audio_active:
+            return
+        msg = time.strftime("%H:%M:%S") + f" 已刷新 · 摄像头 {self.camera.count()-1} 个"
+        if self.mode != FACE:
+            if self.sound.fail_note:
+                return self.warn(self.sound.fail_note, repair=True)
+            if self.sound.activated:
+                msg += f" · 麦克风 {max(0, self.sound.source.count()-1)} 个"
+                msg += " · " + (self.sound.route_problem() or "声音设备已就绪")
+            else:
+                msg += " · 请在「安装与检测」中准备变声组件。"
+        self.reload_btn.setToolTip(msg)
+        if getattr(self, "announce_refresh", False):
+            self.hint(msg)
+
+    def check_inputs(self):
+        if self.video or self.audio_active or self.waiting_voice:
+            return
+        spec = self.camera.currentData()
+        panel = InputChecks(self, spec)
+        panel.exec()
+        if panel.results:
+            self.hint("　".join(kind + ("通过" if ok else "未通过") for kind, (ok, _) in panel.results.items()))
+        panel.deleteLater()
+
+    def permitted(self, kind):
+        self.requesting = True
+        try:
+            request_access(kind)
+        except Exception as error:
+            self.warn(str(error))
+            return False
+        finally:
+            self.requesting = False
+        return not self.closing
+
     def refresh_cams(self):
-        old = self.camera.currentText() or self.prefs.value("camera", "")
+        old = self.last_unavailable or self.camera.currentText() or self.prefs.value("camera", "")
         self.camera.clear()
         try:
             for name, spec in self.discover():
@@ -381,7 +460,9 @@ class Studio(QWidget):
         idx = self.camera.findText(old)
         if idx >= 0:
             self.camera.setCurrentIndex(idx)
+            self.last_unavailable = ""
         elif old or self.camera.count() == 1:
+            self.last_unavailable = old
             self.camera.setCurrentIndex(self.camera.count() - 1)
             self.hint("未找到原摄像头。可先预览测试卡，或连接摄像头后刷新设备。")
 
@@ -547,6 +628,8 @@ class Studio(QWidget):
             if not self.confirm_models():
                 self.hint("已取消。可先用测试卡检查设备，无需人脸模型。")
                 return
+            if not self.permitted(CAMERA):
+                return
             self.prefs.setValue("camera", self.camera.currentText())
         self.prefs.setValue("quality", self.quality.currentIndex())
         self.prefs.setValue("engine", self.engine.currentIndex())
@@ -661,6 +744,8 @@ class Studio(QWidget):
             self.tab(1, activate=False)
             self.warn(problem, repair=not snd.current_model() or snd.sink.count() < 2 or bool(snd.fail_note)
                       or not any(call_output(snd.sink.itemText(i)) for i in range(snd.sink.count())))
+            return
+        if not self.permitted(MIC):
             return
         if self.mode == VOICE:
             self.hint("正在准备变声。请在通话前核对微信的麦克风。")
@@ -798,8 +883,8 @@ class Studio(QWidget):
         if not self.video and not self.closing:
             self.refresh_cams()
             self.select_mode(mode_index(self.prefs), user=False)
-            if self.sound.activated and not self.sound.pending and self.sound.ready:
-                self.sound.reload()
+            if self.mode != FACE and self.sound.activated and not self.sound.pending:
+                self.sound.refresh_devices()
 
     def guide(self):
         dialog = QDialog(self)

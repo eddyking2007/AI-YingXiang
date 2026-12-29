@@ -9,7 +9,7 @@ import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import QApplication
 
 from studio.window import Studio
@@ -39,6 +39,7 @@ class SetupTests(TestCase):
         prefs = QSettings(str(self.root / "test.ini"), QSettings.IniFormat)
         self.studio = Studio(self.root, prefs=prefs, discover=lambda: [])
         self.studio.show()
+        self.installation = self.enterContext(patch("studio.setup.drivers.installed", return_value={}))
 
     def make(self, **detected):
         check = patch("studio.setup.drivers.detect", return_value=detected)
@@ -220,15 +221,78 @@ class SetupTests(TestCase):
             launch.assert_not_called()
             d.start.click()
             launch.assert_called_once()
-            self.assertEqual(d.start.text(), "重新检测")
+            self.assertTrue(d.rescan.isVisible())
+            self.assertEqual(d.rescan.text(), "重新检测")
         with (
             patch("studio.setup.drivers.detect", return_value={"obs": True}),
             patch("studio.setup.models.verify", return_value=True),
         ):
-            d.start.click()
+            d.rescan.click()
             until(lambda: not d.job)
             self.assertEqual(d.outcome["obs"], "detected")
             self.assertEqual(d.start.text(), "进入主界面")
+
+    def test_installed_obs_opens_only_on_click_and_refreshes_after_activation(self):
+        obs = self.root / "OBS.app"
+        self.installation.return_value = {"obs": obs, "cable": True}
+        with (
+            patch("studio.setup.drivers.fetch") as fetch,
+            patch("studio.setup.QDesktopServices.openUrl", return_value=True) as launch,
+        ):
+            d = self.make(cable=True)
+            self.assertEqual(d.outcome["obs"], "installed")
+            self.assertEqual(d.outcome["cable"], "detected")
+            self.assertNotIn("obs", d.selected())
+            self.assertIn("启动虚拟摄像头", d.note.text())
+            self.assertEqual(d.actions["obs"].text(), "打开 OBS")
+            launch.assert_not_called()
+            d.actions["obs"].click()
+            launch.assert_called_once()
+            self.assertEqual(Path(launch.call_args.args[0].toLocalFile()), obs)
+            self.assertIn("启动虚拟摄像头", d.note.text())
+            with patch("studio.setup.drivers.detect", return_value={"obs": True, "cable": True}) as detect:
+                d.app_state(Qt.ApplicationInactive)
+                d.app_state(Qt.ApplicationActive)
+                d.app_state(Qt.ApplicationActive)
+                until(lambda: not d.job and d.outcome.get("obs") == "detected")
+                detect.assert_called_once()
+            fetch.assert_not_called()
+            self.assertTrue(d.actions["obs"].isHidden())
+            self.assertTrue(d.rescan.isVisible())
+
+    def test_installed_audio_waits_for_restart_without_repeat_download(self):
+        self.installation.return_value = {"cable": True}
+        self.studio.prefs.setValue(MODE_KEY, VOICE)
+        with patch("studio.setup.has_local_voice", return_value=True), patch("studio.setup.drivers.fetch") as fetch:
+            d = self.make(obs=True)
+            self.assertEqual(d.outcome["cable"], "installed")
+            self.assertNotIn("cable", d.selected())
+            self.assertIn("重启电脑", d.note.text())
+            self.assertTrue(d.actions["cable"].isHidden())
+            fetch.assert_not_called()
+            with patch("studio.setup.drivers.detect", return_value={"obs": True, "cable": True}) as detect:
+                d.rescan.click()
+                self.assertIn("正在检测", d.checked.text())
+                self.assertEqual(d.rescan.text(), "重新检测")
+                self.assertFalse(d.rescan.isEnabled())
+                d.scan()
+                until(lambda: not d.job)
+                detect.assert_called_once()
+                self.assertEqual(d.start.text(), "进入主界面")
+                self.assertIn("上次检测", d.checked.text())
+                self.assertTrue(d.rescan.isEnabled())
+
+    def test_installation_between_scan_and_download_prevents_redownload(self):
+        d = self.make(cable=True)
+        d.mode.setCurrentIndex(FACE)
+        d.boxes["face"].setChecked(False)
+        self.installation.return_value = {"obs": self.root / "OBS.app"}
+        with patch("studio.setup.drivers.fetch") as fetch:
+            d.start.click()
+            until(lambda: not d.job)
+            fetch.assert_not_called()
+            self.assertEqual(d.outcome["obs"], "installed")
+            self.assertEqual(d.start.text(), "打开 OBS")
 
     def test_cached_voice_preserves_local_choice_without_network_or_engine(self):
         folder = self.root / "runtime/voice"

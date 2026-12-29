@@ -38,13 +38,16 @@ def system_tag() -> str:
     raise RuntimeError("实时变声需要 Apple 芯片 Mac 或 64 位 x86 Windows。")
 
 
-def install_server(directory: Path, tag: str | None = None, archive: Path | None = None) -> Path:
+def install_server(directory: Path, tag: str | None = None, archive: Path | None = None,
+                   *, cached_only=False) -> Path:
     tag = tag or system_tag()
     checksum, exe_checksum, member = ARTIFACTS[tag]
     folder = directory / tag
     binary = folder / Path(member).name
     if binary.is_file() and hashlib.sha256(binary.read_bytes()).hexdigest() == exe_checksum:
         return binary
+    if cached_only:
+        raise RuntimeError("本机变声引擎缺失或校验失败，请先准备变声组件。")
 
     name = f"vcclient-{VERSION}-{tag}"
     source = f"https://github.com/w-okada/voice-changer/releases/download/v.{VERSION}/{name}.zip"
@@ -73,7 +76,7 @@ def install_server(directory: Path, tag: str | None = None, archive: Path | None
     return binary
 
 
-def supervise(exe: Path, data: Path, port: int, token: str) -> subprocess.Popen:
+def supervise(exe: Path, data: Path, port: int, token: str, *, cached_only=False) -> subprocess.Popen:
     # An inherited pipe closes even if the GUI crashes or is force-quit. Unlike
     # a PID check, it can't accidentally attach to another app after PID reuse.
     command = [sys.executable]
@@ -87,6 +90,7 @@ def supervise(exe: Path, data: Path, port: int, token: str) -> subprocess.Popen:
             str(data),
             str(port),
             token,
+            *(["--no-auto-download"] if cached_only else []),
         ],
         cwd=exe.parent,
         stdin=subprocess.PIPE,
@@ -96,7 +100,9 @@ def supervise(exe: Path, data: Path, port: int, token: str) -> subprocess.Popen:
     )
 
 
-def _watch(exe: str, data: str, port: str, token: str) -> int:
+def _watch(exe: str, data: str, port: str, token: str, option: str = "") -> int:
+    if option not in ("", "--no-auto-download"):
+        raise ValueError("未知的变声服务选项。")
     child = subprocess.Popen(
         [
             exe,
@@ -109,6 +115,7 @@ def _watch(exe: str, data: str, port: str, token: str) -> int:
             "--data-dir",
             data,
             "--no-log-file",
+            *([option] if option else []),
         ],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,

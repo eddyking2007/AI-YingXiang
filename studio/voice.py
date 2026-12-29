@@ -6,6 +6,7 @@ import atexit
 import http.client
 import json
 import os
+import re
 import secrets
 import socket
 import subprocess
@@ -14,7 +15,31 @@ import time
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
-from .vcclient import VERSION, install_server, supervise
+from .vcclient import ARTIFACTS, VERSION, install_server, supervise, system_tag
+
+
+def can_scan_offline(root: Path) -> bool:
+    """Cheap presence check. The worker verifies the actual executable before use."""
+    try:
+        tag = system_tag()
+        folder = Path(root) / "runtime" / "voice"
+        shared = folder / "data" / "shared"
+        return (
+            (folder / tag / Path(ARTIFACTS[tag][2]).name).is_file()
+            and (shared / "hubert_base.pt").stat().st_size == 189507909
+            and (shared / "astraf0.pt").stat().st_size == 4335412
+        )
+    except (OSError, RuntimeError):
+        return False
+
+
+def virtual_audio(name: str) -> bool:
+    """Exclude known loopbacks even when the OS default is a virtual device."""
+    text = re.sub(r"[\W_]+", "", name.casefold())
+    return any(token in text for token in (
+        "blackhole", "cableinput", "cableoutput", "vbaudio", "virtualcable",
+        "vbcable", "virtualaudio", "soundflower", "loopbackaudio", "虚拟音频", "虛擬音訊",
+    ))
 
 
 def _snapshot(raw: dict) -> dict:
@@ -26,6 +51,15 @@ def _snapshot(raw: dict) -> dict:
     size = sum(part["bytes"] for part in shared)
     state = raw["state"]
     error = raw.get("last_error") or ""
+    device_error = raw.get("device_error")
+    if device_error and state == "error":
+        endpoint = "麦克风" if device_error.get("direction") == "input" else "输出设备"
+        reason = {
+            "device_busy": "正被其他程序占用，请关闭占用它的程序后重新检测。",
+            "device_not_found": "已断开，请重新连接后刷新设备。",
+            "device_unsupported_config": "当前格式不支持，请换一个设备后重试。",
+        }.get(device_error.get("kind"), "无法打开，请检查权限和连接后重新检测。")
+        error = endpoint + reason
     failed = next((part for part in shared if part["state"] == "error"), None)
     if failed:
         error = "语音组件下载失败，请检查网络后重试。" + (failed.get("error") or "")
@@ -67,6 +101,7 @@ class VoiceEngine:
         self._setup = threading.Lock()
         self._closed = False
         self._online = False
+        self._cached_only = False
         self._backend = "cpu"
         atexit.register(self.close)
 
@@ -101,7 +136,7 @@ class VoiceEngine:
         finally:
             conn.close()
 
-    def prepare(self) -> dict:
+    def prepare(self, *, cached_only=False) -> dict:
         """Install a verified build if necessary. Shared downloads continue in VCClient."""
         with self._setup:
             if self._online and self._alive():
@@ -112,11 +147,14 @@ class VoiceEngine:
                     status = self.status()
                 except RuntimeError:
                     status = None
-                if status and (not status["error"] or not status["ready"]):
+                if status and status.get("state") in ("loading", "starting", "running"):
+                    return status
+                upgrade = self._cached_only and not cached_only
+                if status and not upgrade and (not status["error"] or not status["ready"]):
                     return status
                 with self._lock:
                     self._shutdown()
-            exe = install_server(self.directory)
+            exe = install_server(self.directory, cached_only=cached_only)
             data = self.directory / "data"
             data.mkdir(parents=True, exist_ok=True)
             with socket.socket() as sock:
@@ -128,7 +166,8 @@ class VoiceEngine:
                 self._port, self._token = port, secrets.token_hex(24)
                 self._online = False
                 self._shutdown()
-                self._proc = supervise(exe, data, port, self._token)
+                self._proc = supervise(exe, data, port, self._token, cached_only=cached_only)
+                self._cached_only = cached_only
 
             deadline = time.monotonic() + 40
             try:
@@ -228,8 +267,11 @@ class VoiceEngine:
                 self.stop()
             devices = self._request("GET", "audio/devices")["devices"]
             for field, target in (("input", input_id), ("output", output_id)):
-                if not any(d["id"] == target and d.get(field) for d in devices):
+                device = next((d for d in devices if d["id"] == target and d.get(field)), None)
+                if not device:
                     raise ValueError("所选音频设备已断开，请刷新并重新选择。")
+                if field == "input" and virtual_audio(device["name"]):
+                    raise ValueError("虚拟声卡不能作为麦克风输入。请重新选择实体麦克风。")
             self._request("POST", f"models/{quote(model_id, safe='')}/select")
             self._request(
                 "PATCH",
