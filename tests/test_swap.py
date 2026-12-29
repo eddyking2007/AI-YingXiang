@@ -232,6 +232,10 @@ class SwapTests(unittest.TestCase):
             blink[42:54] = 40
             blink[86:103] = 55
             self.assertEqual(_steady_profile_gain(previous, blink, moved, raw), filtered)
+            for level in (121, 131):
+                lit = np.full_like(crop, level)
+                self.assertEqual(_steady_profile_gain(previous, lit, moved, raw), filtered)
+                self.assertTrue((lit == level).all())
         self.assertTrue((crop == 126).all() and (old_gray == 126).all())
 
     def test_reference_releases_on_turn_or_mismatch(self):
@@ -429,6 +433,44 @@ class SwapTests(unittest.TestCase):
                     np.testing.assert_array_equal(out, expected)
                     self.assertFalse(np.shares_memory(out, frame))
         np.testing.assert_array_equal(frame, before)
+
+    def test_three_quarter_eye_and_generated_mesh_share_one_session_in_order(self):
+        from threading import Event
+
+        anchors = np.float32([[50, 51], [77, 51], [76, 72], [52, 91], [74, 91]])
+        points = np.zeros((478, 2), np.float32)
+        self.engine._live_alignment = Mock(return_value=(anchors, self.img, np.eye(2, 3)))
+        self.engine._mesh = Mock()
+        self.engine._restorer = Mock()
+        self.engine._restorer.run.return_value = [np.full((1, 3, 512, 512), .67, np.float32)]
+        events = []
+        ready, started = Event(), Event()
+
+        def measure(net, crop):
+            events.append("live" if crop is self.img else "generated")
+            return points
+
+        def side(*args):
+            events.append("eye")
+            ready.set()
+            started.wait(1)
+            events.append("done")
+
+        def swap(*args):
+            if not ready.wait(1):
+                raise RuntimeError("Profile measurement did not start")
+            started.set()
+            return [np.full((1, 3, 128, 128), .6, np.float32)]
+
+        self.engine._swapper.run.side_effect = swap
+        with ThreadPoolExecutor(2) as pool:
+            self.engine._workers = pool
+            with (patch("studio.swap.expression.measure", side_effect=measure),
+                  patch("studio.swap.expression.profile_eye", side_effect=side)):
+                self.assertIsNotNone(self.engine.process(self.img))
+        self.assertTrue(self.engine.enhancing)
+        self.assertIsNotNone(self.engine._mesh)
+        self.assertEqual(events, ["live", "eye", "done", "generated"])
 
     def test_balanced_profile_mesh_overlaps_one_swap_only(self):
         from threading import Event

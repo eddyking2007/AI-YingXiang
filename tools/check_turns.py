@@ -242,7 +242,14 @@ def replay(engine, clip, start, count, fps, mirror, *, observe=None, returns=())
     return states, failures, np.percentile(times, [50, 95]).round(2).tolist()
 
 
-def motion_cycle(engine, frame, *, positions=None):
+def _motion_sample(image, matrix, center):
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    aligned = cv2.warpAffine(gray, matrix, (1280, 720),
+                             flags=cv2.WARP_INVERSE_MAP | cv2.INTER_LINEAR)
+    return cv2.getRectSubPix(aligned, (108, 136), center)
+
+
+def motion_cycle(engine, frame, *, positions=None, exposure_seed=None):
     """Exercise detector grid crossings with known translation, roll and zoom."""
     engine.reset_tracking()
     frame = fit(frame, (1280, 720))
@@ -253,11 +260,21 @@ def motion_cycle(engine, frame, *, positions=None):
     center = tuple(landmarks.mean(0).astype(float))
     previous = None
     missed, changes = [], []
-    for k in range(29):
-        t = k * np.pi / 14
-        matrix = cv2.getRotationMatrix2D(center, 9 * np.sin(t), 1 + .04 * np.sin(2 * t))
-        matrix[:, 2] += (105 * np.sin(t), 31 * np.sin(2 * t))
+    rng = np.random.default_rng(exposure_seed) if exposure_seed is not None else None
+    for k in range(17 if rng is not None else 29):
+        if rng is None:
+            t = k * np.pi / 14
+            matrix = cv2.getRotationMatrix2D(center, 9 * np.sin(t), 1 + .04 * np.sin(2 * t))
+            matrix[:, 2] += (105 * np.sin(t), 31 * np.sin(2 * t))
+        else:
+            t = k * np.pi / 8
+            matrix = cv2.getRotationMatrix2D(center, 5 * np.cos(.85 * t), 1 + .023 * np.sin(t))
+            matrix[:, 2] += (52 * np.cos(t), 20 * np.sin(2 * t))
         image = cv2.warpAffine(frame, matrix, (1280, 720), borderMode=cv2.BORDER_REPLICATE)
+        if rng is not None:
+            image = cv2.convertScaleAbs(image, alpha=.95 + .055 * np.cos(1.5 * t))
+            noise = rng.normal(0, 1.6, image.shape[:2]).round().astype(np.int16)
+            image = cv2.add(image, cv2.merge((noise, noise, noise)), dtype=cv2.CV_8U)
         result = engine.process(image)
         if result is None:
             missed.append((k, engine.status))
@@ -270,10 +287,11 @@ def motion_cycle(engine, frame, *, positions=None):
                 or cv2.norm(result, image, cv2.NORM_INF) <= 1):
             raise RuntimeError("输出未成功替换")
         # Undo only the known movement, never the algorithm's own tracking.
-        gray = cv2.cvtColor(result, cv2.COLOR_BGR2GRAY)
-        aligned = cv2.warpAffine(gray, matrix, (1280, 720),
-                                 flags=cv2.WARP_INVERSE_MAP | cv2.INTER_LINEAR)
-        sample = cv2.getRectSubPix(aligned, (108, 136), center)
+        sample = _motion_sample(result, matrix, center)
+        if rng is not None:
+            # The input itself changes brightness. Keep signed differences
+            # so a darker result is not clipped before the temporal comparison.
+            sample = sample.astype(np.float32) - _motion_sample(image, matrix, center)
         if previous is not None:
             changes.append(float(cv2.absdiff(sample, previous).mean()))
             # A missing result removes both adjacent pairs. List indices
@@ -367,8 +385,10 @@ def main(argv=None):
                          help="move out and back from all four sides using 35 frames at 12 fps")
     metrics.add_argument("--motion-cycle", action="store_true",
                          help="move one frame through 29 known positions to check detector stability")
+    metrics.add_argument("--motion-exposure", action="store_true",
+                         help="move one frame through 17 positions with exposure changes and seeded noise")
     args = parser.parse_args(argv)
-    if args.motion_cycle and (args.count is not None or args.fps != 12):
+    if (args.motion_cycle or args.motion_exposure) and (args.count is not None or args.fps != 12):
         parser.error("受控运动使用一帧原片，不需要 --count 或 --fps")
     if args.sweep_edges and (args.count not in (None, 35) or args.fps != 12):
         parser.error("四边离场测试固定使用 35 帧，每秒 12 帧")
@@ -395,7 +415,7 @@ def main(argv=None):
     elif engine._profile is None:
         parser.error("未加载侧脸复核模型，请先运行 python -m studio.profile_model")
     engine.set_source(read_image(args.source) if args.source else _portrait(1))
-    if args.motion_cycle:
+    if args.motion_cycle or args.motion_exposure:
         video = cv2.VideoCapture(str(args.clip))
         try:
             if not video.isOpened() or (args.start and not video.set(cv2.CAP_PROP_POS_FRAMES, args.start)):
@@ -406,12 +426,16 @@ def main(argv=None):
         finally:
             video.release()
         positions = []
+        seed = 19431 + args.start + int(args.mirror) if args.motion_exposure else None
+        steps = 17 if args.motion_exposure else 29
         try:
             missed, changes = motion_cycle(engine, cv2.flip(frame, 1) if args.mirror else frame,
-                                            positions=positions)
+                                            positions=positions, exposure_seed=seed)
         except (ValueError, RuntimeError) as error:
             parser.error(f"原片第 {args.start} 帧，{error}")
-        print(f"受控运动生成 {29-len(missed)}/29，失败位置及原因", missed)
+        print(f"受控运动生成 {steps-len(missed)}/{steps}，失败位置及原因", missed)
+        if args.motion_exposure:
+            print(f"模拟曝光与噪声，随机种子 {seed}。逐帧扣除输入亮度后统计，不能与普通运动测试直接比较。")
         if changes:
             print(f"补偿已知运动后的相邻帧灰度平均绝对差 {np.mean(changes):.3f}，共 {len(changes)} 对")
             peak = positions[int(np.argmax(changes))]

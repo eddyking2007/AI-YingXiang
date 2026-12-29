@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 import cv2
 import numpy as np
 
-from studio.motion import Registration, side_view
+from studio.motion import Registration, match_exposure, side_view
 from studio.swap import DetectionMiss, SwapEngine, _ARC, _align
 
 
@@ -55,6 +55,36 @@ class MotionTests(TestCase):
             self.assertEqual(self.history.rigid, 0)
             fresh = self.points + [1, 0]
             self.assertIs(self.history.render_anchors(fresh), fresh)
+
+    def test_global_exposure_change_keeps_motion_without_changing_render_pixels(self):
+        before = self.history.gray.copy()
+        for ratio in (.96, 1.04):
+            now = cv2.convertScaleAbs(self.crop, alpha=ratio)
+            unchanged = now.copy()
+            self.history = Registration.remember(self.crop, self.points, self.unit, self.shape)
+            self.assertIsNotNone(self.history.refine(now, self.points, self.unit, self.shape))
+            self.assertGreater(self.history.rigid, .95)
+            np.testing.assert_array_equal(now, unchanged)
+            np.testing.assert_array_equal(self.history.gray, before)
+            memory = Registration.remember(now, self.points, self.unit, self.shape)
+            np.testing.assert_array_equal(memory.gray, unchanged[:, :, 0])
+
+    def test_exposure_matching_rejects_a_flash_darkness_and_local_changes(self):
+        old = self.history.gray
+        for gain in (.72, 1., 1.35):
+            new = cv2.convertScaleAbs(old, alpha=gain)
+            self.assertIs(match_exposure(old, new), new)
+        dark = np.full_like(old, 44)
+        self.assertIs(match_exposure(dark - 2, dark), dark)
+        blink = cv2.convertScaleAbs(old, alpha=1.035)
+        blink[49:55, 40:52] = 40
+        side = old.copy()
+        side[:, :64] += 9
+        for changed in (blink, side):
+            self.assertIs(match_exposure(old, changed), changed)
+            self.history.refine(cv2.cvtColor(changed, cv2.COLOR_GRAY2BGR), self.points,
+                                self.unit, self.shape)
+            self.assertEqual(self.history.rigid, 0)
 
     def test_previous_render_anchor_is_only_used_with_fresh_support(self):
         self.history.rendered = self.points + [1, 0]

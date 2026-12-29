@@ -25,7 +25,7 @@ import onnxruntime as ort
 
 from . import expression, mesh_model
 from .glints import remove_glints
-from .motion import Registration, side_view
+from .motion import Registration, match_exposure, side_view
 from .occlusion import ObscuredFace, draw_foreground, foreground
 from .profile import ProfileCheck
 from .profile_render import (
@@ -187,7 +187,7 @@ def _steady_profile_gain(previous, crop, anchors, gain):
     # Measure the bridge and nose between the lids and mouth. A blink or
     # a moving lip alone should not cause the identity to change.
     region = np.s_[55:83, 43:87]
-    now = cv2.cvtColor(crop[region], cv2.COLOR_BGR2GRAY)
+    now = match_exposure(previous.gray, cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY))[region]
     change = cv2.mean(cv2.absdiff(now, previous.gray[region]))[0]
     stable = _smoothstep((15 - span) / 3) * _smoothstep((1.65 - change) / .8)
     stable *= _smoothstep((.12 - abs(gain - prior)) / .045)
@@ -1022,10 +1022,10 @@ class SwapEngine:
             }
             workers = getattr(self, "_workers", None)
             eye = None
-            if (workers is not None and not self.enhancing and live is None
-                    and obstruction is None and getattr(self, "_mesh", None) is not None):
-                # In balanced mode there is no restoration pass to overlap.
-                # The side-view mesh reads only the current aligned crop.
+            if workers is not None and obstruction is None and getattr(self, "_mesh", None) is not None:
+                # A three-quarter view can need both eye and expression
+                # measurements. Use this idle mesh during generation, before
+                # measuring the generated face during restoration.
                 eye = workers.submit(expression.profile_eye, self._mesh, crop, anchors)
             try:
                 output = self._swapper.run(None, inputs)[0]
@@ -1051,9 +1051,6 @@ class SwapEngine:
                 # Independent CPU work for this frame only. No camera read
                 # ahead and no concurrent calls on the same model session.
                 background = workers.submit(_background, frame_bgr, matrix, mask)
-                if (self.enhancing and generated is None and obstruction is None
-                        and getattr(self, "_mesh", None) is not None):
-                    eye = workers.submit(expression.profile_eye, self._mesh, crop, anchors)
             if self.enhancing:
                 try:
                     face = _restore(self._restorer, face)

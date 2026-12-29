@@ -36,6 +36,24 @@ _LK = dict(winSize=(15, 15), maxLevel=1,
            criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 12, 0.01))
 
 
+def match_exposure(old, gray):
+    """Compare aligned crops under a small common exposure change, for tracking only."""
+    area = np.s_[36:100, 32:96]
+    before, now = cv2.mean(old[area])[0], cv2.mean(gray[area])[0]
+    change = abs(before - now)
+    if min(before, now) < 50 or not 1.25 <= change <= min(7.5, .055 * now):
+        return gray
+    # A single average would mistake a blink, a shadow covering one cheek,
+    # or a turn into the light for a uniform gain change. Check 16 regions.
+    ratio = before / now
+    a = cv2.resize(old[area], (4, 4), interpolation=cv2.INTER_AREA)
+    b = cv2.resize(gray[area], (4, 4), interpolation=cv2.INTER_AREA)
+    error = np.abs(a - ratio * b.astype(np.float32))
+    if np.median(error) > 1.45 or error.max() > 5:
+        return gray
+    return cv2.convertScaleAbs(gray, alpha=ratio)
+
+
 def _registration(old, new):
     # Both images are aligned independently against the current detections.
     # The remaining displacement is small even during rapid panning.
@@ -144,6 +162,7 @@ class Registration:
             return None
         gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
         try:
+            gray = match_exposure(self.gray, gray)
             result = _registration(self.gray, gray)
         except cv2.error:
             return None

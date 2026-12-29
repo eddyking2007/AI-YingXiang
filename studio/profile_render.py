@@ -590,12 +590,55 @@ def _profile_tip(face, crop, anchors):
     return result
 
 
+def _exterior_streak(patch, gray, depth, track, live, safe, edge, scale, dx, dy, lip):
+    """A thin, generated diagonal may sit just *outside* the live outline."""
+    # Follow each row in from the background. Require both a clear path
+    # and an actual contour further in. Stop before a live mark or strand.
+    clear = _smoothstep((17 - edge) / 7)
+    inward = np.minimum(np.arange(edge.shape[1]) + 6, edge.shape[1] - 1)
+    clear *= _smoothstep((edge[:, inward] - 14) / 12)
+    if clear[:, 12:25].max() < .01:
+        return None
+    v, u = np.indices(gray.shape, dtype=np.float32)
+    u = (u + .5) / scale - .5 + np.float32(dx)
+    v = (v + .5) / scale - .5 + np.float32(dy)
+    field = _smoothstep((u - 12) / 4) * _smoothstep((25 - u) / 3)
+    field *= _smoothstep((v + .5) / 1.4) * _smoothstep((min(9., lip - 5) - v) / 2)
+    # Do not cross the generated silhouette to reach a nostril. Reject
+    # dark or coloured detail even when the live silhouette is shorter.
+    exterior = gray[:, :8*scale].mean(axis=1, keepdims=True)
+    distance = np.maximum.accumulate(np.abs(gray - exterior), axis=1)
+    behind = np.maximum(0, np.arange(gray.shape[1]) - 3 * scale)
+    field *= _smoothstep((23 - distance[:, behind]) / 12)
+    field *= _smoothstep((34 - np.ptp(patch, axis=2).astype(np.float32)) / 12)
+    field *= _smoothstep((gray - 98) / 38)
+    visible = cv2.resize(clear, gray.shape[::-1], interpolation=cv2.INTER_NEAREST)
+    # Reflecting a two-row dot at the crop boundary can manufacture a line.
+    support = cv2.blur(track, (1, 4 * scale + 1), borderType=cv2.BORDER_CONSTANT)
+    field *= _smoothstep((support - .47) / .25)
+    lift = np.minimum(depth * .95, 48) * field * safe
+    seed = lift * visible
+    if scale == 1 or seed.max() <= 8:
+        return seed
+    # At the upper end the diagonal may cross the live outline. Only
+    # follow an existing high-confidence streak upwards into this margin.
+    linked = seed
+    step = np.ones((2, 3), np.uint8)
+    for _ in range(2 * scale):
+        linked = np.minimum(lift, cv2.dilate(linked, step, anchor=(1, 0)))
+    light = cv2.resize(live, gray.shape[::-1])
+    continue_line = _smoothstep((linked - 8) / 12) * _smoothstep((light - gray - 18) / 18)
+    continue_line *= _smoothstep((light - 153) / 26) * _smoothstep((4.5 - v) / 2)
+    return np.maximum(seed, linked * continue_line)
+
+
 def _profile_shadow(face, crop, anchors):
     """Soften a narrow, persistent dark run below the nose at the outer contour."""
     span = anchors[1, 0] - anchors[0, 0]
     yaw = anchors[2, 0] - anchors[:2, 0].mean()
     pose = float(_smoothstep((21 - span) / 7) * _smoothstep((abs(yaw) - 10) / 4))
-    if not pose:
+    outside = float(_smoothstep((20 - span) / 6) * _smoothstep((abs(yaw) - 9) / 2.5))
+    if not (pose or outside):
         return face
     side = -1 if yaw > 0 else 1
     x, y = anchors[2]
@@ -606,7 +649,11 @@ def _profile_shadow(face, crop, anchors):
     if left < 0 or top < 0 or left + width > 128 or top + height > 128 or lip < 10:
         return face
     original = crop[:, ::side][top:top + height, left:left + width].astype(np.float32)
-    delta = np.abs(original - original[:, :8].mean(axis=1, keepdims=True)).max(axis=2)
+    border = original[:, :8].mean(axis=1)
+    uniform = _smoothstep((24 - np.ptp(border, axis=0).max()) / 12)
+    if not uniform:
+        return face
+    delta = np.abs(original - border[:, None]).max(axis=2)
     edge = np.maximum.accumulate(delta, axis=1)
     v, u = np.indices(edge.shape, dtype=np.float32)
     # Round only the crop. Keep the falloff tied to the subpixel nose position.
@@ -617,7 +664,9 @@ def _profile_shadow(face, crop, anchors):
     confidence *= _smoothstep((edge - 5) / 12) * _smoothstep((u - 12) / 5) * _smoothstep((27 - u) / 4)
     confidence *= _smoothstep((v - 1) / 3) * _smoothstep((min(11, lip - 5) - v) / 3)
     confidence *= _smoothstep(lip - 10)  # Fade in just inside the lip safety margin.
-    if confidence.max() < 0.02:
+    clearance = anchors[3:, 1].min() - (y + 7)
+    outside *= _smoothstep(clearance - 10)
+    if confidence.max() < 0.02 and not outside:
         return face
     scale = len(face) // 128
     box = np.s_[top * scale:(top + height) * scale, left * scale:(left + width) * scale]
@@ -626,9 +675,24 @@ def _profile_shadow(face, crop, anchors):
     bright = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, np.ones((1, 2 * scale + 1), np.uint8))
     depth = np.maximum(bright - gray, 0)
     track = cv2.dilate(depth, np.ones((1, scale + 1), np.uint8))
-    support = cv2.blur(_smoothstep((track - 3) / 8), (1, 4 * scale + 1))
+    track = _smoothstep((track - 3) / 8)
+    support = cv2.blur(track, (1, 4 * scale + 1))
     strength = cv2.resize(confidence, (width * scale, height * scale)) * np.float32(pose)
     lift = np.minimum(depth, 28) * 0.76 * strength * _smoothstep((support - 0.25) / 0.45)
+    # Both branches must respect marks present in the original camera view.
+    # Nearest sampling keeps a veto intact at the enhanced resolution.
+    live = cv2.cvtColor(original, cv2.COLOR_BGR2GRAY)
+    mark = cv2.morphologyEx(live, cv2.MORPH_CLOSE, np.ones((1, 3), np.uint8)) - live
+    safe = _smoothstep((8 - mark) / 6) * uniform
+    safe *= _smoothstep((border.mean(axis=1, keepdims=True) - 125) / 40)
+    safe = cv2.resize(safe, gray.shape[::-1], interpolation=cv2.INTER_NEAREST)
+    lift *= safe
+    if outside:
+        streak = _exterior_streak(patch, gray, depth, track, live, safe, edge, scale,
+                                  left - (x - 16), top - (y + 7), clearance)
+        if streak is not None:
+            # One correction per pixel even if both outlines overlap.
+            lift = np.maximum(lift, np.float32(outside) * streak)
     if lift.max() < 0.5:
         return face
     result = face.copy()

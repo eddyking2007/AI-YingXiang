@@ -11,6 +11,34 @@ from tools import check_turns as turns
 
 
 class ReturnTests(TestCase):
+    def test_exposure_motion_repeats_noise_and_compares_signed_changes_only(self):
+        image = np.full((128, 192, 3), 114, np.uint8)
+
+        def run(seed):
+            samples, positions = [], []
+            engine = Mock(status="中断")
+            engine._live_alignment.return_value = (np.float32([[640, 360]] * 5), None, None)
+
+            def process(frame):
+                step = len(samples)
+                samples.append(frame[340:350, 630:640, 0].copy())
+                if step == 3:
+                    return None
+                return frame - (10 if step < 3 else 15 if step < 11 else 30)
+
+            engine.process.side_effect = process
+            missed, changes = turns.motion_cycle(engine, image, positions=positions, exposure_seed=seed)
+            self.assertEqual(missed, [(3, "中断")])
+            self.assertEqual(positions, [1, 2, *range(5, 17)])
+            self.assertEqual(changes, [15. if k == 11 else 0. for k in positions])
+            self.assertGreater(np.std(samples[0]), .5)
+            self.assertGreater(np.ptp(np.mean(samples, axis=(1, 2))), 9)
+            return np.stack(samples)
+
+        first = run(0)
+        np.testing.assert_array_equal(first, run(0))
+        self.assertFalse(np.array_equal(first, run(1)))
+
     def test_motion_cycle_reports_drop_without_comparing_across_it(self):
         image = np.full((128, 192, 3), 114, np.uint8)
         engine = Mock(status="角度过大")
