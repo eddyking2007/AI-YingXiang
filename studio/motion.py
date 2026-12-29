@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import time
 
 import cv2
@@ -86,6 +86,7 @@ class Registration:
     stamp: float
     residual: tuple[np.ndarray, float] | None = None
     gain: float | None = None
+    lid_gaps: list[float] = field(default_factory=list)
 
     @classmethod
     def remember(cls, crop, points, matrix, shape):
@@ -94,6 +95,15 @@ class Registration:
 
     def current(self, shape):
         return shape == self.shape and time.monotonic() - self.stamp <= 0.45
+
+    def recent_gaps(self, anchors, shape):
+        # A landmark switch or a new pose can change apparent aperture even
+        # with both eyes open. Do not apply the other view's blink.
+        if not self.lid_gaps or not self.current(shape):
+            return []
+        if np.max(np.linalg.norm(self.anchors - anchors, axis=1)) >= 3:
+            return []
+        return self.lid_gaps.copy()
 
     def refine(self, crop, points, matrix, shape):
         if not self.current(shape):

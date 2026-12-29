@@ -58,7 +58,7 @@ def run():
         if "--check-models" in sys.argv:
             from tools.self_check import check as check_models
 
-            check_models(data_root())
+            check_models(data_root(), provider="CPU" if "--cpu" in sys.argv else "auto")
         if "--check-ui" in sys.argv:
             from tools.self_check import check_setup
 

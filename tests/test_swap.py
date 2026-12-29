@@ -152,6 +152,19 @@ class SwapTests(unittest.TestCase):
             self.assertTrue(np.all(np.diff(gains) >= 0))
             self.assertLess(max(np.diff(gains)), 0.026)
 
+    def test_steady_profile_dampens_small_gain_changes_without_delaying_turns(self):
+        profile = np.float32([[55, 52], [73, 52], [80, 71], [61, 93], [72, 93]])
+        target = _reference_gain(profile, 1.42)
+        for jitter in (-.012, .012):
+            prior = target + jitter
+            value = _reference_gain(profile, prior)
+            self.assertLess(abs(value - prior), .005)
+            self.assertLess(abs(value - target), abs(jitter))
+        self.assertEqual(_reference_gain(profile, 1.42), target)
+        self.assertEqual(_reference_gain(profile, target + .035), target)
+        self.assertAlmostEqual(_reference_gain(profile, 1.28), 1.325)
+        self.assertEqual(_reference_gain(_ARC + [8, 0], 1.42), 1.)
+
     def test_profile_strength_ramps_up_only_for_a_sustained_turn(self):
         for sign in (1, -1):
             profile = np.float32([[58, 52], [70, 52], [64 + 16 * sign, 71], [61, 93], [72, 93]])

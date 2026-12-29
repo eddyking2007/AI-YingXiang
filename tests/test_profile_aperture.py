@@ -90,3 +90,93 @@ class ProfileApertureTests(TestCase):
             slit.assert_not_called()
             if generated <= .11:
                 self.assertIs(result, face)
+
+
+class BlinkSequenceTests(TestCase):
+    def setUp(self):
+        self.anchors = np.float32([[46, 52], [57, 52], [66, 72], [50, 92], [68, 92]])
+        self.crop, self.points = eye(0, iris=72)
+
+    def blink(self, history, live, generated=.37, scale=1):
+        face = cv2.resize(self.crop, (128 * scale, 128 * scale))
+        with patch.object(expr, '_profile_measure',
+                          side_effect=[(live, self.points), (generated, self.points)]) as measure, \
+                patch.object(expr, '_reshape', wraps=expr._reshape) as reshape:
+            out = expr.profile_blink(None, self.crop, face, self.anchors, history=history)
+        if not reshape.called:
+            self.assertIs(out, face)
+            return 1., measure.call_count
+        self.assertGreater(cv2.norm(out, face, cv2.NORM_INF), 0)
+        return reshape.call_args.args[3], measure.call_count
+
+    def test_reopening_is_partial_then_follows_an_immediate_full_opening(self):
+        for scale in (1, 4):
+            history = []
+            self.assertEqual(self.blink(history, .32, scale=scale), (1., 1))
+            self.assertLess(self.blink(history, .04, scale=scale)[0], .1)
+            part = self.blink(history, .16, scale=scale)[0]
+            more = self.blink(history, .26, scale=scale)[0]
+            self.assertTrue(.45 < part < more < 1.)
+            self.assertEqual(self.blink(history, .32, scale=scale), (1., 1))
+            self.assertEqual(history, [.04, .16, .26, .32])
+
+    def test_no_history_or_unreliable_history_cannot_invent_a_blink(self):
+        for history in ([], [.31], [.32, .27, .29], [.18, .09], [.36, .09, .18, .23]):
+            self.assertEqual(self.blink(history, .24), (1., 1))
+        self.assertEqual(self.blink([.32, .09], .23, generated=.21), (1., 2))
+        self.assertEqual(self.blink([.32, .09], .16, generated=.06), (1., 2))
+
+    def test_partial_closure_requires_a_drop_from_both_open_readings(self):
+        ratio, count = self.blink([.335, .33], .27)
+        self.assertEqual(count, 2)
+        self.assertTrue(.8 < ratio < .99)
+        for gaps in ([.27, .34], [.33, .29], [.31, .30]):
+            self.assertEqual(self.blink(gaps, .27), (1., 1))
+
+    def test_missing_measurement_drops_history_without_retry(self):
+        history = [.33, .08]
+        with patch.object(expr, '_profile_measure', return_value=None) as measure:
+            result = expr.profile_blink(None, self.crop, self.crop, self.anchors, history=history)
+        self.assertIs(result, self.crop)
+        self.assertEqual(history, [])
+        measure.assert_called_once()
+
+    def test_prior_gaps_require_matching_recent_geometry(self):
+        from studio.motion import Registration
+        shape = (720, 1280, 3)
+        state = Registration.remember(self.crop, self.anchors, np.eye(2, 3), shape)
+        state.lid_gaps = [.33, .08]
+        kept = state.recent_gaps(self.anchors, shape)
+        self.assertEqual(kept, state.lid_gaps)
+        kept.clear()
+        self.assertEqual(len(state.lid_gaps), 2)
+        self.assertFalse(state.recent_gaps(self.anchors, (480, 640, 3)))
+        self.assertFalse(state.recent_gaps(self.anchors + [4, 0], shape))
+        state.stamp -= .5
+        self.assertFalse(state.recent_gaps(self.anchors, shape))
+
+    def test_mirror_can_confirm_a_falling_lid_only_on_the_same_eye(self):
+        for index in (0, 1):
+            anchor = np.float32([46 if index == 0 else 82, 52])
+            axis = anchor[0] + (1 - 2 * index) * 17
+            crop, points = eye(index)
+            _, reflected = eye(1 - index)
+            other = np.unique(np.ravel(expr._CURVES[1 - index]))
+            points[other] = reflected[other]
+            points[other, 0] += 2 * axis - anchor[0] - (82 if index == 0 else 46)
+            points[other, 1] = 52 + .24 * (points[other, 1] - 52)
+            live = (.155, points)
+            clean = [.32, .28]
+            with self.subTest(index=index):
+                value = expr._check_closure(crop, live, anchor, index, clean)
+                self.assertAlmostEqual(value, .085)
+                self.assertLess(value, .115)
+                for prior in ([], [.32], [.31, .07], [.18, .16]):
+                    self.assertEqual(expr._check_closure(crop, live, anchor, index, prior), .155)
+                iris, _ = eye(index, iris=72)
+                self.assertEqual(expr._check_closure(iris, live, anchor, index, clean), .155)
+                shifted = points.copy()
+                shifted[other, 0] += 7
+                self.assertEqual(expr._check_closure(crop, (.155, shifted), anchor, index, clean), .155)
+                shifted[other] = 0
+                self.assertEqual(expr._check_closure(crop, (.155, shifted), anchor, index, clean), .155)

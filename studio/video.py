@@ -109,8 +109,8 @@ _RENDER_TIMEOUT = 8.0
 class _OutputClock:
     """Advance a fresh composite by up to half a tick after a duplicate.
 
-    Keep the 25 Hz clock anchored. Consecutive new frames run on the normal
-    schedule. A safety card always preempts the clock.
+    Keep the 25 Hz clock anchored. A ready stream may keep an early slot
+    but cannot accumulate more credit. A safety card always preempts it.
     """
 
     def __init__(self, now):
@@ -118,12 +118,18 @@ class _OutputClock:
         self.previous = None
         self.repeated = False
 
-    def deadline(self, frame, live):
+    def deadline(self, frame, live, *, ready_at=None):
         if self.previous is None:
             return self.tick
         target = self.tick
-        if live and self.repeated and frame is not self.previous:
-            target -= _FRAME_PERIOD / 2
+        if live and frame is not self.previous:
+            if self.repeated:
+                target -= _FRAME_PERIOD / 2
+            elif ready_at is not None and ready_at <= self.tick - _FRAME_PERIOD / 2:
+                # After an early write the next tick can be 60 ms away.
+                # Keep the 40 ms spacing if a new frame is ready by the
+                # half-tick. Later arrivals go back to the regular phase.
+                target = min(target, self.last + _FRAME_PERIOD)
         # A delayed write may finish just before the next scheduled tick.
         # Space catch-up writes too. Protection bypasses this deadline.
         return max(target, self.last + _FRAME_PERIOD / 2)
@@ -493,7 +499,7 @@ class VideoSession(QThread):
                     self.last = out
                 route = new_route
                 live = device is not None and not held and not calibration
-                wake_at = clock.deadline(out, live and out is not self.waiting)
+                wake_at = clock.deadline(out, live and out is not self.waiting, ready_at=last_result)
                 if guard.holding:
                     wake_at = min(wake_at, guard.valid_until)
                 before_wait = time.monotonic()
@@ -591,7 +597,8 @@ class VideoSession(QThread):
                     self.last = out
                 now = last_poll = publish_at
                 protect = previously_live and out is self.waiting
-                if not protect and now < clock.deadline(out, live and out is not self.waiting):
+                deadline = clock.deadline(out, live and out is not self.waiting, ready_at=last_result)
+                if not protect and now < deadline:
                     continue
                 clock.sent(out, now, restart=protect)
                 if device is not None and self.sharing.is_set():

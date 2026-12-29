@@ -45,6 +45,10 @@ class DetectionMiss(ValueError):
     """A transient tracking failure, never a multi-face or inference error."""
 
 
+class _NoCandidate(DetectionMiss):
+    """An empty detector result, distinct from a weak or ambiguous face."""
+
+
 class _NarrowEyes(ValueError):
     """A single on-screen candidate, never sufficient for rendering."""
 
@@ -133,12 +137,22 @@ def _reference_gain(anchors, previous=None):
     profile = _smoothstep((37 - width) / 20) * _smoothstep((shift - 3) / 8)
     base = float(1 + 0.25 * profile)
     # An extra boost helps at sustained, nearly full profile. Rate-limit
-    # its onset, never its release. A quick pass through a side view must
-    # not carry the boosted identity into the following frontal frame.
+    # its onset. A quick pass through a side view must not carry the
+    # boosted identity into the following frontal frame.
     if previous is None:
         return base
     turned = _smoothstep((22 - width) / 8) * _smoothstep((shift - 11) / 4)
-    return float(min(base + 0.17 * turned, previous + 0.045))
+    gain = float(min(base + 0.17 * turned, previous + 0.045))
+    # In a sustained profile a subpixel change in apparent eye width
+    # otherwise changes the descriptor on every frame. Dampen only small
+    # variations inside this band, leaving fast turns and its endpoints intact.
+    difference = gain - previous
+    if min(gain, previous) <= 1.24 or abs(difference) >= .03:
+        return gain
+    steady = _smoothstep((min(gain, previous) - 1.24) / .06)
+    # Release the filter before a change reaches the normal ramp rate.
+    steady *= _smoothstep((.03 - abs(difference)) / .017) * _smoothstep((1.42 - gain) / .02)
+    return float(gain - .72 * steady * difference)
 
 
 def _reference_input(latent, profile, gain):
@@ -529,7 +543,7 @@ def _landmarks(outputs: list[np.ndarray], side: int) -> np.ndarray:
         offsets = outputs[idx + 6].reshape(-1, 5, 2)[keep] * stride
         points.extend(anchor[:, None, :] + offsets)
     if not boxes:
-        raise DetectionMiss("没有检测到人脸")
+        raise _NoCandidate("没有检测到人脸")
     selected = cv2.dnn.NMSBoxes(boxes, scores, 0.44, 0.4)
     if len(selected) > 1:
         raise ValueError("检测到多张人脸，请保持单人入镜")
@@ -667,7 +681,7 @@ class SwapEngine:
         rh, rw = max(round(h * scale), 1), max(round(w * scale), 1)
         # Downsample the live frame with a low-pass filter to avoid the
         # detector seeing alternate rows of eyelashes as the camera pans.
-        if side == self._live_side and scale < 0.75:
+        if side in (self._live_side, _LIVE_GPU) and scale < 0.75:
             resized = _reduce(frame, rw, rh, getattr(self, "_workers", None))
         else:
             resized = cv2.resize(frame, (rw, rh), interpolation=cv2.INTER_LINEAR)
@@ -687,13 +701,24 @@ class SwapEngine:
                 points = locate((extent - rw) // 2 + phase, (extent - rh) // 2 + phase)
             else:
                 points = locate(0, 0)
-        except DetectionMiss:
+        except DetectionMiss as first:
             # Recheck the same frame at a different detector-grid offset.
             # Preserve the whole field of view, thresholds and multi-face gate.
             dx, dy = min(12, side - rw), min(12, side - rh)
             if inset or side != self._live_side or not (dx or dy):
                 raise
-            points = locate(dx, dy)
+            try:
+                points = locate(dx, dy)
+            except _NoCandidate:
+                # With a 16:9 camera the 320px CPU pass sees only 180
+                # rows of content. Try the dynamic CPU graph once at 416
+                # only when both full-field passes found no candidates.
+                # Never override weak, ambiguous or multi-person results.
+                if (side != _LIVE_CPU or not isinstance(first, _NoCandidate)
+                        or max(w, h) < _LIVE_GPU or max(w, h) < 1.5 * min(w, h)
+                        or cv2.meanStdDev(resized)[1].max() < 4):
+                    raise
+                return self._locate(frame, _LIVE_GPU)
         if (
             not np.isfinite(points).all()
             or (points < 0).any()
@@ -887,6 +912,7 @@ class SwapEngine:
             if live is not None:
                 generated = self._measure_expression(face)
             background = eye = None
+            lid_gaps = []
             workers = getattr(self, "_workers", None)
             if self.enhancing and workers is not None:
                 # Independent CPU work for this frame only. No camera read
@@ -919,7 +945,10 @@ class SwapEngine:
             if obstruction is None:
                 if getattr(self, "_mesh", None) is not None:
                     try:
-                        face = expression.profile_blink(self._mesh, crop, face, anchors, measured=eye)
+                        if previous is not None:
+                            lid_gaps = previous.recent_gaps(anchors, frame_bgr.shape)
+                        face = expression.profile_blink(self._mesh, crop, face, anchors, measured=eye,
+                                                        history=lid_gaps)
                     except Exception:
                         _LOG.warning("侧脸眨眼校正不可用，保留合成画面", exc_info=True)
                         self._mesh = None
@@ -936,6 +965,7 @@ class SwapEngine:
                 self._registration = Registration.remember(crop, points, matrix, frame_bgr.shape)
                 self._registration.residual = residual
                 self._registration.gain = gain
+                self._registration.lid_gaps = lid_gaps
         except ValueError as error:
             self.tracking_miss = isinstance(error, DetectionMiss)
             self.status = str(error)

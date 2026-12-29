@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 from studio.swap import SwapEngine
 from studio.models import FILES, verify
-from studio.video import fit, marked
+from studio.video import FrameGuard, fit, marked
 import cv2
 import time
 
@@ -70,11 +70,41 @@ def check_setup(app):
             window.close()
 
 
-def check(root: Path):
+def _check_movement(engine, example):
+    """Check real model output across motion, a gap and two distinct return frames."""
+    h, w = example.shape[:2]
+    guard = FrameGuard(object())
+    last = None
+    for i, offset in enumerate((-48, 0, 48, None, -32, -16)):
+        if offset is None:
+            image = np.zeros_like(example)
+        else:
+            motion = cv2.getRotationMatrix2D((w / 2, h / 2), offset / 12, 1)
+            motion[0, 2] += offset
+            image = cv2.warpAffine(example, motion, (w, h), borderMode=cv2.BORDER_REPLICATE)
+        frame = engine.process(image)
+        if offset is None:
+            if frame is not None:
+                raise RuntimeError("空帧遮挡失败")
+        else:
+            if frame is None or np.array_equal(frame, image):
+                raise RuntimeError(f"移动测试第 {i + 1} 帧未成功替换。{engine.status}")
+            if last is not None and np.array_equal(frame, last):
+                raise RuntimeError("移动测试输出了重复画面")
+            last = frame.copy()
+        # Half a second outside the frame exceeds the brief hold interval.
+        clock = i * .08 + (.5 if i >= 3 else 0.)
+        result = marked(frame, (w, h)) if frame is not None else None
+        shown, _ = guard.select(result, engine.tracking_miss, engine.status, clock, "test")
+        if shown is not (guard.waiting if i in (3, 4) else result):
+            raise RuntimeError("离场遮挡或重新入镜确认失败")
+
+
+def check(root: Path, *, provider="auto"):
     models = root / "runtime" / "models"
     if not all(verify(models / Path(key).name, *info) for key, info in FILES.items()):
         raise RuntimeError("未找到完整的已校验模型。请先在界面中确认条款并准备模型。")
-    engine = SwapEngine(models, enhance=True)
+    engine = SwapEngine(models, provider=provider, enhance=True)
     engine.set_source(_portrait(1))
     example = fit(_portrait(0), (1280, 720))
     for i in range(9):
@@ -85,8 +115,8 @@ def check(root: Path):
             raise RuntimeError(engine.status)
         marked(frame, (1280, 720))
     fps = 8 / (time.monotonic() - now)
-    if engine.process(np.zeros_like(example)) is not None:
-        raise RuntimeError("空帧遮挡失败")
+    _check_movement(engine, example)
+    print("Motion, cover and re-entry passed", flush=True)
     print(
         "Video self-check passed, provider",
         engine.provider,

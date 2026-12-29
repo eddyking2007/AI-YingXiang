@@ -45,19 +45,7 @@ def measure(net, crop):
     return points.reshape(478, 3)[:, :2] * 0.5 - 0.5
 
 
-def _profile_measure(net, crop, anchor, index):
-    # A second, symmetric view lets the existing frontal estimator locate
-    # one lid when the other is hidden. Only the real half is measured.
-    # The reflected pixels never enter the generator or the output.
-    sign = 1 - 2 * index
-    axis = float(anchor[0]) + sign * 17
-    x, y = _grid(128, 128, 1)
-    view = cv2.remap(crop, axis - sign * abs(x - 63.5) / 1.10,
-                     y - 52 + float(anchor[1]), cv2.INTER_LINEAR,
-                     borderMode=cv2.BORDER_REPLICATE)
-    points = measure(net, view)
-    if points is None:
-        return None
+def _lid_gap(points, index):
     ends = points[_ENDS[index]]
     span = ends[1] - ends[0]
     width = np.linalg.norm(span)
@@ -70,11 +58,29 @@ def _profile_measure(net, crop, anchor, index):
     gaps = (bottom - top) @ normal / width**2
     if gaps.min() < -0.08 or gaps.max() > 0.66 or np.ptp(gaps) > 0.32:
         return None
+    return float(gaps.mean())
+
+
+def _profile_measure(net, crop, anchor, index):
+    # A symmetric view lets the frontal estimator locate the same visible
+    # lid twice. Reflected pixels never enter the generator or the output.
+    sign = 1 - 2 * index
+    axis = float(anchor[0]) + sign * 17
+    x, y = _grid(128, 128, 1)
+    view = cv2.remap(crop, axis - sign * abs(x - 63.5) / 1.10,
+                     y - 52 + float(anchor[1]), cv2.INTER_LINEAR,
+                     borderMode=cv2.BORDER_REPLICATE)
+    points = measure(net, view)
+    if points is None:
+        return None
+    gap = _lid_gap(points, index)
+    if gap is None:
+        return None
     points[:, 0] = axis + (points[:, 0] - 63.5) / 1.10
     points[:, 1] += anchor[1] - 52
     if np.linalg.norm(points[_ENDS[index]].mean(0) - anchor) > 6:
         return None
-    return float(gaps.mean()), points
+    return gap, points
 
 
 def _profile_slit(crop, points, index):
@@ -112,17 +118,79 @@ def profile_eye(net, crop, anchors):
     live = _profile_measure(net, crop, anchor, index)
     # Extreme foreshortening can make an open eye look half closed.
     threshold = 0.17 + 0.087 * ease((span - 12) / 5)
-    if live is None or not -0.05 <= live[0] < threshold:
+    if live is None or not -0.05 <= live[0] <= 0.57:
         return None
     return index, weight, threshold, live
 
 
-def profile_blink(net, crop, face, anchors, *, measured=None):
+def _check_closure(crop, live, anchor, index, gaps):
+    """Check a missed closure against the other half of the same mesh."""
+    a, points = live
+    if len(gaps) < 2 or not .105 < a < .19:
+        return a
+    # Two preceding open frames and a falling lid. A narrow eye at rest
+    # or a half-open eye after a blink must not be forced shut.
+    low = min(gaps[-2:])
+    support = ease((low - .20) / .05) * ease((low - a - .04) / .06)
+    if not support:
+        return a
+    axis = anchor[0] + (1 - 2 * index) * 17
+    other = points.copy()
+    other[:, 0] = (points[:, 0] - axis) * 1.10 + 63.5
+    b = _lid_gap(other, 1 - index)
+    if b is None or not -.05 <= b < min(a, .12):
+        return a
+    ends = _ENDS[1 - index]
+    other[ends] = points[ends[::-1]]
+    other[ends, 0] = 2 * axis - other[ends, 0]
+    corners = points[_ENDS[index]]
+    width = np.linalg.norm(corners[1] - corners[0])
+    if width < 8:
+        return a
+    dist = np.linalg.norm(other[ends] - corners, axis=1).max()
+    support *= ease((.30 - dist / width) / .10) * ease((.12 - b) / .025)
+    support *= ease((.19 - a) / .03) * ease((a - .105) / .025)
+    if not support:
+        return a
+    iris = max(_profile_slit(crop, points, index), _profile_slit(crop, other, 1 - index))
+    return float(a - support * ease((.12 - iris) / .10) * min(a - b, .07))
+
+
+def _partial_blink(gaps, aperture):
+    """Calibrate a moving lid against this view's recent open eye."""
+    if len(gaps) < 2:
+        return 0., 1.
+    # A small eye at rest is not a blink. Require two open readings and
+    # a drop below BOTH, or a clear closure in the last two readings.
+    opened = min(max(gaps), .36)
+    low = min(gaps[-2:])
+    closing = ease((low - .25) / .06) * ease((low - aperture - .03) / .025)
+    closing *= ease((aperture - .19) / .06)
+    confidence = ease((opened - .235) / .065) * max(closing, ease((.14 - low) / .03))
+    confidence *= ease((aperture - .105) / .045) * ease((opened - aperture - .012) / .04)
+    if confidence < .01:
+        return 0., 1.
+    fraction = (aperture - .08) / (opened - .08)
+    # The generator has already reproduced part of the reopening. Correct
+    # at most half of the relative deficit instead of shutting it twice.
+    return float(confidence), float(.5 * (1 + fraction))
+
+
+def profile_blink(net, crop, face, anchors, *, measured=None, history=None):
     """Recover only missed closure on the visible eye of a turning face."""
     eye = measured.result() if measured is not None else profile_eye(net, crop, anchors)
     if eye is None:
+        if history is not None:
+            history.clear()
         return face
     index, weight, threshold, live = eye
+    a = _check_closure(crop, live, anchors[index], index, history or ())
+    support, partial = _partial_blink(history or (), a)
+    if history is not None:
+        history.append(a)
+        del history[:-4]
+    if a >= threshold and not support:
+        return face
     anchor = anchors[index]
     # Measure after the regular expression pass, so a blink already
     # reproduced in a three-quarter view is never applied twice.
@@ -130,9 +198,12 @@ def profile_blink(net, crop, face, anchors, *, measured=None):
     generated = _profile_measure(net, small, anchor, index)
     if generated is None or not 0.07 <= generated[0] <= 0.57:
         return face
-    a, b = live[0], generated[0]
-    strength = weight * ease((threshold - a) / (threshold - 0.087)) * ease((b - a - 0.018) / 0.07)
+    b = generated[0]
+    excess = weight * ease((b - a - 0.018) / 0.07)
+    strength = excess * ease((threshold - a) / (threshold - 0.087))
     ratio = 1 + strength * (np.clip((a - 0.095) / b, 0.018, 1) - 1)
+    if support:
+        ratio += support * (1 + excess * (partial - 1) - ratio)
     if 0.05 < a < 0.12 and ratio < 0.35:
         # Soften ambiguous closure only. Never open an already closed eye
         # or copy a live eye into the generated image.
