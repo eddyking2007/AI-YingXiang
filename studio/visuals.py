@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 from math import cos, sin, pi
-from PySide6.QtCore import Qt, QRectF, QPointF
+import cv2
+from PySide6.QtCore import Qt, QRectF, QPointF, QSize
 from PySide6.QtGui import (
     QColor,
     QBrush,
@@ -15,7 +16,7 @@ from PySide6.QtGui import (
     QPixmap,
     QRadialGradient,
 )
-from PySide6.QtWidgets import QWidget, QLabel, QPushButton, QComboBox
+from PySide6.QtWidgets import QWidget, QLabel, QPushButton, QComboBox, QSizePolicy
 
 MINT = "#76edcd"
 MUTED = "#99a7b8"
@@ -50,6 +51,25 @@ def label(text="", kind="body", wrap=False):
     obj.setTextFormat(Qt.PlainText)
     obj.setTextInteractionFlags(Qt.NoTextInteraction)
     return obj
+
+
+class StatusLabel(QLabel):
+    """Leave room for the frame dimensions, even during long status messages."""
+
+    def __init__(self, text):
+        super().__init__()
+        self.setObjectName("dim")
+        self.setTextFormat(Qt.PlainText)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setText(text)
+
+    def setText(self, text):
+        self.setToolTip(text)
+        super().setText(self.fontMetrics().elidedText(text, Qt.ElideRight, self.width()))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.setText(self.toolTip())
 
 
 def button(text, slot, kind="regular", height=40):
@@ -101,6 +121,7 @@ class Screen(QWidget):
     def __init__(self):
         super().__init__()
         self.setMinimumSize(405, 256)
+        self.source = None
         self.frame = QImage()
         self.idle = None
         self.title = "本地预览"
@@ -108,12 +129,29 @@ class Screen(QWidget):
         self.setAccessibleName("画面预览")
 
     def show_frame(self, arr):
-        if arr is None:
-            self.frame = QImage()
-        else:
-            h, w = arr.shape[:2]
-            self.frame = QImage(arr.data, w, h, int(arr.strides[0]), QImage.Format_BGR888).copy()
+        # VideoSession publishes immutable finished frames. Keep the original
+        # for window resizes and never resample from an earlier preview.
+        self.source = arr
+        self.frame = QImage()
         self.update()
+
+    def _draw_frame(self, painter):
+        # Fit in physical pixels so fractional scaling and odd widget sizes
+        # don't add a second half-pixel blur on Retina / Windows HiDPI.
+        dpr = self.devicePixelRatioF()
+        area = QSize(round(self.width() * dpr), round(self.height() * dpr))
+        h, w = self.source.shape[:2]
+        size = QSize(w, h).scaled(area, Qt.KeepAspectRatio)
+        if self.frame.size() != size:
+            pixels = self.source
+            if size != QSize(w, h):
+                method = cv2.INTER_AREA if size.width() < w else cv2.INTER_CUBIC
+                pixels = cv2.resize(pixels, size.toTuple(), interpolation=method)
+            self.frame = QImage(pixels.data, size.width(), size.height(), int(pixels.strides[0]),
+                                QImage.Format_BGR888).copy()
+        x = (area.width() - size.width()) // 2
+        y = (area.height() - size.height()) // 2
+        painter.drawImage(QRectF(x / dpr, y / dpr, size.width() / dpr, size.height() / dpr), self.frame)
 
     def _paint_art(self):
         w, h = self.width(), self.height()
@@ -162,22 +200,13 @@ class Screen(QWidget):
 
     def paintEvent(self, _):
         p = QPainter(self)
-        p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        p.setRenderHint(QPainter.Antialiasing)
         path = QPainterPath()
         path.addRoundedRect(QRectF(self.rect()), 14, 14)
         p.setClipPath(path)
-        if not self.frame.isNull():
+        if self.source is not None:
             p.fillRect(self.rect(), QColor("#080c10"))
-            size = self.frame.size().scaled(self.size(), Qt.KeepAspectRatio)
-            p.drawImage(
-                QRectF(
-                    (self.width() - size.width()) / 2,
-                    (self.height() - size.height()) / 2,
-                    size.width(),
-                    size.height(),
-                ),
-                self.frame,
-            )
+            self._draw_frame(p)
         else:
             if self.idle is None or self.idle.size() != self.size():
                 self.idle = self._paint_art()

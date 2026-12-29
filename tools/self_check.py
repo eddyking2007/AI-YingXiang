@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 from studio.swap import SwapEngine
 from studio.models import FILES, verify
-from studio.video import marked
+from studio.video import fit, marked
 import cv2
 import time
 
@@ -45,23 +45,24 @@ def check(root: Path):
     models = root / "runtime" / "models"
     if not all(verify(models / Path(key).name, *info) for key, info in FILES.items()):
         raise RuntimeError("未找到完整的已校验模型。请先在界面中确认条款并准备模型。")
-    engine = SwapEngine(models)
+    engine = SwapEngine(models, enhance=True)
     engine.set_source(_portrait(1))
-    example = _portrait(0)
+    example = fit(_portrait(0), (1280, 720))
     for i in range(9):
         if i == 1:
             now = time.monotonic()
         frame = engine.process(example)
         if frame is None or np.array_equal(frame, example):
             raise RuntimeError(engine.status)
-        marked(frame, (640, 480))
+        marked(frame, (1280, 720))
     fps = 8 / (time.monotonic() - now)
     if engine.process(np.zeros_like(example)) is not None:
         raise RuntimeError("空帧遮挡失败")
     print(
         "Video self-check passed, provider",
         engine.provider,
-        "640x480 synthetic frames per second",
+        "super-resolution", engine.enhancing,
+        "1280x720 synthetic frames per second",
         round(fps, 1),
         flush=True,
     )

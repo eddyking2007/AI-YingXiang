@@ -4,8 +4,8 @@
 The feathered mask and cropped paste-back below adapt _get_soft_alpha and
 _fast_paste_back from hacksider/Deep-Live-Cam (AGPL-3.0, contributors),
 09fea18cb58980e9c60f2916ded0cb5ec7396619, modules/processors/frame/face_swapper.py.
-Modified 2026-12-29 to use a fixed-size mask, validate the blend and reject
-unsafe output rather than forwarding the input. ONNX inference implements
+Modified 2026-12-29 for tapered adaptive blending, local lighting, optional
+restoration and fail-closed output. ONNX inference implements
 the InsightFace SCRFD / ArcFace / INSwapper conventions directly. Weights
 have separate terms: https://github.com/deepinsight/insightface#license
 """
@@ -114,22 +114,123 @@ def _align(frame: np.ndarray, points: np.ndarray, size: int):
     residual = src @ linear.T - dest
     if not np.isfinite(matrix).all() or np.mean(residual**2) > 50:
         raise ValueError("面部角度过大或被遮挡，请正对镜头")
+    # Affine linear interpolation alone aliases eyelashes and beards on near
+    # faces. Average a 2x sampling grid while keeping the exact same pixel centres.
+    if a * a + b * b < 0.45:
+        grid = matrix * 2
+        grid[:, 2] += 0.5
+        big = cv2.warpAffine(frame, grid, (2 * size, 2 * size))
+        return cv2.resize(big, (size, size), interpolation=cv2.INTER_AREA), matrix
     return cv2.warpAffine(frame, matrix, (size, size)), matrix
+
+
+def _smoothstep(x):
+    t = np.clip(x, 0, 1)
+    return t * t * (3 - 2 * t)
 
 
 @lru_cache(maxsize=1)
 def _soft_alpha() -> np.ndarray:
-    # Fixed mask in 128px face space, scaled with the face during the warp.
-    alpha = np.zeros((128, 128), np.uint8)
-    cv2.ellipse(alpha, (64, 64), (56, 56), 0, 0, 360, 255, -1)
-    alpha = cv2.GaussianBlur(alpha, (31, 31), 12)
-    coord = np.arange(128, dtype=np.float32)
-    dist = np.minimum(coord, coord[::-1])
-    t = np.clip(np.minimum.outer(dist, dist) / 8, 0, 1)
-    return np.rint(alpha * t * t * (3 - 2 * t)).astype(np.uint8)
+    # The alignment puts the eyes at y=52 and the mouth at y=92. The old
+    # circle included ears, hair and background. Taper below the cheekbones.
+    y, x = np.indices((128, 128), dtype=np.float32)
+    rx = 45 - 8 * _smoothstep((y - 73) / 42)
+    radius = ((np.abs(x - 64) / rx) ** 2.4 + (np.abs(y - 65) / 56) ** 2.4) ** (1 / 2.4)
+    return np.rint(255 * _smoothstep((1 - radius) / 0.32)).astype(np.uint8)
 
 
-def _composite(frame: np.ndarray, face: np.ndarray, transform: np.ndarray) -> np.ndarray:
+@lru_cache(maxsize=1)
+def _samples():
+    # Use the forehead and cheeks to estimate ambient light. Don't infer
+    # colour from hair, eye sockets, teeth, lips or the nose shadow.
+    y, x = np.indices((128, 128), dtype=np.float32)
+    dx = np.abs(x - 64)
+    forehead = ((dx / 22) ** 2 + ((y - 28) / 7) ** 2) < 1
+    cheeks = (((dx - 23) / 11) ** 2 + ((y - 71) / 13) ** 2) < 1
+    return (forehead | cheeks).astype(np.float32)
+
+
+def _match_light(face, crop):
+    """Transfer only broad illumination and chroma, never live facial detail."""
+    alpha = _soft_alpha()
+    delta = cv2.subtract(crop, face, dtype=cv2.CV_32F)
+    # Exclude clipped pixels and severe outliers such as a lock of hair.
+    valid = (cv2.inRange(face, (6, 6, 6), (249, 249, 249))
+             & cv2.inRange(crop, (6, 6, 6), (249, 249, 249))
+             & cv2.inRange(delta, (-75, -75, -75), (75, 75, 75)))
+    weights = _samples() * (valid > 0)
+    if weights.sum() < 180:
+        return face, alpha
+
+    # A coarse, normalized filter keeps the lit and shadow sides distinct.
+    # This field contains no high-frequency texture or previous frames.
+    field = np.dstack((delta * weights[:, :, None], weights))
+    grid = cv2.resize(field, (16, 16), interpolation=cv2.INTER_AREA)
+    grid = cv2.GaussianBlur(grid, (13, 13), 2.1, borderType=cv2.BORDER_REPLICATE)
+    tint = grid[:, :, :3] / np.maximum(grid[:, :, 3:], 0.015)
+    tint = cv2.resize(np.clip(tint, -32, 32), (128, 128), interpolation=cv2.INTER_LINEAR)
+    luma = cv2.cvtColor(tint, cv2.COLOR_BGR2GRAY)
+    # Match chroma closely but keep some of the model's shading in the centre.
+    tint = 0.94 * tint - (0.30 * (alpha / np.float32(255)) * luma)[:, :, None]
+    # Dark brows, pupils and white teeth should not acquire a skin cast.
+    gray = cv2.cvtColor(face, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    strength = _smoothstep((gray - 48) / 92) * _smoothstep((252 - gray) / 30)
+    toned = cv2.add(face, tint * strength[:, :, None], dtype=cv2.CV_8U)
+
+    # Let large discontinuities in the transition zone (hair, glasses, jaw
+    # outline) end the fade earlier. Leave eyes, nose and mouth fully replaced.
+    residual = cv2.cvtColor(cv2.absdiff(crop, toned), cv2.COLOR_BGR2GRAY)
+    residual = cv2.GaussianBlur(residual, (7, 7), 1.4)
+    edge = _smoothstep((residual.astype(np.float32) - 20) / 38)
+    fade = _smoothstep((255 - alpha).astype(np.float32) / 145)
+    mask = np.rint(alpha * (1 - 0.94 * fade * edge)).astype(np.uint8)
+    return toned, mask
+
+
+def _detail(face):
+    # A bounded luma-only enhancement for the fast path.
+    gray = cv2.cvtColor(face, cv2.COLOR_BGR2GRAY)
+    band = cv2.subtract(gray, cv2.GaussianBlur(gray, (5, 5), 1.0), dtype=cv2.CV_32F)
+    return cv2.add(face, cv2.cvtColor(np.clip(band * 0.23, -6, 6), cv2.COLOR_GRAY2BGR), dtype=cv2.CV_8U)
+
+
+def _restore(net, face):
+    blob = cv2.dnn.blobFromImage(face, 1 / 255, swapRB=True)
+    output = net.run(None, {"image": blob})[0]
+    if output.shape != (1, 3, 512, 512) or not np.isfinite(output).all():
+        raise ValueError("超分模型输出异常")
+    # Full-strength restoration can invent hard eyelids and waxy skin.
+    # Blend back part of the model's fine detail, keeping the corrected tone.
+    restored = cv2.cvtColor(output[0].transpose(1, 2, 0), cv2.COLOR_RGB2BGR)
+    base = cv2.resize(face, (512, 512), interpolation=cv2.INTER_CUBIC)
+    return cv2.addWeighted(base, 0.38, restored, 255 * 0.62, 0, dtype=cv2.CV_8U)
+
+
+@lru_cache(maxsize=1)
+def _skin_zones():
+    # Only transfer fine grain on the forehead and cheeks. Leave generous
+    # holes for eyebrows, eyes, nose and the full range of mouth motion.
+    y, x = np.indices((128, 128), dtype=np.float32)
+    dx = np.abs(x - 64)
+    forehead = _smoothstep((36 - y) / 6)
+    cheek = _smoothstep((y - 57) / 7) * _smoothstep((dx - 11) / 7)
+    cheek *= _smoothstep((94 - y) / 14)
+    return np.rint(255 * np.maximum(forehead, cheek)).astype(np.uint8)
+
+
+def _grain(patch, original, transform, size):
+    gray = cv2.cvtColor(original, cv2.COLOR_BGR2GRAY)
+    low = cv2.GaussianBlur(gray, (7, 7), 1.35)
+    # Preserve texture, not contours. Keep strong edges out of the band,
+    # e.g. if an occluder or a raised eyebrow crosses the sample area.
+    span = cv2.dilate(gray, None, iterations=2) - cv2.erode(gray, None, iterations=2)
+    gain = cv2.warpAffine(_skin_zones(), transform, size).astype(np.float32)
+    gain *= _smoothstep((50 - span.astype(np.float32)) / 25) * (0.86 / 255)
+    detail = np.clip(cv2.subtract(gray, low, dtype=cv2.CV_32F), -8, 8) * gain
+    return cv2.add(patch, cv2.cvtColor(detail, cv2.COLOR_GRAY2BGR), dtype=cv2.CV_8U)
+
+
+def _composite(frame: np.ndarray, face: np.ndarray, transform: np.ndarray, alpha=None) -> np.ndarray:
     inv = cv2.invertAffineTransform(transform)
     corners = np.array([[0, 0], [128, 0], [128, 128], [0, 128]]) @ inv[:, :2].T + inv[:, 2]
     h, w = frame.shape[:2]
@@ -139,9 +240,17 @@ def _composite(frame: np.ndarray, face: np.ndarray, transform: np.ndarray) -> np
         raise ValueError("面部不完整，请移到镜头中央")
     inv[:, 2] -= [x, y]
     size = (int(right - x), int(bottom - y))
-    patch = cv2.warpAffine(face, inv, size, borderMode=cv2.BORDER_REPLICATE)
-    mask = cv2.warpAffine(_soft_alpha(), inv, size)
+    mask = cv2.warpAffine(_soft_alpha() if alpha is None else alpha, inv, size)
+    placement = inv.copy()
+    if face.shape[0] != 128:
+        # Pixel-centre convention for a 4x enlarged face, same 128-space mask.
+        ratio = 128 / face.shape[0]
+        inv[:, 2] += inv[:, :2] @ np.full(2, (ratio - 1) / 2)
+        inv[:, :2] *= ratio
+    patch = cv2.warpAffine(face, inv, size, flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
     original = frame[y:bottom, x:right]
+    if min(size) >= 190:
+        patch = _grain(patch, original, placement, size)
     weight = cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)
     blend = cv2.add(
         cv2.multiply(patch, weight, scale=1 / 255), cv2.multiply(original, 255 - weight, scale=1 / 255)
@@ -179,7 +288,17 @@ def _landmarks(outputs: list[np.ndarray], side: int) -> np.ndarray:
     index = int(np.asarray(selected).item())
     if scores[index] < 0.60:
         raise ValueError("面部不清晰，请正对镜头")
-    return points[index]
+    # NMS can switch between nearby anchors from frame to frame. Average
+    # only mutually consistent estimates for this detection, after rejecting
+    # multiple people. No stale landmarks are carried across frames.
+    candidates = np.asarray(points, dtype=np.float32)
+    winner = candidates[index]
+    if not np.isfinite(winner).all():
+        raise ValueError("人脸关键点无效")
+    span = np.linalg.norm(winner[0] - winner[1])
+    close = np.max(np.linalg.norm(candidates - winner, axis=2), axis=1) <= 0.20 * span
+    weights = (np.asarray(scores, dtype=np.float32)[close] - 0.45) ** 2
+    return np.average(candidates[close], axis=0, weights=weights)
 
 
 def _input_type(node) -> type:
@@ -189,7 +308,7 @@ def _input_type(node) -> type:
 class SwapEngine:
     """BGR uint8 input/output. A None result must be displayed as a privacy card."""
 
-    def __init__(self, model_dir: str | Path, provider: str = "auto"):
+    def __init__(self, model_dir: str | Path, provider: str = "auto", *, enhance=False):
         root = Path(model_dir)
         det = root / "det_10g.onnx"
         rec = root / "w600k_r50.onnx"
@@ -228,6 +347,21 @@ class SwapEngine:
         self._image, self._identity = sorted(self._swapper.get_inputs(), key=lambda node: -len(node.shape))
         self._latent = None
         self.status = "请选择一张单人正面照"
+        self._restorer = None
+        if enhance and self.provider != "CPU":
+            try:
+                from .superres import find_model
+                path = find_model(root)
+                if path is not None:
+                    net = _session(path, self.provider)
+                    if _PROVIDERS[self.provider] in net.get_providers():
+                        self._restorer = net
+            except Exception:
+                _LOG.warning("细节增强不可用，使用基础融合", exc_info=True)
+
+    @property
+    def enhancing(self):
+        return getattr(self, "_restorer", None) is not None
 
     def _locate(self, frame: np.ndarray, side: int) -> np.ndarray:
         if (
@@ -290,7 +424,16 @@ class SwapEngine:
             face = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
             if cv2.norm(face, crop, cv2.NORM_INF) <= 1:
                 raise ValueError("人脸未成功替换，已暂停输出")
-            result = _composite(frame_bgr, face, matrix)
+            face, mask = _match_light(face, crop)
+            if self.enhancing:
+                try:
+                    face = _restore(self._restorer, face)
+                except Exception:
+                    _LOG.warning("细节增强已停用，继续使用基础融合", exc_info=True)
+                    self._restorer = None
+            if not self.enhancing:
+                face = _detail(face)
+            result = _composite(frame_bgr, face, matrix, mask)
         except ValueError as error:
             self.status = str(error)
             return None

@@ -14,6 +14,7 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from studio import superres
 from tools.build_windows_installer import TARGET, WORK
 from tools.windows_runtime import resolve
 
@@ -67,7 +68,11 @@ def verify_payload(app: Path, runtime: Path):
             continue
         if file.suffix.lower() in (".dll", ".pyd", ".exe"):
             check_pe(file)
+    model = app / "assets" / superres.NAME
+    check(superres.valid(model), "安装包中的 Real-ESRGAN 模型缺失或校验失败。")
     for file in app.rglob("*"):
+        if file == model:
+            continue
         if file.name not in ("distutils-precedence.pth", "cacert.pem"):
             check(file.suffix.lower() not in (".pt", ".pth", ".onnx", ".sys", ".inf", ".pem",
                                               ".wav", ".log", ".so", ".dylib"), f"意外文件。{file.name}")

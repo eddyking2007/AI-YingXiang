@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QButtonGroup,
 )
-from .visuals import Screen, Picker, Meter, brand, button, label
+from .visuals import Screen, Picker, Meter, StatusLabel, brand, button, label
 from .sound import Sound, call_output
 from .video import cameras, VideoSession
 from .inputs import CAMERA, MIC, InputChecks, request_access
@@ -30,6 +30,17 @@ from .modes import BOTH, FACE, VOICE, MODES, MODE_KEY, mode_index
 MAC = sys.platform == "darwin"
 MIC = "BlackHole 2ch" if MAC else "CABLE Output"
 LINE = "BlackHole 2ch" if MAC else "CABLE Input"
+
+
+def quality_index(prefs):
+    # Until 0.4.1 every preview (including a test card) saved the default
+    # 640×480 index. Retain non-default legacy choices and new explicit picks.
+    explicit = prefs.contains("quality_choice")
+    try:
+        value = int(prefs.value("quality_choice" if explicit else "quality", 2))
+    except (TypeError, ValueError, OverflowError):
+        return 2
+    return value if value in (1, 2) or (explicit and value == 0) else 2
 
 
 def panel(name="panel", margin=18, spacing=14):
@@ -133,7 +144,7 @@ class Studio(QWidget):
         left.setSpacing(14)
         middle.addLayout(left, 1)
         header = QHBoxLayout()
-        self.vstatus = label("预览未开启", "dim")
+        self.vstatus = StatusLabel("预览未开启")
         self.metrics = label("", "dim")
         self.monitor = label("本机预览", "title")
         header.addWidget(self.monitor)
@@ -238,10 +249,12 @@ class Studio(QWidget):
         self.camera.activated.connect(lambda _: setattr(self, "last_unavailable", ""))
         col.addWidget(self.camera)
         self.quality = Picker()
-        self.quality.addItem("流畅  ·  640 × 480", (640, 480))
-        self.quality.addItem("均衡  ·  960 × 540", (960, 540))
-        self.quality.addItem("高清  ·  1280 × 720", (1280, 720))
-        self.quality.setCurrentIndex(int(self.prefs.value("quality", 0)))
+        self.quality.addItem("流畅  ·  640×480", (640, 480))
+        self.quality.addItem("均衡  ·  960×540", (960, 540))
+        self.quality.addItem("高清  ·  1280×720", (1280, 720))
+        self.quality.setCurrentIndex(quality_index(self.prefs))
+        self.quality.setToolTip("高清档使用硬件加速时可增强人脸细节。若画面卡顿，改选均衡，保留肤色与边缘修正。")
+        self.quality.activated.connect(lambda index: self.prefs.setValue("quality_choice", index))
         self.engine = Picker()
         self.engine.addItem("自动加速", "auto")
         self.engine.addItem("只用 CPU", "CPU")
@@ -277,6 +290,10 @@ class Studio(QWidget):
 
     def toggle_advanced(self):
         expanded = self.advanced.isChecked()
+        # Keep both controls fully visible at the minimum window height.
+        self.pick.parentWidget().layout().setSpacing(6 if expanded else 10)
+        self.pick.setMinimumHeight(62 if expanded else 86)
+        self.pick.setIconSize(QSize(48, 48) if expanded else QSize(68, 68))
         self.options.setVisible(expanded)
         self.advanced.setText("收起画面设置" if expanded else "更多画面设置")
 
@@ -631,13 +648,12 @@ class Studio(QWidget):
             if not self.permitted(CAMERA):
                 return
             self.prefs.setValue("camera", self.camera.currentText())
-        self.prefs.setValue("quality", self.quality.currentIndex())
         self.prefs.setValue("engine", self.engine.currentIndex())
         self.hint("正在准备画面…" if share else "仅本机预览。测试卡不会开启摄像头或麦克风。" if spec is None else "本机预览中，尚未输出到其他应用。")
         self.video = VideoSession(
             self.root, self.photo, spec, self.quality.currentData(), self.engine.currentData()
         )
-        self.video.status.connect(self.video_status)
+        self.video.status.connect(self.vstatus.setText)
         self.video.stats.connect(self.show_stats)
         self.video.output.connect(self.on_output)
         self.video.backend.connect(self.show_backend)
@@ -655,22 +671,29 @@ class Studio(QWidget):
         self.video.start()
         self.output_label()
 
-    def video_status(self, text):
-        self.vstatus.setToolTip(text)
-        self.vstatus.setText(
-            self.vstatus.fontMetrics().elidedText(text, Qt.ElideRight, max(160, self.vstatus.width() - 1))
-        )
-
     def show_backend(self, name):
         self.backend.setText(name + "  ·  检测不到单人脸时会显示遮挡卡。输出带有 AI 标识。")
 
-    def show_stats(self, fps, ms):
-        self.metrics.setText(f"{fps:.1f} FPS    {ms:.0f} ms / 帧")
+    def show_stats(self, fps=None, ms=None):
+        if not self.video:
+            return
+        width, height = self.video.size
+        fields = [f"输出 {width}×{height}"]
+        capture = getattr(self.video, "capture_size", None)
+        if capture:
+            fields.insert(0, f"采集 {capture[0]}×{capture[1]}")
+        if fps is not None:
+            fields.append(f"{fps:.1f} FPS")
+        self.metrics.setText("  ·  ".join(fields))
+        timing = f"每帧处理 {ms:.0f} 毫秒。" if ms is not None else ""
+        self.metrics.setToolTip(timing + "输出为本机画面尺寸，微信接收的分辨率可能不同。")
 
     def render(self):
         if self.video:
             frame = self.video.last
             if frame is not None and frame is not self.last:
+                if not self.metrics.text():
+                    self.show_stats()
                 self.preview.show_frame(frame)
                 self.last = frame
 
@@ -822,6 +845,7 @@ class Studio(QWidget):
         self.preview.show_frame(None)
         self.vstatus.setText("预览未开启")
         self.metrics.setText("")
+        self.metrics.setToolTip("")
         self.send.setEnabled(True)
         self.output_label()
         restyle(self.send, "primary")

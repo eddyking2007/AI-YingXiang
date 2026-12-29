@@ -11,6 +11,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from studio import superres
 from studio import __version__ as VERSION
 
 APP_ID = "io.github.eddyking2007.ai-yingxiang"
@@ -73,8 +74,7 @@ def package():
         }
     )
     plist.write_bytes(plistlib.dumps(info))
-    # The application downloads its own optional components to Application Support.
-    (contents / "Resources" / "assets").mkdir(exist_ok=True)
+    superres.bundle(contents / "Resources" / "assets")
     for name in ("LICENSE", "THIRD_PARTY.md", "README.md", "CONTRIBUTING.md", "CHANGELOG.md", "assets/preview.png"):
         shutil.copy2(ROOT / name, contents / "Resources" / name)
     run("/usr/bin/codesign", "--force", "--timestamp=none", "--sign", "-", bundle)

@@ -11,6 +11,7 @@ import numpy as np
 
 from tools.self_check import _portrait
 from studio.swap import SwapEngine, _ARC, _align, _choose_provider, _landmarks, _soft_alpha
+from studio.swap import _grain, _match_light, _composite
 
 
 class SwapTests(unittest.TestCase):
@@ -70,6 +71,57 @@ class SwapTests(unittest.TestCase):
         np.testing.assert_array_equal(out[64, 64], [0, 0, 255])
         np.testing.assert_array_equal(out[0], self.img[0])
         self.assertTrue((self.img == 32).all())
+
+    def test_local_tone_correction_and_taper(self):
+        face = np.full_like(self.img, (120, 148, 170))
+        crop = np.full_like(face, (146, 164, 185))
+        crop[:, 64:] = (104, 131, 145)
+        toned, mask = _match_light(face, crop)
+        for x in (40, 88):
+            self.assertLess(cv2.norm(toned[70, x], crop[70, x]), cv2.norm(face[70, x], crop[70, x]) / 2)
+        for x, y in ((46, 52), (82, 52), (64, 71), (50, 92), (78, 92)):
+            self.assertEqual(mask[y, x], 255)
+        self.assertFalse(mask[:, :19].any())
+        self.assertFalse(mask[110:, 32].any())
+        self.assertFalse(mask[:10].any())
+        crop[:, :32] = 7
+        _, occluded = _match_light(face, crop)
+        self.assertLess(occluded[65, 26], mask[65, 26])
+
+    def test_texture_limited_to_skin(self):
+        gray = np.indices((128, 128)).sum(axis=0) % 2
+        original = np.repeat((118 + 14 * gray)[:, :, None], 3, axis=2).astype(np.uint8)
+        patch = np.full_like(self.img, 145)
+        out = _grain(patch, original, np.eye(2, 3), (128, 128))
+        self.assertLessEqual(cv2.norm(out, patch, cv2.NORM_INF), 7)
+        self.assertGreater(np.std(out[66:80, 37:48]), 2)
+        for x, y in ((46, 52), (82, 52), (64, 71), (64, 92)):
+            np.testing.assert_array_equal(out[y, x], patch[y, x])
+
+    def test_super_resolution_failure_preserves_swap_and_missing_face_guard(self):
+        self.engine._restorer = Mock()
+        self.engine._restorer.run.return_value = [np.full((1, 3, 512, 512), np.nan, np.float32)]
+        self.engine._swapper.run.return_value = [np.full((1, 3, 128, 128), 0.6, np.float32)]
+        with self.assertLogs("studio.swap", level="WARNING"):
+            result = self.engine.process(self.img)
+        self.assertFalse(self.engine.enhancing)
+        self.assertIsNotNone(result)
+        self.assertGreater(result[64, 64, 0], 120)
+        self.engine._locate.side_effect = ValueError("多张人脸")
+        self.assertIsNone(self.engine.process(self.img))
+
+    def test_enlarged_patch_and_original_share_pixel_centres(self):
+        scaled = np.zeros((128, 128, 3), np.uint8)
+        cv2.circle(scaled, (54, 59), 6, (255, 255, 255), -1)
+        enlarged = cv2.resize(scaled, (512, 512), interpolation=cv2.INTER_CUBIC)
+        img = np.zeros((384, 384, 3), dtype=np.uint8)
+        a = np.eye(2, 3) / 3
+        low = _composite(img, scaled, a)
+        high = _composite(img, enlarged, a)
+        def centre(frame):
+            m = cv2.moments(frame[:, :, 0])
+            return [m["m10"] / m["m00"], m["m01"] / m["m00"]]
+        np.testing.assert_allclose(centre(low), centre(high), atol=0.1)
 
     def test_failures_never_pass_an_original_frame(self):
         self.engine._swapper.run.side_effect = [

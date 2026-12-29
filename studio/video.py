@@ -53,7 +53,8 @@ def fit(frame, size):
     scale = min(w / fw, h / fh)
     width, height = min(w, round(fw * scale)), min(h, round(fh * scale))
     if (fw, fh) != (width, height):
-        frame = cv2.resize(frame, (width, height), interpolation=cv2.INTER_LINEAR)
+        method = cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC
+        frame = cv2.resize(frame, (width, height), interpolation=method)
     dx, dy = (w - width) // 2, (h - height) // 2
     if (width, height) != size:
         frame = cv2.copyMakeBorder(
@@ -142,7 +143,7 @@ class VideoSession(QThread):
         root: Path,
         source: str,
         spec,
-        size=(960, 540),
+        size=(1280, 720),
         provider="auto",
         camera_factory: Callable = open_camera,
         virtual_factory: Callable = virtual_device,
@@ -158,6 +159,8 @@ class VideoSession(QThread):
         self.hold = threading.Event()
         self.cancel = threading.Event()
         self.last = None
+        self.capture_size = None
+        self._last_backend = None
         self.waiting = marked(cover(size), size)
 
     def stop(self):
@@ -174,7 +177,7 @@ class VideoSession(QThread):
         if self.cancel.is_set():
             return None
         self.status.emit("正在加载人脸模型…")
-        return SwapEngine(directory, provider=self.provider)
+        return SwapEngine(directory, provider=self.provider, enhance=self.size[0] >= 1280)
 
     def _close_device(self, dev):
         if dev is not None:
@@ -196,7 +199,6 @@ class VideoSession(QThread):
                 engine = self._engine()
                 if self.cancel.is_set():
                     return
-                self.backend.emit(engine.provider)
                 self.status.emit("正在识别照片…")
                 engine.set_source(read_image(self.source))
                 if self.cancel.is_set():
@@ -228,7 +230,16 @@ class VideoSession(QThread):
                 else:
                     frame = camera.read()
                     start = time.monotonic()
-                    swapped = engine.process(fit(frame, self.size))
+                    self.capture_size = (frame.shape[1], frame.shape[0])
+                    # Don't shrink or letterbox the input before locating the face.
+                    # Resize the completed composite once for the selected output.
+                    swapped = engine.process(frame)
+                    backend = engine.provider
+                    if getattr(engine, "enhancing", False) is True:
+                        backend += " · AI 细节增强"
+                    if backend != self._last_backend:
+                        self.backend.emit(backend)
+                        self._last_backend = backend
                     elapsed += time.monotonic() - start
                     samples += 1
                     if swapped is None:

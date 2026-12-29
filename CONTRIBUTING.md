@@ -20,6 +20,6 @@ Windows 11 x64 构建需要 Python 3.11、`packaging`、NSIS 3.10 或更高的 3
 python tools/build_windows_installer.py --verify
 ```
 
-在干净的测试账号中验证安装、离线启动、覆盖安装和卸载。确认个人模型目录不会被升级和卸载删除。详见 [Windows 构建工作流](.github/workflows/windows.yml)。构建默认排除模型，发布二进制前请核对每项依赖的许可和通知。
+在干净的测试账号中验证安装、离线启动、覆盖安装和卸载。确认个人模型目录不会被升级和卸载删除。详见 [Windows 构建工作流](.github/workflows/windows.yml)。构建安装包时会校验并包含 Real-ESRGAN General x4v3，缺少时会从固定版本下载约 4.9 MB。可提前运行 `python -m studio.superres` 缓存。构建排除人脸、音色权重。发布二进制前请核对每项依赖的许可和通知。
 
 请勿提交运行目录、模型、密钥、个人截图、日志或录音。引入新组件时，更新 THIRD_PARTY.md 并说明来源。问题报告请列出系统、微信和驱动版本、设备选择、本机及对端分别观察到的现象。涉及敏感信息时请勿在公开 Issue 贴出详情。
