@@ -95,8 +95,10 @@ class Studio(QWidget):
         self.frame_error = ""
         self.shared = False
         self.joined = False
+        self.pair_started_voice = False
         self.pair_error = ""
         self.waiting_voice = False
+        self.audition_route = None
         self.resume_setup = False
         self.card_return = None
         self.local_voice = has_local_voice(self.root)
@@ -137,7 +139,7 @@ class Studio(QWidget):
             switch.addWidget(option)
         self.modes.button(mode_index(self.prefs)).setChecked(True)
         self.modes.checkedButton().setFocus()
-        self.setup_btn = button("安装与检测", self.setup_components, "regular", 36)
+        self.setup_btn = button("安装与检测", self.repair, "regular", 36)
         self.check_btn = button("设备实测", self.check_inputs, "regular", 36)
         self.reload_btn = button("刷新设备", self.refresh_all, "quiet", 36)
         head = row(
@@ -198,7 +200,6 @@ class Studio(QWidget):
         self.stack.addWidget(self.sound)
         # A single primary action is shared across the picture and sound tabs.
         self.sound.run_btn.hide()
-        self.tab(0)
         page.addWidget(line())
         self.message = label("先本地预览，确认后再输出到虚拟摄像头。", "dim", True)
         self.message.setMaximumHeight(52)
@@ -224,6 +225,8 @@ class Studio(QWidget):
         self.ticker.timeout.connect(self.render)
         self.refresh_cams()
         self.camera.currentIndexChanged.connect(self.output_label)
+        self.sound.command_started.connect(self.output_label)
+        self.sound.worker.inventory.connect(self.output_label)
         self.sound.worker.complete.connect(self.refreshed)
         self.sound.worker.complete.connect(self.check_voice)
         self.sound.changed.connect(self.check_voice)
@@ -327,6 +330,21 @@ class Studio(QWidget):
     def audio_active(self):
         return self.sound.state in ("running", "loading", "starting") or self.sound.pending == "start"
 
+    def local_audition(self):
+        return (self.mode == BOTH and self.stack.currentWidget() is self.sound
+                and self.sound.audition_route() is not None and not self.shared
+                and not (self.video and (self.video.sharing.is_set() or self.video.cancel.is_set())))
+
+    def setup_available(self):
+        if (self.closing or self.requesting or self.resume_setup or self.waiting_voice
+                or self.shared or self.joined or self.audio_active or self.refreshing_audio
+                or self.sound.pending or self.sound.wanted_sample):
+            return False
+        return not self.video or (
+            self.video.isRunning() and self.video.last is not None
+            and not self.video.sharing.is_set() and not self.video.cancel.is_set()
+        )
+
     def select_mode(self, index, user=True):
         self.modes.button(index).setChecked(True)
         if user:
@@ -360,19 +378,29 @@ class Studio(QWidget):
         self.halt.setVisible((self.shared or self.audio_active) and self.mode != VOICE)
         self.halt.setEnabled(busy)
         self.play.setVisible(self.mode != VOICE and not self.waiting_voice and not self.shared)
-        self.setup_btn.setEnabled(not busy and not self.sound.pending and not self.sound.wanted_sample)
+        self.setup_btn.setEnabled(self.setup_available())
+        self.setup_btn.setToolTip("将先结束本机预览，再打开安装与检测。"
+                                  if self.video and self.setup_btn.isEnabled() else "")
         self.check_btn.setEnabled(not busy and not self.sound.pending)
         self.reload_btn.setEnabled(not busy and not self.sound.pending and not self.refreshing_audio)
         self.aquick.setEnabled(not self.sound.pending and not self.waiting_voice)
+        audition = self.local_audition()
         if self.waiting_voice:
             title = "取消启动"
-        elif self.mode == VOICE and self.sound.pending == "stop":
+        elif (self.mode == VOICE or audition) and self.sound.pending == "stop":
             title = "正在停止…"
         elif self.mode != VOICE and self.shared:
-            title = "仅保留预览"
-        elif self.mode != VOICE and self.using_card:
+            if self.video and not self.video.sharing.is_set():
+                title = "正在停止…"
+            elif self.audio_active and not self.pair_started_voice:
+                title = "停止画面输出"
+            else:
+                title = "仅保留预览"
+        elif audition and not self.sound.select_sample():
+            title = "停止试听" if self.audio_active else "戴耳机试听"
+        elif self.mode != VOICE and not audition and self.using_card:
             title = "输出测试卡"
-        elif self.mode != VOICE and not self.photo:
+        elif self.mode != VOICE and not audition and not self.photo:
             title = "选择照片"
         elif self.mode != FACE and not self.sound.activated and not self.local_voice:
             title = "准备变声"
@@ -398,10 +426,13 @@ class Studio(QWidget):
         return not self.sound.route_problem() and self.sound.run_btn.isEnabled()
 
     def leave_pair(self):
-        if self.joined:
-            self.joined = False
-            if self.sound.pending != "stop" and not self.closing:
-                self.sound.action("stop")
+        # A voice route that was already running belongs to the user. Only
+        # the explicit stop-all action should stop it along with the video.
+        self.joined = False
+        stop_voice = self.pair_started_voice
+        self.pair_started_voice = False
+        if stop_voice and self.sound.pending != "stop" and not self.closing:
+            self.sound.action("stop")
 
     def try_card(self):
         """Local card only. Configuring a virtual output requires another click."""
@@ -448,7 +479,9 @@ class Studio(QWidget):
                 return self.warn(self.sound.fail_note, repair=True)
             if self.sound.activated:
                 msg += f" · 麦克风 {max(0, self.sound.source.count()-1)} 个"
-                msg += " · " + (self.sound.route_problem() or "声音设备已就绪")
+                local = self.local_audition() or (self.mode == VOICE and self.sound.audition_route() is not None)
+                msg += " · " + (self.sound.route_problem(wechat=not local) or
+                                ("本机试听设备已就绪" if local else "声音设备已就绪"))
             else:
                 msg += " · 请在「安装与检测」中准备变声组件。"
         self.reload_btn.setToolTip(msg)
@@ -521,6 +554,7 @@ class Studio(QWidget):
             btn.setChecked(t == i)
         if i and activate and (self.sound.activated or self.local_voice):
             self.sound.activate()
+        self.output_label()
 
     def pick_photo(self):
         file, _ = QFileDialog.getOpenFileName(
@@ -618,6 +652,9 @@ class Studio(QWidget):
                 self.hint("变声已输出。微信麦克风选 " + self.wechat_mic() + "。" if call_output(self.sound.sink.currentText()) else "仅在本机试听。")
             elif state == "stopped" and self.sound.pending == "stop" and not self.sound.fail_note:
                 self.hint("变声已停止。请在微信中确认麦克风。")
+        elif (self.sound.audition_route() is not None and state == "stopped"
+              and self.sound.pending == "stop" and not self.sound.fail_note):
+            self.hint("本机试听已停止。")
 
     def toggle_preview(self):
         if self.video:
@@ -660,7 +697,8 @@ class Studio(QWidget):
                 return
             self.prefs.setValue("camera", self.camera.currentText())
         self.prefs.setValue("engine", self.engine.currentIndex())
-        self.hint("正在准备画面…" if share else "仅本机预览。测试卡不会开启摄像头或麦克风。" if spec is None else "本机预览中，尚未输出到其他应用。")
+        self.hint("正在准备画面…" if share else "仅本机预览。测试卡不会开启摄像头或麦克风。"
+                  if spec is None else "本机预览中，尚未对外输出。点「安装与检测」会先结束预览。")
         self.video = VideoSession(
             self.root, self.photo, spec, self.quality.currentData(), self.engine.currentData()
         )
@@ -708,6 +746,8 @@ class Studio(QWidget):
         if self.video and self.ticker.isActive():
             frame = self.video.last
             if frame is not None and frame is not self.last:
+                if self.last is None:
+                    self.output_label()
                 if not self.metrics.text():
                     self.show_stats()
                 self.preview.show_frame(frame)
@@ -716,20 +756,26 @@ class Studio(QWidget):
     def toggle_out(self):
         if self.waiting_voice:
             return self.cancel_start()
-        if self.mode == VOICE and self.sound.pending == "stop":
+        audition = self.local_audition()
+        if (self.mode == VOICE or audition) and self.sound.pending == "stop":
             return
-        if self.mode == VOICE and self.audio_active:
+        if (self.mode == VOICE or audition) and self.audio_active:
             self.sound.action("stop")
-            self.hint("正在停止变声…")
+            self.hint("正在停止试听…" if audition else "正在停止变声…")
+            self.output_label()
             return
         if self.video and self.video.sharing.is_set():
             self.send.setEnabled(False)
             self.video.sharing.clear()
+            # A driver can block in send() or close(). Stop linked audio
+            # now, leaving the button disabled until OBS confirms closure.
+            self.leave_pair()
             self.send.setText("正在停止…")
+            self.hint("正在停止画面输出，本机预览继续。")
             return
-        if self.mode != VOICE and not self.using_card and not self.photo:
+        if not audition and self.mode != VOICE and not self.using_card and not self.photo:
             return self.pick_photo()
-        if self.linked or self.mode == VOICE:
+        if self.linked or self.mode == VOICE or audition:
             if not self.sound.activated and not self.local_voice:
                 return self.repair()
             if self.sound.select_sample():
@@ -737,6 +783,8 @@ class Studio(QWidget):
                 if not self.sound.pending and not self.sound.wanted_sample:
                     self.sound.download_model()
                 return
+            # A device refresh or tab change cannot turn an audition into a call.
+            self.audition_route = self.sound.audition_route() if audition or self.mode == VOICE else None
             self.waiting_voice = True
             self.sound.setEnabled(False)
             for ctrl in self.video_settings:
@@ -759,6 +807,7 @@ class Studio(QWidget):
     def finish_preflight(self):
         self.voice_timeout.stop()
         self.waiting_voice = False
+        self.audition_route = None
         self.sound.setEnabled(True)
         if not self.video:
             for ctrl in self.video_settings:
@@ -777,20 +826,30 @@ class Studio(QWidget):
         snd = self.sound
         if not snd.ready and not snd.fail_note and snd.state != "error":
             return
+        audition = self.audition_route
         self.finish_preflight()
-        problem = snd.route_problem(wechat=self.mode != VOICE or not snd.valid_route())
+        if audition is not None and audition != snd.audition_route():
+            return self.warn("音色或设备已变化，请重新选择后再试听。")
+        problem = snd.route_problem(wechat=audition is None and (self.mode != VOICE or not snd.valid_route()))
         if problem:
             self.tab(1, activate=False)
-            self.warn(problem, repair=not snd.current_model() or snd.sink.count() < 2 or bool(snd.fail_note)
-                      or not any(call_output(snd.sink.itemText(i)) for i in range(snd.sink.count())))
+            missing_cable = audition is None and not any(
+                call_output(snd.sink.itemText(i)) for i in range(snd.sink.count())
+            )
+            self.warn(problem, repair=not snd.current_model() or snd.sink.count() < 2
+                      or bool(snd.fail_note) or missing_cable)
             return
         if not self.permitted(MIC):
             return
-        if self.mode == VOICE:
+        if self.mode == VOICE or audition is not None:
+            if audition is not None and audition != snd.audition_route():
+                return self.warn("音色或设备已变化，请重新选择后再试听。")
             self.hint("正在准备变声。请在通话前核对微信的麦克风。")
             snd.toggle()
-            if not self.audio_active and not snd.pending:
-                self.hint("未开始变声。")
+            if audition is not None and snd.pending == "start":
+                self.hint("本机试听使用所选输出设备，不启动微信输出。")
+            elif not self.audio_active and not snd.pending and self.message.objectName() != "warning":
+                self.hint("未开始试听。" if audition is not None else "未开始变声。")
             self.output_label()
         else:
             self.send_video()
@@ -810,6 +869,7 @@ class Studio(QWidget):
         else:
             self.video.hold.clear()
         self.video.sharing.set()
+        self.output_label()
 
     def on_output(self, enabled, desc):
         if self.closing or not self.video or self.video.cancel.is_set():
@@ -829,12 +889,14 @@ class Studio(QWidget):
                     self.video.sharing.clear()
                     return
                 self.joined = True
+                self.pair_started_voice = not self.audio_active
                 if self.sound.state == "running":
                     self.video.hold.clear()
                     self.hint(f"本机双路输出中。请在微信选择 OBS Virtual Camera 和 {self.wechat_mic()}。")
                 else:
                     self.hint("正在准备变声，虚拟摄像头暂时显示遮挡卡。")
-                    self.sound.toggle()
+                    if self.pair_started_voice:
+                        self.sound.toggle()
                 return
             self.hint("测试卡已输出，未打开摄像头或麦克风。" if self.using_card else "已输出画面。微信摄像头请选 OBS Virtual Camera。")
         elif desc:
@@ -844,6 +906,8 @@ class Studio(QWidget):
             self.leave_pair()
             if self.pair_error:
                 self.warn(self.pair_error)
+            elif self.audio_active and self.sound.pending != "stop":
+                self.hint("虚拟摄像头已停止，单独开启的变声仍在运行。")
             else:
                 self.hint("虚拟摄像头已停止，本机仍可预览。")
 
@@ -867,6 +931,7 @@ class Studio(QWidget):
             self.clear_preview()
             self.play.setEnabled(False)
             self.send.setEnabled(False)
+            self.setup_btn.setEnabled(False)
             self.vstatus.setText("正在停止…")
             self.hint("正在停止画面。")
 
@@ -905,8 +970,9 @@ class Studio(QWidget):
         if self.waiting_voice:
             self.cancel_start()
         self.joined = False
+        self.pair_started_voice = False
         self.stop_video()
-        if self.sound.activated and self.audio_active:
+        if self.sound.activated and self.audio_active and self.sound.pending != "stop":
             self.sound.action("stop")
 
     def closeEvent(self, e):
@@ -926,9 +992,12 @@ class Studio(QWidget):
             e.accept()
 
     def repair(self):
-        if self.video and not self.shared:
+        if not self.setup_available():
+            return self.hint("请先等待当前任务结束或停止输出，再打开安装与检测。")
+        if self.video:
             self.resume_setup = True
             self.stop_video()
+            self.hint("正在结束本机预览，随后打开「安装与检测」。")
         else:
             self.setup_components()
 
@@ -1002,11 +1071,11 @@ class Studio(QWidget):
                 VOICE: "只变声时微信仍可能使用真实摄像头。"}[self.mode]
         col.addWidget(label(note + "微信可能切回默认设备。请向对方说明使用了 AI，并核对对方收到的效果。", "warning", True))
         actions = row()
-        if self.setup_btn.isEnabled():
+        if self.setup_available():
             def open_setup():
                 dialog.accept()
-                QTimer.singleShot(0, self.setup_components)
-            actions.addWidget(button("缺少设备，去安装", open_setup, "regular"))
+                QTimer.singleShot(0, self.repair)
+            actions.addWidget(button("结束预览，去安装" if self.video else "缺少设备，去安装", open_setup, "regular"))
         actions.addStretch()
         actions.addWidget(button("知道了", dialog.accept, "primary"))
         col.addLayout(actions)

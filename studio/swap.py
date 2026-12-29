@@ -580,6 +580,7 @@ class SwapEngine:
         self.provider = selected if _PROVIDERS[selected] in active else "CPU"
         self._image, self._identity = sorted(self._swapper.get_inputs(), key=lambda node: -len(node.shape))
         self._latent = self._profile_latent = None
+        self._lip_tone = None
         self.status = "请选择一张单人正面照"
         self._restorer = None
         if enhance and self.provider != "CPU":
@@ -659,8 +660,10 @@ class SwapEngine:
         """Cache the reference. A failed change clears both descriptors."""
         self.reset_tracking()
         self._latent = self._profile_latent = None
+        self._lip_tone = None
         try:
-            crop, _ = _align(photo_bgr, self._locate(photo_bgr, 640), 112)
+            points = self._locate(photo_bgr, 640)
+            crop, _ = _align(photo_bgr, points, 112)
             latent = self._encode_photo(crop)
             self._latent = latent.astype(_input_type(self._identity), copy=False)
         except ValueError as error:
@@ -674,6 +677,15 @@ class SwapEngine:
                 self._profile_latent = _normalized(latent + mirror)
         except Exception:
             _LOG.warning("镜像参考特征不可用，继续使用原照片特征", exc_info=True)
+        if getattr(self, "_mesh", None) is not None:
+            try:
+                sample, matrix = _align(photo_bgr, points, 128)
+                anchors = points @ matrix[:, :2].T + matrix[:, 2]
+                self._lip_tone = expression.photo_tone(
+                    sample, expression.measure(self._mesh, sample), anchors
+                )
+            except Exception:
+                _LOG.warning("无法测量参考照唇色，保留生成唇色", exc_info=True)
         self.status = "人脸已就绪"
 
     def reset_tracking(self):
@@ -808,7 +820,7 @@ class SwapEngine:
                     face = remove_glints(face, landmarks, anchors)
                     history = previous.residual if previous and previous.current(frame_bgr.shape) else None
                     face, residual = expression.retarget(
-                        face, live, landmarks, anchors, tone, history
+                        face, live, landmarks, anchors, tone, history, photo=getattr(self, "_lip_tone", None)
                     )
                 except Exception:
                     _LOG.warning("表情校正已停用，继续使用基础融合", exc_info=True)
@@ -826,7 +838,7 @@ class SwapEngine:
                 face = _lash_dot(face, crop, anchors)
                 face = _profile_tip(face, crop, anchors)
                 face = _profile_shadow(face, crop, anchors)
-                face = _profile_corner(face, anchors)
+                face = _profile_corner(face, anchors, getattr(self, "_lip_tone", None))
                 face = _nose_motion(face, anchors)
             if obstruction is not None:
                 face = draw_foreground(face, obstruction)

@@ -123,6 +123,7 @@ class AudioWorker(QThread):
 class Sound(QWidget):
     changed = Signal(str, float, float)
     warn = Signal(str)
+    command_started = Signal()
 
     def __init__(self, root, prefs):
         super().__init__()
@@ -218,6 +219,7 @@ class Sound(QWidget):
         self.pending = cmd
         self.fail_note = ""
         self.reflect()
+        self.command_started.emit()
         self.worker.post(cmd, *args)
 
     def reload(self):
@@ -313,6 +315,13 @@ class Sound(QWidget):
         source, target = self.source.currentData(), self.sink.currentData()
         return bool(source and target and source != target and not virtual_audio(self.source.currentText()))
 
+    def audition_route(self):
+        """Pin a local audition to the selected tone and physical endpoints."""
+        name = self.sink.currentText()
+        if self.sink.currentData() and not virtual_audio(name) and not call_output(name):
+            return self.current_model(), self.source.currentData(), self.sink.currentData()
+        return None
+
     def route_problem(self, *, wechat=True) -> str:
         """First actionable blocker, evaluated only from local UI state."""
         if self.pending:
@@ -380,7 +389,9 @@ class Sound(QWidget):
             return "正在加载音色，请稍候…"
         if not self.route_problem(wechat=False):
             if not call_output(self.sink.currentText()):
-                return "仅供本机试听，请戴耳机。" + ("试听结束后再切换到虚拟声卡。" if self.state == "running" else problem)
+                if self.state == "running":
+                    return "正在本机试听。通话前请先停止试听，再切换到虚拟声卡。"
+                return "仅供本机试听，请先戴好耳机。微信通话请改选虚拟声卡。"
             mic = "CABLE Output" if sys.platform == "win32" else self.sink.currentText()
             prefix = "正在变声。" if self.state == "running" else "开启变声后，"
             return f"{prefix}微信麦克风请选 {mic}。"
@@ -527,6 +538,7 @@ class Sound(QWidget):
         if problem:
             return self.warn.emit(problem)
         if not call_output(self.sink.currentText()):
+            route = self.audition_route()
             q = QMessageBox.question(
                 self,
                 "本机试听",
@@ -536,6 +548,9 @@ class Sound(QWidget):
             )
             if q != QMessageBox.Yes:
                 return
+            # Inventory changes can be delivered inside the modal event loop.
+            if route is None or route != self.audition_route() or self.route_problem(wechat=False):
+                return self.warn.emit("音色或设备已变化，请重新选择后再试听。")
         self.prefs.setValue("model", self.current_model())
         self.prefs.setValue("inputs", self.source.currentData())
         if call_output(self.sink.currentText()):

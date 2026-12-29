@@ -58,6 +58,27 @@ class SwapTests(unittest.TestCase):
         self.assertIsNone(self.engine._latent)
         self.assertIsNone(self.engine._profile_latent)
 
+    @patch("studio.swap.expression.measure")
+    @patch("studio.swap.expression.photo_tone")
+    def test_only_the_current_photo_sets_lip_light(self, tone, measure):
+        self.engine._mesh = Mock()
+        self.engine._encode_photo = Mock(return_value=np.eye(1, 512, dtype=np.float32))
+        tone.return_value = (.60, .77)
+        self.engine.set_source(self.img)
+        self.assertEqual(self.engine._lip_tone, tone.return_value)
+        self.engine._locate.assert_called_once()
+        self.assertEqual(measure.call_args.args[1].shape, (128, 128, 3))
+        measure.side_effect = RuntimeError("optional mesh failed")
+        with self.assertLogs("studio.swap", level="WARNING"):
+            self.engine.set_source(self.img)
+        self.assertIsNone(self.engine._lip_tone)
+        self.assertIsNotNone(self.engine._latent)
+        self.engine._lip_tone = (.55, .65)
+        self.engine._locate.side_effect = ValueError("no face")
+        with self.assertRaises(ValueError):
+            self.engine.set_source(self.img)
+        self.assertIsNone(self.engine._lip_tone)
+
     def test_optional_second_encoding_cannot_disable_a_valid_photo(self):
         base = np.eye(1, 512, dtype=np.float32)
         self.engine._encode_photo = Mock(side_effect=[base, ValueError("invalid mirror")])
@@ -246,10 +267,12 @@ class SwapTests(unittest.TestCase):
         self.engine._swapper.run.return_value = [np.full((1, 3, 128, 128), 0.62, np.float32)]
         offset = (np.full((5, 2), 0.3, np.float32), 0.8)
         measure.return_value = np.zeros((478, 2), np.float32)
-        render.side_effect = lambda face, *args: (face, offset)
+        self.engine._lip_tone = (.65, .74)
+        render.side_effect = lambda face, *args, photo: (face, offset)
         for history in (None, offset):
             self.assertIsNotNone(self.engine.process(self.img))
             self.assertIs(render.call_args.args[-1], history)
+            self.assertEqual(render.call_args.kwargs["photo"], self.engine._lip_tone)
         self.engine._registration.stamp -= 1
         self.assertIsNotNone(self.engine.process(self.img))
         self.assertIsNone(render.call_args.args[-1])

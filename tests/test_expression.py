@@ -107,6 +107,93 @@ class MeasurementTests(TestCase):
         self.assertEqual(expr.visibility(narrow), 0)
 
 
+class LipLightTests(TestCase):
+    @staticmethod
+    def lips(gap=6):
+        points = mesh(mouth=gap)
+        for ids, sign in zip(expr._OUTER_LIPS, [-1, 1]):
+            t = np.linspace(-1, 1, len(ids))
+            points[ids, 0] = 64 + 16 * t
+            points[ids, 1] = 92 + sign * (gap / 2 + 5) * np.minimum(1, 2 * (1 - abs(t)))
+        return points
+
+    def test_reference_measures_relative_shade_without_sampling_teeth(self):
+        photo = np.full((128, 128, 3), 200, np.uint8)
+        photo[84:89, 52:77] = 120
+        photo[95:101, 52:77] = 160
+        for value in (0, 255):
+            photo[89:95, 52:77] = value
+            before = photo.copy()
+            for img in (photo, photo // 2):
+                np.testing.assert_allclose(expr.photo_tone(img, self.lips(), ANCHORS), (.6, .8))
+            np.testing.assert_array_equal(photo, before)
+        for value in (18, 250):
+            self.assertIsNone(expr.photo_tone(np.full_like(photo, value), self.lips(), ANCHORS))
+        photo[:, :48] = 32
+        self.assertIsNone(expr.photo_tone(photo, self.lips(), ANCHORS))
+        self.assertIsNone(expr.photo_tone(photo, None, ANCHORS))
+
+    def test_relieves_broad_shade_but_preserves_the_opening_and_true_dark_lip(self):
+        for gap in (0, 6):
+            for scale in (1, 4):
+                pts = self.lips(gap)
+                face = np.full((128, 128, 3), 150, np.uint8)
+                face[84:101, 47:82] = 80
+                face[92-gap//2:93+gap//2, 55:74] = 42
+                if gap:
+                    face[90:92, 59:68] = 218
+                orig = cv2.resize(face, (128 * scale,) * 2, interpolation=cv2.INTER_NEAREST)
+                for ref in (None, (.4, .42)):
+                    actual = orig.copy()
+                    expr._light_lips(actual, pts, ref, 1.)
+                    np.testing.assert_array_equal(actual, orig)
+                out = orig.copy()
+                expr._light_lips(out, pts, (.76, .8), 1.)
+                self.assertGreater(out[(89-gap//2)*scale, 64*scale, 1], 90)
+                self.assertLessEqual(cv2.norm(out, orig, cv2.NORM_INF), 23)
+                roi = np.s_[(92-gap//2)*scale+scale//2:(92+gap//2)*scale+scale//2+1, 59*scale:69*scale]
+                np.testing.assert_array_equal(out[roi], orig[roi])
+                np.testing.assert_array_equal(out[:80*scale], orig[:80*scale])
+                np.testing.assert_array_equal(out[:, :40*scale], orig[:, :40*scale])
+
+    def test_invalid_contour_and_profile_do_not_apply_light(self):
+        orig = np.full((128, 128, 3), 150, np.uint8)
+        orig[85:101, 47:82] = 77
+        for i in range(3):
+            pts = self.lips()
+            if i == 0:
+                pts[37, 0] = pts[39, 0] - .1
+            if i == 1:
+                pts[37, 1] = 25
+            out = orig.copy()
+            expr._light_lips(out, pts, (.8, .8), 0. if i == 2 else 1.)
+            np.testing.assert_array_equal(out, orig)
+
+    def test_severe_dark_wedges_require_two_closed_mouth_measurements(self):
+        points = self.lips(0)
+        face = np.full((128, 128, 3), 125, np.uint8)
+        face[87:99, 48:81] = (66, 62, 99)
+        for x in (50, 78):
+            cv2.ellipse(face, (x, 92), (4, 2), 0, 0, 360, (20, 18, 32), -1)
+        face[92, 54:75] = 25
+        for scale in (1, 4):
+            original = cv2.resize(face, (128 * scale,) * 2, interpolation=cv2.INTER_NEAREST)
+            before = original.copy()
+            out, _ = expr.retarget(original, points, points, ANCHORS, NEUTRAL, photo=(.76, .82))
+            baseline, _ = expr.retarget(original, points, points, ANCHORS, NEUTRAL)
+            y = 92 * scale + scale // 2
+            for x in (50, 78):
+                j = x * scale + scale // 2
+                self.assertGreater(int(out[y, j, 1]), int(baseline[y, j, 1]) + 8)
+            np.testing.assert_array_equal(out[y, 64*scale], baseline[y, 64*scale])
+            np.testing.assert_array_equal(original, before)
+            for live, generated in ((points, self.lips()), (self.lips(), points)):
+                out, _ = expr.retarget(original, live, generated, ANCHORS, NEUTRAL, photo=(.76, .82))
+                baseline, _ = expr.retarget(original, live, generated, ANCHORS, NEUTRAL)
+                # The very darkest endpoints are left alone in a transition.
+                np.testing.assert_array_equal(out[y, 48*scale], baseline[y, 48*scale])
+
+
 class ExpressionTests(TestCase):
     def test_speech_conditioning_only_widens_the_small_dull_opening(self):
         crop = generated(1, mouth=4)

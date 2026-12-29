@@ -190,8 +190,49 @@ class LipTests(TestCase):
             self.assertIs(_profile_lip(self.face, image, self.anchors), self.face)
         self.assertIs(_profile_lip(self.face, self.crop, _ARC + [8, 0]), self.face)
 
+    def test_returning_from_profile_only_softens_an_isolated_closed_lip_glint(self):
+        from studio.profile_render import _profile_lip
+        pts = self.anchors.copy()
+        pts[:2, 0] = [54, 79]
+        frame = np.full_like(self.face, (118, 124, 161))
+        frame[91:94, 65:68] = (150, 155, 180)
+        for scale in (1, 4):
+            for flip in (False, True):
+                src = self.crop.copy()
+                f = cv2.resize(frame, (128*scale, 128*scale), interpolation=cv2.INTER_NEAREST)
+                p = pts
+                if flip:
+                    src, f = cv2.flip(src, 1), cv2.flip(f, 1)
+                    p = pts[[1, 0, 2, 4, 3]] * [-1, 1] + [127, 0]
+                x = (127-66 if flip else 66)*scale
+                fixed = _profile_lip(f, src, p)
+                self.assertLess(fixed[92*scale, x, 1], 145)
+                np.testing.assert_array_equal(fixed[:89*scale], f[:89*scale])
+                # A real tooth or mouth opening must disable the repair.
+                for value in (230, 12):
+                    src[91:94, 60:67] = value
+                    self.assertIs(_profile_lip(f, src, p), f)
+
 
 class ProfileDetailTests(TestCase):
+    def test_reference_guides_visible_profile_shade_but_not_the_cavity(self):
+        from studio.profile_render import _profile_corner
+        points = np.float32([[52, 51], [69, 50], [77, 72], [54, 93], [68, 93]])
+        face = np.full((128, 128, 3), 128, np.uint8)
+        face[90:95, 56:70] = 72
+        face[94:97, 57:69] = 18
+        face[90:93, 62:64] = 167
+        baseline = _profile_corner(face, points)
+        out = _profile_corner(face, points, (.78, .86))
+        self.assertGreater(out[92, 60, 1], baseline[92, 60, 1])
+        np.testing.assert_array_equal(out[90:93, 62:64], baseline[90:93, 62:64])
+        np.testing.assert_array_equal(out[:, 64:], baseline[:, 64:])
+        np.testing.assert_array_equal(out[94:97, 57:69], baseline[94:97, 57:69])
+        np.testing.assert_array_equal(_profile_corner(face, points, (.45, .5)), baseline)
+        points[4, 0] = 62
+        np.testing.assert_array_equal(_profile_corner(face, points, (.78, .86)),
+                                      _profile_corner(face, points))
+
     def test_only_the_visible_corner_lifts_without_exposing_the_cavity(self):
         from studio.profile_render import _profile_corner
         points = np.float32([[52, 51], [69, 50], [77, 72], [54, 93], [68, 93]])

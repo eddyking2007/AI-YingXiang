@@ -19,6 +19,11 @@ _CURVES = (
 _ENDS = np.array([[33, 133], [362, 263], [61, 291]])
 _TOP = np.array([[160, 159, 158], [385, 386, 387], [82, 13, 312]])
 _BOTTOM = np.array([[144, 145, 153], [380, 374, 373], [87, 14, 317]])
+# Skip the short, frequently folded segments immediately next to each corner.
+_OUTER_LIPS = (
+    [61, 40, 39, 37, 0, 267, 269, 270, 291],
+    [61, 91, 181, 84, 17, 314, 405, 321, 291],
+)
 
 
 def visibility(anchors):
@@ -151,6 +156,53 @@ def _geometry(points, anchors):
     return (normal * gaps).sum(axis=1) / width**2, centers
 
 
+def _mouth_light(face, points):
+    """Two local light estimates, behind the corners in the plane of the lips."""
+    left, right = points[[61, 291]]
+    span = right - left
+    normal = np.array([-span[1], span[0]], np.float32)
+    rows = np.linspace(-.075, .075, 5, dtype=np.float32)[:, None, None]
+    offset = np.linspace(.59, .75, 8, dtype=np.float32)[None, :, None] * span
+    center = (left + right) * .5 + rows * normal
+    samples = np.concatenate((center - offset, center + offset), axis=0)
+    if samples.min() < 2 or samples.max() > 125:
+        return None
+    scale = len(face) // 128
+    grid = ((samples + .5) * scale - .5).astype(np.float32, copy=False)
+    patch = cv2.remap(face, grid, None, cv2.INTER_LINEAR)
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).reshape(2, -1)
+    return gray.mean(axis=1, dtype=np.float32)
+
+
+def _light_confidence(light):
+    dark, bright = min(light), max(light)
+    return float(ease((dark - 25) / 25) * ease((247 - bright) / 20)
+                 * ease((dark - .35 * bright) / 25))
+
+
+def photo_tone(crop, points, anchors):
+    """Keep only two lip/skin ratios from the selected 128px reference."""
+    if points is None or _geometry(points, anchors) is None or visibility(anchors) < .7:
+        return None
+    light = _mouth_light(crop, points)
+    if light is None or _light_confidence(light) < .5:
+        return None
+    values = []
+    for outer, inner in zip(_OUTER_LIPS, _CURVES[2]):
+        a, b = points[outer[2:7]], points[inner[3:8]]
+        if (np.median(np.linalg.norm(a - b, axis=1)) < 1.35
+                or np.max(np.abs(a - b)) > 12):
+            return None
+        # Sample the coloured part, away from teeth and the dark seam.
+        grid = a + (b - a) * np.array([.13, .32, .54], np.float32)[:, None, None]
+        if grid.min() < 1 or grid.max() > 126:
+            return None
+        pixels = cv2.remap(crop, grid.astype(np.float32, copy=False), None, cv2.INTER_LINEAR)
+        value = float(np.median(cv2.cvtColor(pixels, cv2.COLOR_BGR2GRAY)) / light.mean())
+        values.append(min(.91, value))
+    return tuple(values)
+
+
 def oral_profile(crop, live):
     # Two averaged light measurements, no pixels passed to the renderer.
     if live is None or live.shape != (478, 2):
@@ -244,6 +296,60 @@ def _ratio(live, generated, mouth, weight, tone):
 def _grid(h, w, scale):
     y, x = np.indices((h * scale, w * scale), dtype=np.float32)
     return (x + 0.5) / scale - 0.5, (y + 0.5) / scale - 0.5
+
+
+def _light_lips(face, points, photo, weight, closed=0.):
+    """Reduce broad excess shade on the generated lip surface, in place."""
+    if photo is None or weight <= .02:
+        return
+    light = _mouth_light(face, points)
+    if light is None:
+        return
+    # Fade as the mesh turns edge-on. Do not interpolate folded contours.
+    rows = [points[ids].T for ids in _OUTER_LIPS + _CURVES[2]]
+    vertical = np.concatenate([ys for _, ys in rows])
+    if vertical.min() < 76 or vertical.max() > 109:
+        return
+    step = min(np.diff(xs).min() for xs, _ in rows)
+    weight *= float(ease((step - .02) / .65)) * _light_confidence(light)
+    if weight <= .01:
+        return
+    scale = len(face) // 128
+    patch = face[76*scale:110*scale, 32*scale:96*scale]
+    gx, gy = _grid(34, 64, scale)
+    x, y = gx[0] + 32, gy[:, :1] + 76
+    top, bottom, upper, lower = [
+        np.interp(x, xs, ys).astype(np.float32) for xs, ys in rows
+    ]
+    left, right = points[[61, 291], 0]
+    t = (x - left) / (right - left)
+    side = np.abs(2 * t - 1)
+    skin = light[0] + (light[1] - light[0]) * ease(t)
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    # Measure a low-frequency error, not a target colour for every pixel.
+    low = cv2.GaussianBlur(gray, (4 * scale + 1,) * 2, .85 * scale)
+    ratio = (gray * .30 + low * .70) / skin
+    up = ease((y - top + 1.75) / 2.5) * ease((upper - y - .20) / 1.45)
+    down = ease((bottom - y + 1.25) / 2.5) * ease((y - lower - .36) / 1.85)
+    shade = np.maximum(photo[0] - ratio, 0) * up + np.maximum(photo[1] - ratio, 0) * down * .67
+    # Feather past the endpoints without crossing the seam or entering the mouth.
+    along = np.abs(y - (top + bottom) * .5)
+    edge = ease((side - .66) / .38) * ease((1.35 - side) / .20)
+    wing = edge * ease((4.7 - along) / 2.7) * ease((along - .07) / 1.2)
+    outside = ease((np.maximum(upper - y, y - lower) - .1) / .9)
+    shadow = np.maximum(photo[0] + .06 - ratio, 0) * wing * outside
+    delta = np.maximum(shade, shadow) * ease((1.32 - side) / .25)
+    delta *= ease((gray / skin - .22) / .26) * ease((.98 - gray / skin) / .15)
+    # Very dark wedges can fall below the surface correction. Relieve
+    # only the ends when both measurements agree the mouth is closed.
+    if closed > 0:
+        rim = ease((side - .54) / .31) * ease((1.24 - side) / .22)
+        rim = rim * ease((3.35 - along) / 1.85)
+        depth = np.maximum(.52 - gray / skin, 0)
+        rescue = rim * depth * float(closed * ease((min(photo) - .50) / .18))
+        delta = np.maximum(delta, rescue * .55)
+    lift = np.minimum(19, skin * delta * .86) * np.float32(weight)
+    patch[:] = cv2.add(patch, np.dstack((lift, lift * .91, lift * 1.18)), dtype=cv2.CV_8U)
 
 
 def _lip_light(patch, fraction, pos, upper, lower, scale, weight, tone):
@@ -401,7 +507,7 @@ def _stabilize(result, delta, weight, previous):
     return delta + offset, weight
 
 
-def retarget(face, live, generated, anchors, tone, previous=None):
+def retarget(face, live, generated, anchors, tone, previous=None, photo=None):
     weight = visibility(anchors)
     if not weight or live is None or generated is None:
         return face, None
@@ -409,6 +515,8 @@ def retarget(face, live, generated, anchors, tone, previous=None):
     if source is None or target is None:
         return face, None
     result = face.copy()
+    closed = ease((.069 - max(source[0][2], target[0][2])) / .045)
+    _light_lips(result, generated, photo, weight, closed)
     for index, (a, b) in enumerate(zip(source[0], target[0])):
         ratio = _ratio(a, b, index == 2, weight, tone)
         if index == 2 or ratio < 0.995:

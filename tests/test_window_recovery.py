@@ -12,7 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 from PySide6.QtCore import QSettings, Qt, QThread
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QPushButton
 
 from studio.models import TERMS_KEY
 from studio.modes import BOTH, FACE, MODE_KEY
@@ -109,10 +109,9 @@ class WindowRecoveryTests(TestCase):
         until(lambda: self.w.preview.source is not None)
         self.assertEqual(self.w.preview.source[-1, -1, 0], 110)
 
-    def test_camera_failure_during_voice_preflight_never_reopens_camera(self):
-        self.enterContext(patch("studio.video._CAMERA_TIMEOUT", 0.25))
+    def voice_engine(self, start_state="running"):
         voice = self.w.sound.worker.engine = Mock()
-        voice.prepare.side_effect = lambda: self.release_voice.wait(4) and {}
+        voice.prepare.return_value = {}
         voice.status.return_value = dict(
             ready=True, state="stopped", models_rev=0, error="", level_db=-100, proc_ms=0, message=""
         )
@@ -121,7 +120,179 @@ class WindowRecoveryTests(TestCase):
             outputs=[dict(id="sink", name=LINE, default=False)],
             models=[dict(id="tone", name="Tone")], samples=[],
         )
+        voice.start.side_effect = lambda *_: voice.status.return_value.update(state=start_state)
+        voice.stop.side_effect = lambda: voice.status.return_value.update(state="stopped")
         self.w.local_voice = True
+        return voice
+
+    def select_headphones(self):
+        voice = self.voice_engine()
+        voice.inventory.return_value["outputs"].append(dict(id="phones", name="Headphones"))
+        self.prefs.setValue("outputs", "sink")
+        self.w.tabs[1].click()
+        until(lambda: self.w.sound.ready and not self.w.sound.pending)
+        sink = self.w.sound.sink
+        sink.setCurrentIndex(sink.findData("phones"))
+        self.assertEqual(self.w.send.text(), "戴耳机试听")
+        return voice
+
+    def test_setup_from_preview_waits_for_session_exit(self):
+        self.preview()
+        self.assertTrue(self.w.setup_btn.isEnabled())
+        self.assertIn("结束本机预览", self.w.setup_btn.toolTip())
+        self.devices.block = True
+        until(self.devices.blocked.is_set)
+        with patch.object(self.w, "setup_components") as setup:
+            self.w.setup_btn.click()
+            self.assertTrue(self.w.video.cancel.is_set())
+            self.assertFalse(self.w.setup_btn.isEnabled())
+            self.assertIn("正在结束本机预览", self.w.message.text())
+            setup.assert_not_called()
+            self.devices.restore.set()
+            until(lambda: setup.called)
+            setup.assert_called_once()
+        self.assertIsNone(self.w.video)
+        self.assertEqual(self.w.photo, "synthetic.png")
+
+    def test_guide_setup_uses_the_same_stop_then_open_flow(self):
+        self.preview()
+
+        def click_setup(dialog):
+            options = [b for b in dialog.findChildren(QPushButton) if "去安装" in b.text()]
+            self.assertEqual(len(options), 1)
+            self.assertIn("结束预览", options[0].text())
+            options[0].click()
+            return QDialog.Accepted
+
+        with patch.object(QDialog, "exec", click_setup), patch.object(self.w, "setup_components") as setup:
+            self.w.guide()
+            until(lambda: setup.called)
+            setup.assert_called_once()
+        self.assertIsNone(self.w.video)
+
+    def test_connecting_and_sharing_block_setup_including_the_guide(self):
+        self.w.modes.button(FACE).click()
+        self.preview()
+        self.w.send.click()
+        self.assertFalse(self.w.setup_btn.isEnabled())
+        until(lambda: self.w.shared)
+        self.assertFalse(self.w.setup_btn.isEnabled())
+
+        def check_guide(dialog):
+            self.assertFalse(any("去安装" in b.text() for b in dialog.findChildren(QPushButton)))
+            return QDialog.Accepted
+
+        with patch.object(QDialog, "exec", check_guide), patch.object(self.w, "setup_components") as setup:
+            self.w.guide()
+            self.w.repair()
+            setup.assert_not_called()
+        self.assertTrue(self.w.video.sharing.is_set())
+        self.w.send.click()
+        until(lambda: not self.w.shared and self.w.setup_btn.isEnabled())
+
+    def test_local_audition_in_combined_mode_needs_no_photo_camera_or_card(self):
+        self.w.photo = ""
+        self.w.camera.setCurrentIndex(self.w.camera.count() - 1)
+        voice = self.select_headphones()
+        self.w.tabs[0].click()
+        self.assertEqual(self.w.send.text(), "输出测试卡")
+        self.w.tabs[1].click()
+        # No virtual audio driver is required for a local headphone check.
+        voice.inventory.return_value["outputs"] = [dict(id="phones", name="Headphones")]
+        self.w.reload_btn.click()
+        until(lambda: not self.w.refreshing_audio)
+        self.assertIn("本机试听设备已就绪", self.w.message.text())
+        with patch("studio.sound.QMessageBox.question", return_value=QMessageBox.Yes) as confirm:
+            self.w.send.click()
+            until(lambda: self.w.sound.state == "running" and not self.w.sound.pending)
+            confirm.assert_called_once()
+        voice.start.assert_called_once_with("tone", "mic", "phones", 0)
+        self.assertEqual(self.prefs.value("outputs"), "sink")
+        self.assertEqual(self.w.mode, BOTH)
+        self.assertFalse(self.w.setup_btn.isEnabled())
+        self.assertEqual(self.w.send.text(), "停止试听")
+        self.w.send.click()
+        until(lambda: self.w.sound.state == "stopped" and not self.w.sound.pending)
+        self.assertEqual(self.w.send.text(), "戴耳机试听")
+        self.assertIn("试听已停止", self.w.message.text())
+        self.assertTrue(self.w.setup_btn.isEnabled())
+        voice.stop.assert_called_once()
+        self.sessions.assert_not_called()
+
+    def test_audio_refresh_prevents_setup_from_interrupting_preview(self):
+        self.preview()
+        voice = self.select_headphones()
+        self.assertTrue(self.w.setup_btn.isEnabled())
+        inventory = voice.inventory.return_value
+        voice.inventory.side_effect = lambda: self.release_voice.wait(4) and inventory
+        try:
+            self.w.sound.refresh.click()
+            self.assertTrue(self.w.sound.pending)
+            self.assertFalse(self.w.setup_btn.isEnabled())
+            self.w.setup_btn.click()
+            self.assertFalse(self.w.video.cancel.is_set())
+        finally:
+            self.release_voice.set()
+        until(lambda: self.w.setup_btn.isEnabled())
+        self.assertTrue(self.w.video.isRunning())
+
+    def test_audition_decline_or_device_change_during_confirmation_never_starts_media(self):
+        voice = self.select_headphones()
+        sink = self.w.sound.sink
+        with patch("studio.sound.QMessageBox.question", return_value=QMessageBox.No) as confirm:
+            self.w.send.click()
+            until(lambda: confirm.called and not self.w.waiting_voice)
+        self.assertIn("未开始试听", self.w.message.text())
+
+        def change_output(*_):
+            sink.setCurrentIndex(sink.findData("sink"))
+            return QMessageBox.Yes
+
+        with patch("studio.sound.QMessageBox.question", side_effect=change_output) as confirm:
+            self.w.send.click()
+            until(lambda: confirm.called and not self.w.waiting_voice)
+        self.assertIn("设备已变化", self.w.message.text())
+        self.assertEqual(self.w.send.text(), "开启换脸和变声")
+        voice.start.assert_not_called()
+        self.sessions.assert_not_called()
+
+    def test_audition_device_change_during_preflight_cannot_start_call(self):
+        voice = self.select_headphones()
+        voice.prepare.side_effect = lambda: self.release_voice.wait(4) and {}
+        with patch("studio.sound.QMessageBox.question") as confirm:
+            self.w.send.click()
+            self.assertTrue(self.w.waiting_voice)
+            self.assertFalse(self.w.setup_btn.isEnabled())
+            self.w.tabs[0].click()
+            sink = self.w.sound.sink
+            sink.setCurrentIndex(sink.findData("sink"))
+            self.release_voice.set()
+            until(lambda: not self.w.waiting_voice)
+            confirm.assert_not_called()
+        self.assertIn("设备已变化", self.w.message.text())
+        voice.start.assert_not_called()
+        self.sessions.assert_not_called()
+
+    def test_headphone_audition_leaves_local_preview_intact(self):
+        self.preview()
+        session = self.w.video
+        voice = self.select_headphones()
+        with patch("studio.sound.QMessageBox.question", return_value=QMessageBox.Yes):
+            self.w.send.click()
+            until(lambda: self.w.sound.state == "running" and not self.w.sound.pending)
+        self.w.send.click()
+        until(lambda: self.w.sound.state == "stopped" and not self.w.sound.pending)
+        voice.stop.assert_called_once()
+        self.assertIs(self.w.video, session)
+        self.assertTrue(session.isRunning())
+        self.assertFalse(self.w.joined or session.sharing.is_set())
+        self.assertEqual(self.devices.sent, 0)
+        self.assertTrue(self.w.setup_btn.isEnabled())
+
+    def test_camera_failure_during_voice_preflight_never_reopens_camera(self):
+        self.enterContext(patch("studio.video._CAMERA_TIMEOUT", 0.25))
+        voice = self.voice_engine()
+        voice.prepare.side_effect = lambda: self.release_voice.wait(4) and {}
         self.preview()
         self.w.send.click()
         self.assertTrue(self.w.waiting_voice)
@@ -138,6 +309,90 @@ class WindowRecoveryTests(TestCase):
         self.assertTrue(self.w.sound.isEnabled())
         self.assertTrue(self.w.play.isEnabled())
         voice.start.assert_not_called()
+
+    def stop_during_blocked_output(self, method):
+        voice = self.voice_engine()
+        self.preview()
+        self.w.send.click()
+        until(lambda: self.w.joined and not self.w.video.hold.is_set() and not self.w.sound.pending)
+        self.assertEqual(self.w.send.text(), "仅保留预览")
+        entered, release = Event(), Event()
+        original = getattr(self.devices, method)
+
+        def block(*args):
+            entered.set()
+            release.wait(5)
+            original(*args)
+
+        setattr(self.devices, method, block)
+        try:
+            if method == "send":
+                until(entered.is_set)
+            self.w.send.click()
+            until(entered.is_set)
+            until(lambda: self.w.sound.state == "stopped" and not self.w.sound.pending)
+            voice.stop.assert_called_once()
+            self.assertFalse(self.w.joined)
+            self.assertFalse(self.w.video.sharing.is_set())
+            self.assertFalse(self.devices.closed.is_set())
+            self.assertFalse(self.w.send.isEnabled())
+            self.assertEqual(self.w.send.text(), "正在停止…")
+        finally:
+            release.set()
+        until(lambda: not self.w.shared and self.w.send.isEnabled())
+        self.assertTrue(self.devices.closed.is_set())
+        self.assertTrue(self.w.video.isRunning())
+        self.assertTrue(self.w.ticker.isActive())
+        voice.stop.assert_called_once()
+
+    def test_preview_only_stops_linked_voice_during_blocked_send(self):
+        self.stop_during_blocked_output("send")
+
+    def test_preview_only_stops_linked_voice_during_blocked_close(self):
+        self.stop_during_blocked_output("close")
+
+    def test_stopping_video_preserves_independent_voice_until_stop_all(self):
+        voice = self.voice_engine()
+        self.preview()
+        sound = self.w.sound
+        sound.activate()
+        until(sound.run_btn.isEnabled)
+        sound.toggle()
+        until(lambda: sound.state == "running" and not sound.pending)
+        self.w.send.click()
+        until(lambda: self.w.joined and not self.w.video.hold.is_set())
+        self.assertEqual(self.w.send.text(), "停止画面输出")
+        self.w.send.click()
+        until(lambda: not self.w.shared and self.w.send.isEnabled())
+        self.assertIn("变声仍在运行", self.w.message.text())
+        self.w.play.click()
+        until(lambda: not self.w.video)
+        self.assertFalse(self.w.joined)
+        self.assertEqual(sound.state, "running")
+        voice.start.assert_called_once()
+        voice.stop.assert_not_called()
+        self.w.halt.click()
+        until(lambda: sound.state == "stopped" and not sound.pending)
+        voice.stop.assert_called_once()
+
+    def test_connecting_video_does_not_toggle_a_loading_independent_voice(self):
+        voice = self.voice_engine("loading")
+        self.preview()
+        sound = self.w.sound
+        sound.activate()
+        until(sound.run_btn.isEnabled)
+        sound.toggle()
+        until(lambda: sound.state == "loading" and not sound.pending)
+        self.w.send.click()
+        until(lambda: self.w.joined)
+        self.assertTrue(self.w.video.hold.is_set())
+        self.assertFalse(sound.pending)
+        voice.status.return_value.update(state="running")
+        until(lambda: not self.w.video.hold.is_set())
+        self.w.send.click()
+        until(lambda: not self.w.shared)
+        voice.start.assert_called_once()
+        voice.stop.assert_not_called()
 
     def test_stale_obs_connected_signal_must_not_start_voice_after_write_failure(self):
         self.preview()

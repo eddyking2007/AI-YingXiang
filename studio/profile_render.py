@@ -51,7 +51,7 @@ def _nose_motion(face, anchors):
     return result
 
 
-def _profile_corner(face, anchors):
+def _profile_corner(face, anchors, photo=None):
     """Relieve a dark pit at the visible end after the frontal correction fades."""
     span = anchors[1, 0] - anchors[0, 0]
     shift = anchors[2, 0] - anchors[:2, 0].mean()
@@ -77,6 +77,15 @@ def _profile_corner(face, anchors):
     mask = _smoothstep((u + 3.5) / 4.5) * _smoothstep((radius - u) / 4.1)
     mask = mask * _smoothstep((5.8 - abs(v)) / 3.5) * _smoothstep((gray / skin - 0.23) / 0.25)
     lift = mask * np.clip((skin - gray - 12) * 0.48, 0, 19) * strength
+    if photo is not None and width > 9:
+        # In profile the strongest shadow is often several pixels inward
+        # from the landmark. Fade when the projected lip is too narrow.
+        end = min(10., width * .76)
+        region = _smoothstep((u + 1) / 4.5) * _smoothstep((end - u) / 2.6)
+        region = region * _smoothstep((4.4 - abs(v)) / 2.7)
+        region *= _smoothstep((gray / skin - .39) / .20) * _smoothstep((width - 9) / 3.5)
+        deficit = float(photo[0]) * skin - gray
+        lift += region * np.clip(deficit * .58, 0, 11) * strength
     if lift.max() < 0.5:
         return face
     result = face.copy()
@@ -205,9 +214,9 @@ def _profile_lip(face, crop, anchors):
     """
     eye_span = anchors[1, 0] - anchors[0, 0]
     shift = anchors[2, 0] - anchors[:2, 0].mean()
-    if eye_span >= 20 or abs(shift) <= 10:
+    if eye_span >= 30 or abs(shift) <= 10:
         return face
-    pose = _smoothstep((20 - eye_span) / 7) * _smoothstep((abs(shift) - 10) / 4)
+    pose = _smoothstep((30 - eye_span) / 5) * _smoothstep((abs(shift) - 10) / 4)
     inward = -1 if shift > 0 else 1
     x, y = anchors[4 if shift > 0 else 3]
     if not (38 < x < 91 and 81 < y < 103):
@@ -227,7 +236,8 @@ def _profile_lip(face, crop, anchors):
     light, red = colour(crop[y0:y0 + 20, x0:x0 + 28])
     core = (abs(u) < 3.8) & (abs(v) < 2.7)
     above = (abs(u) < 3.8) & (abs(v + 7) < 1.8)
-    relative = light[core] / max(light[above].mean(), 1)
+    skin = max(light[above].mean(), 1)
+    relative = light[core] / skin
     confidence = _smoothstep((red[core].mean() - red[above].mean() - 1) / 5)
     confidence *= _smoothstep((red[core].min() - 8) / 10)
     confidence *= _smoothstep((relative.min() - 0.30) / 0.24) * _smoothstep((relative.mean() - 0.45) / 0.18)
@@ -238,22 +248,45 @@ def _profile_lip(face, crop, anchors):
     box = np.s_[y0 * scale:(y0 + 20) * scale, x0 * scale:(x0 + 28) * scale]
     patch = face[box]
     support = _smoothstep((u + 9.5) / 3) * _smoothstep((2.5 - u) / 4)
-    support *= _smoothstep((5 - abs(v)) / 2.5) * _smoothstep((red - 12) / 18)
-    field = cv2.resize(support, (28 * scale, 20 * scale))
-    # Read each row's neighbouring generated colour just inside the lip.
+    support *= _smoothstep((5 - abs(v)) / 2.5)
+    # Retain the silhouette outside a notch. Strengthening the full
+    # outline paints the background on rapid turns. A real notch has lip
+    # colour above and below it in this generated frame.
+    field = cv2.resize(support * _smoothstep((red - 12) / 18), (28 * scale, 20 * scale))
     a, b = sorted(round((x - x0 + inward * i) * scale) for i in (1.2, 4.5))
-    ref = patch[:, a:b].mean(axis=1, keepdims=True, dtype=np.float32)
     kernel = 2 * scale + 1
+    ref = patch[:, a:b].mean(axis=1, keepdims=True, dtype=np.float32)
     ref = cv2.GaussianBlur(ref, (1, kernel), scale * 0.55)
     gray, tint = colour(patch)
     desired, warmth = colour(ref)
-    gain = field * np.float32(pose * confidence) * _smoothstep((gray - desired + 5) / 26)
+    outline = _smoothstep((20 - eye_span) / 7) * confidence * _smoothstep((abs(shift) - 10) / 4)
+    gain = field * np.float32(outline) * _smoothstep((gray - desired + 5) / 26)
     gain *= _smoothstep((warmth - tint + 6) / 15)
-    gain = cv2.GaussianBlur(gain, (kernel, kernel), scale * 0.44)
-    if gain.max() < 0.01:
+    gain = cv2.GaussianBlur(gain, (kernel, kernel), scale * .44)
+    notch = cv2.morphologyEx(tint, cv2.MORPH_CLOSE, np.ones((6 * scale + 1, 1), np.uint8))
+    support = cv2.resize(support * _smoothstep((red - 8) / 16), (28 * scale, 20 * scale))
+    extra = _smoothstep((notch - 8) / 14) * _smoothstep((notch - tint - 1) / 8)
+    extra *= support * np.float32(outline) * _smoothstep((gray - desired + 9) / 24)
+    extra = cv2.GaussianBlur(extra, (kernel, kernel), scale * .40)
+    # Remove a compact glint in the closed seam, including partial profiles.
+    band = _smoothstep((u + 5) / 3) * _smoothstep((9 - u) / 3) * _smoothstep((3.5 - abs(v)) / 1.8)
+    band *= _smoothstep((red - 16) / 16) * _smoothstep((light / skin - .46) / .22)
+    band = cv2.resize(band, (28 * scale, 20 * scale))
+    line = np.ones((1, 6 * scale + 1), np.uint8)
+    local = cv2.morphologyEx(patch, cv2.MORPH_OPEN, line)
+    crest = gray - colour(local)[0]
+    peak = _smoothstep((crest - 3) / 10) * band * np.float32(pose * confidence)
+    peak = cv2.GaussianBlur(peak, (kernel, kernel), scale * .34)
+    if max(gain.max(), peak.max(), extra.max()) < 0.01:
         return face
     result = face.copy()
-    result[box] = cv2.add(patch, gain[:, :, None] * np.clip(ref - patch, -66, 30) * 0.94, dtype=cv2.CV_8U)
+    base = gain[:, :, None] * np.clip(ref - patch, -66, 30) * .94
+    low = cv2.erode(ref, np.ones((kernel, 1), np.uint8))
+    correction = np.clip(.55 * ref + .45 * low - patch, -108, 30)
+    shift = base + extra[:, :, None] * (correction - base)
+    peak *= (1 - gain) * (1 - extra)
+    excess = cv2.subtract(patch, local) * np.minimum(1, 35 / np.maximum(crest, 1))[:, :, None]
+    result[box] = cv2.add(patch, shift - peak[:, :, None] * excess, dtype=cv2.CV_8U)
     return result
 
 
