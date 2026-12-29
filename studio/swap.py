@@ -21,6 +21,8 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 
+from .motion import Registration, side_view
+
 _LOG = logging.getLogger(__name__)
 # 416 recovers more small faces in widescreen shots. The slower CPU
 # fallback uses a smaller square, keeping the same confidence threshold.
@@ -117,17 +119,24 @@ def _align(frame: np.ndarray, points: np.ndarray, size: int):
     b = np.sum(src[:, 0] * dest[:, 1] - src[:, 1] * dest[:, 0]) / scale
     linear = np.array([[a, -b], [b, a]])
     matrix = np.column_stack((linear, target.mean(axis=0) - linear @ center))
-    residual = src @ linear.T - dest
-    if not np.isfinite(matrix).all() or np.mean(residual**2) > 50:
+    projected = src @ linear.T
+    error = np.mean((projected - dest) ** 2)
+    if not np.isfinite(matrix).all() or not (
+        error <= 50 or (size == 128 and error <= 84 and side_view(projected))
+    ):
         raise DetectionMiss("面部角度过大或被遮挡，请正对镜头")
+    return _sample(frame, matrix, size), matrix
+
+
+def _sample(frame, matrix, size):
     # Affine linear interpolation alone aliases eyelashes and beards on near
     # faces. Average a 2x sampling grid while keeping the exact same pixel centres.
-    if a * a + b * b < 0.45:
+    if matrix[0, :2] @ matrix[0, :2] < 0.45:
         grid = matrix * 2
         grid[:, 2] += 0.5
         big = cv2.warpAffine(frame, grid, (2 * size, 2 * size))
-        return cv2.resize(big, (size, size), interpolation=cv2.INTER_AREA), matrix
-    return cv2.warpAffine(frame, matrix, (size, size)), matrix
+        return cv2.resize(big, (size, size), interpolation=cv2.INTER_AREA)
+    return cv2.warpAffine(frame, matrix, (size, size))
 
 
 def _smoothstep(x):
@@ -277,7 +286,7 @@ def _correct_corners(face, corners):
     """
     (lx, ly), (rx, ry) = np.asarray(corners, dtype=np.float32)
     width = rx - lx
-    if not (16 <= width <= 48 and 36 < lx < rx < 92 and 80 < min(ly, ry)
+    if not (10 < width <= 48 and 36 < lx < rx < 92 and 80 < min(ly, ry)
             and max(ly, ry) < 104 and abs(ry - ly) < 13):
         return face
     scale = face.shape[0] // 128
@@ -320,6 +329,9 @@ def _correct_corners(face, corners):
     deficit = np.maximum(0.72 * skin - gray, 0)
     curve = deficit * deficit / (deficit + 0.18 * skin + 1)
     lift = np.minimum(curve, 62) * band * strength
+    # Avoid a one-frame black flash when a turning mouth crosses the old
+    # width cutoff. The hidden corner is unreliable on steep profiles.
+    lift *= _smoothstep((width - 10) / 10) * _smoothstep((48 - width) / 5)
     # Warm neutral black from the synthesis model. Taper the correction for
     # naturally saturated lips. Tooth highlights receive exactly zero gain.
     red = cv2.subtract(area[:, :, 2], area[:, :, 1], dtype=cv2.CV_32F)
@@ -520,7 +532,10 @@ class SwapEngine:
         h, w = frame.shape[:2]
         scale = side / max(h, w)
         rh, rw = max(round(h * scale), 1), max(round(w * scale), 1)
-        resized = cv2.resize(frame, (rw, rh))
+        # Downsample the live frame with a low-pass filter to avoid the
+        # detector seeing alternate rows of eyelashes as the camera pans.
+        method = cv2.INTER_AREA if side == self._live_side and scale < 0.75 else cv2.INTER_LINEAR
+        resized = cv2.resize(frame, (rw, rh), interpolation=method)
         detector = self._detector if side == self._live_side else self._photo_detector
 
         def locate(dx, dy):
@@ -550,6 +565,7 @@ class SwapEngine:
 
     def set_source(self, photo_bgr: np.ndarray) -> None:
         """Extract the reference identity once. A failed change clears the old identity."""
+        self.reset_tracking()
         self._latent = None
         try:
             crop, _ = _align(photo_bgr, self._locate(photo_bgr, 640), 112)
@@ -563,8 +579,13 @@ class SwapEngine:
             raise
         self.status = "人脸已就绪"
 
+    def reset_tracking(self):
+        self._registration = None
+
     def process(self, frame_bgr: np.ndarray) -> np.ndarray | None:
-        """Always re-detect. Never reuse the previous landmarks on a new frame."""
+        """Always detect the current frame. A missed detection clears all history."""
+        previous = getattr(self, "_registration", None)
+        self.reset_tracking()
         self.tracking_miss = False
         if self._latent is None:
             self.status = "请先选择有效的单人照片"
@@ -572,6 +593,11 @@ class SwapEngine:
         try:
             points = self._locate(frame_bgr, self._live_side)
             crop, matrix = _align(frame_bgr, points, 128)
+            if previous is not None:
+                refined = previous.refine(crop, points, matrix, frame_bgr.shape)
+                if refined is not None:
+                    matrix = refined
+                    crop = _sample(frame_bgr, matrix, 128)
             corners = points[3:] @ matrix[:, :2].T + matrix[:, 2]
             data = cv2.dnn.blobFromImage(crop, 1 / 255, swapRB=True)
             inputs = {
@@ -597,6 +623,7 @@ class SwapEngine:
                 face = _detail(face)
             face = _correct_corners(face, corners)
             result = _composite(frame_bgr, face, matrix, mask)
+            self._registration = Registration.remember(crop, points, matrix, frame_bgr.shape)
         except ValueError as error:
             self.tracking_miss = isinstance(error, DetectionMiss)
             self.status = str(error)

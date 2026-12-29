@@ -8,6 +8,8 @@
 
 - 基础测试运行 `python -m unittest discover -s tests -v`。无界面环境先设置 `QT_QPA_PLATFORM=offscreen`。
 - 界面检查运行 `python main.py --check-ui`，自动预览测试卡后退出。已有经校验的研究模型时可追加 `--check-models`。
+- 有本地模型时可运行 `python -m tools.check_motion`。对同一组模拟帧开关防抖，扣除已知位移、平面旋转和缩放后，比较相邻有效帧的亮度差、失检数、开闭嘴切换和离场恢复。缺帧要单独记录。降低亮度差不能证明侧脸与参考照片一致。
+- 真转头回归可用 [Intel 公开的头部姿态样片](https://github.com/intel-iot-devkit/sample-videos) 中的 `head-pose-face-detection-female.mp4` 和 `head-pose-face-detection-male.mp4`。按原顺序分别评测女片帧区间 [55,105)、[480,576)、[1340,1431)、[1470,1576)，男片 [220,275)、[1320,1421)、[1462,1561)。固定同一张授权照片，记录模型出图数、连续遮挡段和回正后恢复。还要检查眼睛、牙齿、下颌、偏航角和光线变化。重复发送旧帧不算新出图。
 - 变更联动逻辑时覆盖启动、取消、音频超时、摄像头异常及重复停止。测试不得依赖真实通话、摄像头或私人素材。
 
 ## 构建与反馈

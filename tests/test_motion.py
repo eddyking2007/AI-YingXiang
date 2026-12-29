@@ -1,0 +1,83 @@
+"""Deterministic registration and side-view safety checks without a camera."""
+
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+import cv2
+import numpy as np
+
+from studio.motion import Registration, side_view
+from studio.swap import DetectionMiss, SwapEngine, _ARC, _align
+
+
+class MotionTests(TestCase):
+    def setUp(self):
+        rng = np.random.default_rng(1234)
+        gray = cv2.GaussianBlur(rng.integers(0, 256, (128, 128), np.uint8), (5, 5), 1)
+        self.crop = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+        self.points = _ARC + np.float32([8, 0])
+        self.unit = np.eye(2, 3)
+        self.shape = (720, 1280, 3)
+        self.history = Registration.remember(self.crop, self.points, self.unit, self.shape)
+
+    def test_correct_small_detector_noise_without_delaying_a_pan(self):
+        # Actual motion of +160 px, already observed by the current detector.
+        # Its measurement also contains an unwanted 1 px error in each axis.
+        noisy = self.unit.copy()
+        noisy[:, 2] = [-161, 1]
+        current = cv2.warpAffine(self.crop, np.array([[1., 0, -1], [0, 1., 1]]), (128, 128))
+        corrected = self.history.refine(current, self.points - noisy[:, 2], noisy, self.shape)
+        expected = self.points + [160, 0]
+        np.testing.assert_allclose(expected @ corrected[:, :2].T + corrected[:, 2], self.points, atol=0.16)
+
+    def test_abrupt_expression_or_view_change_uses_only_current_geometry(self):
+        lip = self.crop.copy()
+        lip[85:100, 48:80] = 16
+        self.assertIsNone(self.history.refine(lip, self.points, self.unit, self.shape))
+        turned = self.points.copy()
+        turned[2] += [7, 1]
+        self.assertIsNone(self.history.refine(self.crop, turned, self.unit, self.shape))
+        self.assertIsNone(self.history.refine(np.zeros_like(lip), self.points, self.unit, self.shape))
+
+    def test_stale_or_different_resolution_never_tracks(self):
+        with patch("studio.motion._registration") as flow:
+            self.assertIsNone(self.history.refine(self.crop, self.points, self.unit, (480, 640, 3)))
+            self.history.stamp -= 2
+            self.assertIsNone(self.history.refine(self.crop, self.points, self.unit, self.shape))
+            flow.assert_not_called()
+
+    def test_flow_error_can_fall_back_to_valid_current_detection(self):
+        with patch("studio.motion.cv2.calcOpticalFlowPyrLK", side_effect=cv2.error()):
+            self.assertIsNone(self.history.refine(self.crop, self.points, self.unit, self.shape))
+
+    def test_miss_multiple_people_bad_inference_and_bad_photo_clear_state(self):
+        engine = SwapEngine.__new__(SwapEngine)
+        engine._live_side = 416
+        engine._latent = object()
+        for error in (DetectionMiss("失检"), ValueError("多人"), RuntimeError("推理错误")):
+            engine._registration = self.history
+            engine._locate = Mock(side_effect=error)
+            self.assertIsNone(engine.process(self.crop))
+            self.assertIsNone(engine._registration)
+        engine._registration = self.history
+        engine._locate = Mock(side_effect=ValueError("照片无效"))
+        with self.assertRaises(ValueError):
+            engine.set_source(self.crop)
+        self.assertIsNone(engine._registration)
+        self.assertIsNone(engine._latent)
+
+    def test_yaw_allowed_in_live_frame_but_not_reference_photo(self):
+        points = np.float32([[61, 51], [72, 52], [52, 72], [64, 92], [71, 93]])
+        for p in (points, points[[1, 0, 2, 4, 3]] * [-1, 1] + [128, 0]):
+            _align(self.crop, p, 128)
+            with self.assertRaises(DetectionMiss):
+                _align(self.crop, p, 112)
+
+    def test_collapsed_or_crossed_landmarks_fail_closed(self):
+        p = np.float32([[-3, -21], [8, -20], [-12, 0], [0, 20], [7, 21]])
+        self.assertTrue(side_view(p))
+        for index, location in ((1, (2, -20)), (2, (-12, 12)), (2, (12, 0)),
+                                (4, (-7, 21)), (4, (7, 27)), (1, (8, -13))):
+            invalid = p.copy()
+            invalid[index] = location
+            self.assertFalse(side_view(invalid))

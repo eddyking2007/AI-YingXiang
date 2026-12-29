@@ -5,7 +5,8 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Callable
+from queue import Empty, Full, Queue
+from typing import Callable, NamedTuple
 
 import cv2
 import numpy as np
@@ -96,6 +97,15 @@ def virtual_device(size):
     )
 
 
+# These bounds have separate meanings. A slow but responsive swapper should
+# not be treated as a detector miss. The virtual camera runs at its own rate.
+_FRAME_PERIOD = 1 / 25
+_CAMERA_GAP = 0.45
+_CAMERA_TIMEOUT = 3.0
+_RENDER_GAP = 1.25
+_RENDER_TIMEOUT = 8.0
+
+
 class LatestCamera:
     """Capture constantly and replace the last unread image to prevent stale queues."""
 
@@ -104,31 +114,116 @@ class LatestCamera:
         self.stop = threading.Event()
         self.changed = threading.Event()
         self.latest = None
-        self.failed = False
+        self.last_seen = time.monotonic()
+        self._lock = threading.Lock()
         self.thread = threading.Thread(target=self._read, daemon=True)
 
     def _read(self):
         try:
             while not self.stop.is_set():
-                ok, frame = self.cap.read()
-                if not ok or frame is None:
-                    break
-                self.latest = frame
-                self.changed.set()
+                try:
+                    ok, frame = self.cap.read()
+                except (cv2.error, OSError, RuntimeError):
+                    ok, frame = False, None
+                if (
+                    not ok or not isinstance(frame, np.ndarray) or frame.ndim != 3
+                    or frame.dtype != np.uint8 or frame.shape[2] != 3 or not frame.size
+                ):
+                    # A single dropped frame during refocus or a format change
+                    # must not end a call. The output loop owns the timeout.
+                    self.stop.wait(0.02)
+                    continue
+                with self._lock:
+                    self.last_seen = time.monotonic()
+                    self.latest = (self.last_seen, frame)
+                    self.changed.set()
         finally:
-            self.failed = True
-            self.changed.set()
             self.cap.release()
 
     def read(self):
-        if not self.changed.wait(3) or self.failed:
-            raise RuntimeError("摄像头已断开或没有返回画面。")
-        self.changed.clear()
-        return self.latest
+        self.changed.wait()
+        with self._lock:
+            self.changed.clear()
+            return self.latest
 
     def close(self):
         self.stop.set()
-        self.thread.join(1)
+        self.changed.set()
+        self.thread.join(0.15)
+
+
+class _Result(NamedTuple):
+    captured: float
+    elapsed: float
+    size: tuple
+    backend: str
+    rendered: np.ndarray | None
+    miss: bool
+    reason: str
+
+
+class _Renderer:
+    """Only this worker touches the live engine. Never enqueue raw frames."""
+
+    def __init__(self, camera, engine, size):
+        self.ready = Queue(maxsize=1)
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._run, args=(camera, engine, size), daemon=True)
+        self.thread.start()
+
+    def _put(self, result):
+        while not self.stop.is_set():
+            try:
+                self.ready.put(result, timeout=_FRAME_PERIOD)
+                return
+            except Full:
+                pass
+
+    def _run(self, camera, engine, size):
+        last_time, last_size = 0.0, None
+        try:
+            while not self.stop.is_set():
+                packet = camera.read()
+                if self.stop.is_set() or packet is None:
+                    return
+                captured, frame = packet
+                capture_size = (frame.shape[1], frame.shape[0])
+                if last_size and (last_size != capture_size or captured - last_time > _CAMERA_GAP):
+                    reset = getattr(engine, "reset_tracking", None)
+                    if reset:
+                        reset()
+                last_time, last_size = captured, capture_size
+                # Locate on the original frame. Resize the completed composite once.
+                start = time.monotonic()
+                swapped = engine.process(frame)
+                elapsed = time.monotonic() - start
+                backend = engine.provider
+                if getattr(engine, "enhancing", False) is True:
+                    backend += " · AI 细节增强"
+                miss = getattr(engine, "tracking_miss", False) is True
+                reason = getattr(engine, "status", "")
+                if swapped is not None and (
+                    np.shares_memory(swapped, frame) or swapped.shape != frame.shape
+                    or swapped.dtype != np.uint8 or cv2.norm(swapped, frame, cv2.NORM_INF) <= 1
+                ):
+                    # Fail closed even if a backend accidentally returns its input.
+                    swapped, miss, reason = None, False, "画面未成功替换"
+                self._put(_Result(
+                    captured, elapsed, capture_size, backend,
+                    None if swapped is None else marked(swapped, size),
+                    miss, reason,
+                ))
+        except Exception as error:
+            self._put(error)
+
+    def get(self, timeout):
+        try:
+            result = self.ready.get(timeout=max(0.0, timeout))
+        except Empty:
+            return None
+        if isinstance(result, Exception):
+            raise result
+        return result
 
 
 class FrameGuard:
@@ -139,25 +234,40 @@ class FrameGuard:
         self.previous = None
         self.valid_until = 0.0
         self.recovering = False
-        self.confirming = False
+        self.confirm_until = 0.0
+        self.holding = False
         self.route = None
 
-    def select(self, rendered, tracking_miss, reason, now, route):
+    def expired(self, now):
+        return self.holding and now >= self.valid_until
+
+    def switch_route(self, route):
         if route != self.route:
             # Never replay a preview frame after starting or unmuting output.
             self.previous = None
-            self.confirming = False
+            self.confirm_until = 0.0
+            self.recovering |= self.holding
+            self.holding = False
             self.route = route
+
+    def select(self, rendered, tracking_miss, reason, now, route):
+        self.switch_route(route)
+        if self.expired(now):
+            self.previous = None
+            self.recovering = True
+        self.holding = False
         if rendered is not None:
-            if self.recovering and not self.confirming:
-                self.confirming = True
+            if self.recovering and now >= self.confirm_until:
+                self.confirm_until = now + _RENDER_GAP
                 return self.waiting, "正在重新确认人脸…"
-            self.recovering = self.confirming = False
+            self.recovering = False
+            self.confirm_until = 0.0
             self.previous = rendered
             self.valid_until = now + 0.18
             return rendered, "正在换脸"
-        self.confirming = False
+        self.confirm_until = 0.0
         if tracking_miss and self.previous is not None and now < self.valid_until:
+            self.holding = True
             return self.previous, "正在重新定位…"
         self.previous = None
         self.recovering = True
@@ -224,7 +334,7 @@ class VideoSession(QThread):
                 pass
 
     def run(self):
-        camera = device = None
+        camera = device = renderer = None
         try:
             calibration = self.spec is None
             if not calibration:
@@ -239,8 +349,13 @@ class VideoSession(QThread):
                 self.status.emit("正在连接摄像头…")
                 camera = LatestCamera(self._camera(self.spec))
                 camera.thread.start()
+                renderer = _Renderer(camera, engine, self.size)
             guard = FrameGuard(self.waiting)
             samples, then, elapsed = 0, time.monotonic(), 0.0
+            next_send = last_result = then
+            route, accept_after = None, 0.0
+            route_ready = True
+            out, text = self.waiting, ""
             prev = ""
             while not self.cancel.is_set():
                 if self.sharing.is_set() and device is None:
@@ -258,43 +373,69 @@ class VideoSession(QThread):
                     device = None
                     self.output.emit(False, "")
                 held = self.hold.is_set()
+                new_route = (device is not None, held)
+                if route is not None and new_route != route:
+                    # Do not send completed or in-flight frames from e.g. local
+                    # preview into a newly opened or newly unmuted destination.
+                    accept_after = time.monotonic()
+                    route_ready = False
+                    guard.switch_route(new_route)
+                route = new_route
+                wake_at = min(next_send, guard.valid_until) if guard.holding else next_send
+                delay = max(0.0, wake_at - time.monotonic())
+                previously_live = out is not self.waiting
                 if calibration:
-                    self.cancel.wait(0.04)
-                    out = self.waiting
+                    self.cancel.wait(delay)
                     text = "测试卡 · 不采集画面"
                 else:
-                    frame = camera.read()
-                    start = time.monotonic()
-                    self.capture_size = (frame.shape[1], frame.shape[0])
-                    # Don't shrink or letterbox the input before locating the face.
-                    # Resize the completed composite once for the selected output.
-                    swapped = engine.process(frame)
-                    backend = engine.provider
-                    if getattr(engine, "enhancing", False) is True:
-                        backend += " · AI 细节增强"
-                    if backend != self._last_backend:
-                        self.backend.emit(backend)
-                        self._last_backend = backend
-                    elapsed += time.monotonic() - start
-                    samples += 1
-                    rendered = None if swapped is None else marked(swapped, self.size)
+                    result = renderer.get(delay)
                     now = time.monotonic()
-                    out, text = guard.select(
-                        rendered, getattr(engine, "tracking_miss", False) is True, getattr(engine, "status", ""),
-                        now, (device is not None, held),
-                    )
+                    gap = now - camera.last_seen
+                    if gap >= _CAMERA_TIMEOUT:
+                        raise RuntimeError("摄像头已断开或没有返回画面。请检查设备后重新开启。")
+                    if now - last_result >= _RENDER_TIMEOUT:
+                        raise RuntimeError("视频处理超时。请改用均衡画质或重新启动预览。")
+                    if result is not None:
+                        last_result = now
+                        self.capture_size = result.size
+                        if result.backend != self._last_backend:
+                            self.backend.emit(result.backend)
+                            self._last_backend = result.backend
+                        elapsed += result.elapsed
+                        samples += 1
+                    if gap >= _CAMERA_GAP or now - last_result >= _RENDER_GAP:
+                        reason = "正在等待摄像头恢复" if gap >= _CAMERA_GAP else "正在等待视频处理恢复"
+                        out, text = guard.select(None, False, reason, now, route)
+                        accept_after = now
+                    elif result is not None and result.captured >= accept_after:
+                        route_ready = True
+                        if now - result.captured > _RENDER_GAP:
+                            out, text = guard.select(None, False, "视频处理过慢，请切换到均衡画质", now, route)
+                        else:
+                            out, text = guard.select(result.rendered, result.miss, result.reason, now, route)
+                    elif guard.expired(now):
+                        out, text = guard.select(None, False, "正在重新定位", now, route)
                     if now - then >= 1:
-                        self.stats.emit(samples / (now - then), elapsed * 1000 / samples)
+                        self.stats.emit(samples / (now - then), elapsed * 1000 / max(1, samples))
                         samples, then, elapsed = 0, now, 0.0
                 if self.cancel.is_set():
                     break
                 if text != prev:
                     self.status.emit(text)
                     prev = text
-                self.last = out
+                if text:
+                    self.last = out
+                now = time.monotonic()
+                if now < next_send and not (previously_live and out is self.waiting):
+                    continue
+                # Keep OBS fed even when the model runs below 25 FPS. Do not
+                # accumulate a backlog of ticks after a delayed device write.
+                if not 0 <= now - next_send < _FRAME_PERIOD:
+                    next_send = now
+                next_send += _FRAME_PERIOD
                 if device is not None and self.sharing.is_set():
                     try:
-                        device.send(self.waiting if held or self.hold.is_set() else out)
+                        device.send(self.waiting if not route_ready or held or self.hold.is_set() else out)
                     except Exception as e:
                         self._close_device(device)
                         device = None
@@ -305,6 +446,10 @@ class VideoSession(QThread):
                 self.problem.emit(str(e))
         finally:
             self._close_device(device)
+            if renderer:
+                renderer.stop.set()
             if camera:
                 camera.close()
+            if renderer:
+                renderer.thread.join(0.5)
             self.last = None
