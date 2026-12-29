@@ -1,4 +1,6 @@
-"""Current-frame rendering helpers for foreshortened faces."""
+"""Current-frame rendering helpers for turning faces."""
+
+from functools import lru_cache
 
 import cv2
 import numpy as np
@@ -7,6 +9,46 @@ import numpy as np
 def _smoothstep(x):
     t = np.clip(x, 0, 1)
     return t * t * (3 - 2 * t)
+
+
+@lru_cache(maxsize=2)
+def _nose_grid(scale):
+    y, x = np.indices((30 * scale, 40 * scale), np.float32)
+    return x, y, (x + .5) / scale - 20.5, (y + .5) / scale - 15.5
+
+
+def _nose_motion(face, anchors):
+    """Dampen excessive nose parallax in the aligned, generated face.
+
+    A nose on a turning face moves laterally relative to both the eyes and
+    the mouth. Use that displacement, never a lagged screen position. Pin
+    the lids, lips and silhouette and fade out as the far eye disappears.
+    """
+    if (getattr(anchors, "shape", None) != (5, 2) or not np.isfinite(anchors).all()
+            or anchors[3, 0] >= anchors[4, 0]
+            or not anchors[:2, 1].max() < anchors[2, 1] < anchors[3:, 1].min()):
+        return face
+    x, y = anchors[2]
+    span = anchors[1, 0] - anchors[0, 0]
+    if not (24 < span < 46 and 42 < x < 85 and 63 < y < 80):
+        return face
+    eyes = anchors[:2, 0].mean()
+    lips = anchors[3:, 0].mean()
+    yaw = x - (eyes + lips) * .5
+    strength = _smoothstep((span - 24) / 8) * _smoothstep((16 - abs(x - eyes)) / 6)
+    shift = float(1.1 * np.tanh(yaw * .13) * strength)
+    if not np.isfinite(shift) or abs(shift) < .04:
+        return face
+    scale = len(face) // 128
+    cx, cy = round(x), round(y)
+    box = np.s_[(cy - 15)*scale:(cy + 15)*scale, (cx - 20)*scale:(cx + 20)*scale]
+    u, v, dx, dy = _nose_grid(scale)
+    radius = ((dx + (cx - x)) / 14)**2 + ((dy + (cy - y)) / 11)**2
+    gain = _smoothstep((1 - radius) / .95)
+    result = face.copy()
+    result[box] = cv2.remap(face[box], (u + shift * scale * gain).astype(np.float32), v,
+                            cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+    return result
 
 
 def _profile_corner(face, anchors):
@@ -246,6 +288,84 @@ def _profile_edge(face, crop, anchors):
     shade = patch[:, :10 * scale].mean(axis=1, keepdims=True, dtype=np.float32)
     weight = cv2.resize(mask, (28 * scale, 36 * scale)) * np.float32(pose)
     patch[:] = cv2.add(patch, weight[:, :, None] * (shade - patch), dtype=cv2.CV_8U)
+    return result
+
+
+def _profile_tip(face, crop, anchors):
+    """Fade a thin, detached horizontal shadow at the tip of a profile nose."""
+    span = anchors[1, 0] - anchors[0, 0]
+    yaw = anchors[2, 0] - anchors[:2, 0].mean()
+    pose = _smoothstep((20 - span) / 5) * _smoothstep((abs(yaw) - 10) / 4)
+    if not pose:
+        return face
+    x, y = anchors[2]
+    side = -1 if yaw > 0 else 1
+    left, top = round(x if side > 0 else 127 - x) - 15, round(y) - 5
+    height, width = 20, 26
+    if left < 0 or top < 0 or left + width > 128 or top + height > 128:
+        return face
+    scale = len(face) // 128
+    box = np.s_[top*scale:(top + height)*scale, left*scale:(left + width)*scale]
+    patch = face[:, ::side][box]
+    live = crop[:, ::side][top:top + height, left:left + width].astype(np.float32)
+    image = patch.astype(np.float32)
+
+    # The two nose tips can end at different columns. Look for a clean
+    # path to the exterior just below both, not through the original tip.
+    def exterior(data, size):
+        outside = data[:, :8*size]
+        delta = outside.mean(axis=(0, 1)) - data
+        distance = np.abs(delta).max(axis=2)
+        uniform = _smoothstep((14 - distance[:, :8*size].max()) / 8)
+        contrast = _smoothstep((distance[:10*size, -4*size:].mean() - 20) / 20)
+        path = _smoothstep((17 - np.maximum.accumulate(distance, axis=1)) / 10)
+        below = cv2.dilate(path, np.ones((3*size + 1, 1), np.uint8), anchor=(0, 0))
+        return below * uniform * contrast, delta
+
+    raw, _ = exterior(live, 1)
+    mask, delta = exterior(image, scale)
+    mask *= cv2.resize(raw, patch.shape[1::-1])
+    if mask.max() < .01:
+        return face
+    # Skin and nostrils are normally coloured, darker, or connected to
+    # the nose above. Require a local dip extending over several columns.
+    darkness = delta.mean(axis=2)
+    # A dark tip can hang below the shorter generated nose. Extend the
+    # correction only where the original outline has receded and the new
+    # outline has a clear path to the background above as well as below.
+    path = np.maximum.accumulate(np.abs(delta).max(axis=2), axis=1)
+    outside = cv2.erode(path, np.ones((2*scale + 1, 1), np.uint8), anchor=(0, 2*scale))
+    original = live[:, :8].mean() - live.mean(axis=2)
+    overlap = _smoothstep((cv2.resize(original, patch.shape[1::-1]) - 8) / 14)
+    limit = 56 + 14 * _smoothstep((19 - outside) / 9) * overlap
+    chroma = np.ptp(delta, axis=2)
+    above = cv2.dilate(-np.abs(darkness), np.ones((5*scale + 1, 1), np.uint8),
+                       anchor=(0, 5*scale))
+    line = mask * _smoothstep((15 - chroma) / 8) * _smoothstep((limit - 2 - darkness) / 12)
+    line *= _smoothstep((darkness + above - 4) / 12)
+    v, u = np.indices(mask.shape, np.float32) / scale
+    line *= _smoothstep((u - 9) / 4) * _smoothstep((23 - u) / 4)
+    line *= _smoothstep((v - 6) / 2) * _smoothstep((14 - v) / 3)
+    support = cv2.dilate(line, np.ones((2*scale + 1, 1), np.uint8))
+    run = cv2.morphologyEx(support, cv2.MORPH_OPEN, np.ones((1, 2*scale + 1), np.uint8))
+    line *= _smoothstep((run - .10) / .25)
+    if line.max() < .01:
+        return face
+    mask *= cv2.dilate(line, np.ones((2*scale + 1, 3*scale + 1), np.uint8))
+    mask *= _smoothstep((19 - chroma) / 10) * _smoothstep((limit - darkness) / 8)
+    mask *= _smoothstep((darkness - 2) / 9)
+    weight = cv2.GaussianBlur(mask, (2*scale + 1,) * 2, .30 * scale) * np.float32(pose * .93)
+    # Smoothing the weights must not spill onto dark nostrils, colour
+    # boundaries or an existing mark in the live image.
+    small = cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
+    change = cv2.blur(np.abs(small - live).max(axis=2), (3, 3))
+    change = cv2.resize(change, patch.shape[1::-1])
+    weight *= _smoothstep((limit - darkness) / 6) * _smoothstep((19 - chroma) / 6)
+    weight *= _smoothstep((change - 3) / 6) * (mask > 0)
+    if weight.max() < .01:
+        return face
+    result = face.copy()
+    result[:, ::side][box] = cv2.add(patch, weight[:, :, None] * delta, dtype=cv2.CV_8U)
     return result
 
 

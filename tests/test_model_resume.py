@@ -45,6 +45,16 @@ class ResumeTests(TestCase):
         self.assertEqual(self.target.read_bytes(), DATA)
         self.assertFalse(self.part.exists())
 
+    def test_estimate_is_read_only_and_complete_part_requires_verification(self):
+        self.assertEqual(models.pending_bytes(self.target, *PIN), len(DATA))
+        for payload, expected in [(DATA[:5], len(DATA) - 5), (DATA, 0),
+                                  (DATA[::-1], len(DATA)), (DATA + b"!", len(DATA))]:
+            self.part.write_bytes(payload)
+            self.assertEqual(models.pending_bytes(self.target, *PIN), expected)
+            self.assertFalse(self.target.exists())
+            self.assertEqual(self.part.read_bytes(), payload)
+        self.open.assert_not_called()
+
     def test_interrupted_response_recovers_next_attempt(self):
         self.open.side_effect = [reply(DATA[:6], length=len(DATA)), reply(DATA[6:], 6)]
         self.prepare()

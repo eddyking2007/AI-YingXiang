@@ -12,7 +12,7 @@ import numpy as np
 
 from tools.self_check import _portrait
 from studio.swap import SwapEngine, _ARC, _align, _choose_provider, _landmarks, _soft_alpha
-from studio.swap import _grain, _match_light, _composite, _reference_gain
+from studio.swap import _grain, _match_light, _composite, _reference_gain, _reference_input
 
 
 class SwapTests(unittest.TestCase):
@@ -36,6 +36,47 @@ class SwapTests(unittest.TestCase):
             self.engine.set_source(self.img)
             expected = vector / np.linalg.norm(vector)
             np.testing.assert_allclose(self.engine._latent, expected, atol=1e-6)
+
+    def test_mirror_uses_aligned_photo_only_and_clears_on_failure(self):
+        base = np.eye(1, 512, dtype=np.float32)
+        mirror = np.roll(base, 1) * .436 + base * .9
+        self.engine._encode_photo = Mock(side_effect=[base, mirror, base, -base])
+        self.img[:, :48] = 90
+        self.engine.set_source(self.img)
+        first, second = self.engine._encode_photo.call_args_list
+        self.engine._locate.assert_called_once()
+        np.testing.assert_array_equal(second.args[0], first.args[0][:, ::-1])
+        self.assertIsNotNone(self.engine._profile_latent)
+        self.assertGreater(self.engine._profile_latent[0, 1], .1)
+        self.engine.set_source(self.img)
+        self.assertIsNone(self.engine._profile_latent)
+        np.testing.assert_array_equal(self.engine._latent, base)
+        self.engine._profile_latent = mirror
+        self.engine._locate.side_effect = ValueError("unusable")
+        with self.assertRaises(ValueError):
+            self.engine.set_source(self.img)
+        self.assertIsNone(self.engine._latent)
+        self.assertIsNone(self.engine._profile_latent)
+
+    def test_optional_second_encoding_cannot_disable_a_valid_photo(self):
+        base = np.eye(1, 512, dtype=np.float32)
+        self.engine._encode_photo = Mock(side_effect=[base, ValueError("invalid mirror")])
+        with self.assertLogs("studio.swap", level="WARNING"):
+            self.engine.set_source(self.img)
+        self.assertIsNone(self.engine._profile_latent)
+        np.testing.assert_array_equal(_reference_input(self.engine._latent, None, 1.25),
+                                      base * 1.25)
+
+    def test_turn_conditioning_preserves_front_dtype_and_resets_immediately(self):
+        for dtype in (np.float16, np.float32):
+            base = np.eye(1, 512, dtype=dtype)
+            profile = np.roll(base, 1).astype(np.float32) * .28 + base * .96
+            results = [_reference_input(base, profile, g) for g in np.linspace(1., 1.42, 85).tolist()]
+            self.assertTrue(all(r.dtype == dtype for r in results))
+            self.assertLess(max(np.linalg.norm(v-u) for u,v in zip(results, results[1:])), .02)
+            self.assertAlmostEqual(float(np.linalg.norm(results[-1])), 1.52, places=2)
+            np.testing.assert_array_equal(_reference_input(base, profile, 1.), base)
+            np.testing.assert_array_equal(base, results[0])
 
     def test_profile_gain_is_symmetric_bounded_and_continuous(self):
         for sign in (1, -1):

@@ -1,0 +1,116 @@
+"""Simulate OBS calls that return slowly while capture and rendering continue."""
+from collections import deque
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+import numpy as np
+from PySide6.QtCore import Qt
+
+from studio import video
+
+
+SIZE = (192, 108)
+
+
+class SlowOutputTests(TestCase):
+    def run_session(self, jobs, duration, latency, *, linked=False, pulse=False):
+        """Each job has capture time, elapsed inference time and an output token."""
+        self.now, self.writes, self.errors = 0.0, [], []
+        camera, renderer, device = Mock(), Mock(), Mock()
+        session = video.VideoSession(
+            Path("."), "synthetic", (0, 0), SIZE, camera_factory=lambda _: camera,
+            virtual_factory=lambda _: device, engine_factory=Mock,
+        )
+        jobs = deque(jobs)
+
+        def get(timeout):
+            wake = self.now + timeout
+            if jobs:
+                capture, elapsed, _ = jobs[0]
+                wake = min(wake, capture + elapsed)
+            self.now = max(self.now, wake)
+            if self.now >= duration:
+                session.cancel.set()
+            camera.timing = video._CaptureTiming(self.now, self.now, 0)
+            batch = []
+            while jobs and jobs[0][0] + jobs[0][1] <= self.now:
+                capture, elapsed, token = jobs.popleft()
+                image = np.full((2, 2, 3), token, np.uint8) if token else None
+                batch.append(video._Result(capture, elapsed, SIZE, "fake", image, False, "no face"))
+            return batch
+
+        def send(frame):
+            token = 0 if frame is session.waiting else int(frame[0, 0, 0])
+            index = len(self.writes)
+            self.writes.append((self.now, token))
+            if pulse and index == 1:
+                self.now += 0.015
+                session.hold.set()
+                self.now += 0.088
+                session.hold.clear()
+                self.now += 0.009
+            else:
+                self.now += latency(index)
+
+        device.send.side_effect = send
+        renderer.get = get
+        session.problem.connect(self.errors.append, Qt.DirectConnection)
+        session.sharing.set()
+        if linked:
+            session.hold.set()
+            # A running voice route can release the hold as soon as OBS opens.
+            session.output.connect(lambda ok, _: session.hold.clear() if ok else None, Qt.DirectConnection)
+        clock = SimpleNamespace(monotonic=lambda: self.now)
+        with (patch.object(video, "time", clock), patch.object(video, "read_image", return_value=None),
+              patch.object(video, "LatestCamera", return_value=camera),
+              patch.object(video, "_Renderer", return_value=renderer)):
+            session.run()
+        self.assertFalse(self.errors)
+        self.assertEqual(self.writes.pop()[1], 0)  # final card on device close
+        return [token for _, token in self.writes if token]
+
+    def test_slow_card_cannot_starve_the_two_fresh_frames_needed_for_reentry(self):
+        jobs = [(0.01 + n * 0.095, 0.095, 100 + n) for n in range(40)]
+        live = self.run_session(jobs, 3.5, lambda _: 0.181)
+        # Captures 100 and 101 predate the first return. 102 must confirm.
+        self.assertEqual(live[0], 103)
+        self.assertGreaterEqual(len(set(live)), 4)
+        for (_, first), (_, second) in zip(self.writes, self.writes[1:]):
+            if first:
+                self.assertEqual(second, 0)  # a stalled live write still forces protection
+
+    def test_recurring_stall_after_every_fourth_write_does_not_freeze_output(self):
+        jobs = [(0.01 + n * 0.095, 0.095, 100 + n) for n in range(50)]
+        live = self.run_session(jobs, 4, lambda n: 0.195 if n and n % 4 == 0 else 0)
+        self.assertGreaterEqual(len(set(live)), 5)
+        self.assertGreater(live[-1], 125)
+
+    def test_slow_render_can_finish_inflight_work_and_two_new_jobs(self):
+        jobs = [(0.01 + n * 0.9, 0.9, 100 + n) for n in range(4)]
+        live = self.run_session(jobs, 3, lambda _: 0.2)
+        self.assertEqual(live, [102])
+
+    def test_persistent_detection_failure_retries_the_card_without_uncovering(self):
+        jobs = [(0.01 + n * 0.095, 0.095, 0) for n in range(50)]
+        self.assertFalse(self.run_session(jobs, 4.5, lambda _: 0.2))
+        self.assertGreaterEqual(len(self.writes), 2)
+
+    def test_card_retry_cannot_interrupt_reentry_at_the_deadline(self):
+        jobs = [(0.01 + n * 0.8, 0.75, 0) for n in range(4)]
+        jobs.extend([(3.4, 0.4, 101), (3.9, 0.3, 102)])
+        live = self.run_session(jobs, 4.5, lambda _: 0.181)
+        self.assertEqual(live, [102])
+
+    def test_release_at_open_rejects_frames_captured_while_voice_was_held(self):
+        jobs = [(0.005, 0.024, 100), (0.105, 0.024, 101), (0.25, 0.024, 102)]
+        live = self.run_session(jobs, 0.4, lambda n: 0.112 if not n else 0, linked=True)
+        self.assertEqual(set(live), {102})
+
+    def test_hold_and_release_inside_one_write_invalidates_old_and_queued_frames(self):
+        jobs = [(0.005, 0.024, 100), (0.105, 0.024, 101), (0.25, 0.024, 102)]
+        live = self.run_session(jobs, 0.4, lambda _: 0, pulse=True)
+        self.assertEqual(live.count(100), 1)
+        self.assertNotIn(101, live)
+        self.assertIn(102, live)

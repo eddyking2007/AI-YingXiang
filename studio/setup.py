@@ -159,14 +159,17 @@ class Preparation(QThread):
         folder = self.root / "models"
         if self.scan and "face" in self.required and not self.devices_only and "face" not in self.tasks:
             try:
-                missing = 0
+                remaining = 0
+                cached = True
                 for name, (size, sha) in models.FILES.items():
                     if self.isInterruptionRequested():
                         return
-                    if not models.verify(folder / Path(name).name, size, sha):
-                        missing += size
-                self.result.emit("face", "missing" if missing else "cached", str(missing))
-            except OSError as error:
+                    target = folder / Path(name).name
+                    if not models.verify(target, size, sha):
+                        cached = False
+                        remaining += models.pending_bytes(target, size, sha)
+                self.result.emit("face", "cached" if cached else "missing", str(remaining))
+            except (OSError, RuntimeError) as error:
                 self.result.emit("face", "error", str(error))
         tasks = [key for key in self.tasks if not devices.get(key) and not installed.get(key)]
         if len(tasks) > 1:
@@ -213,6 +216,7 @@ class Setup(QDialog):
         self.sound = studio.sound
         self.job = None
         self.outcome = {}
+        self.preparation_errors = {}
         self.boxes = {}
         self.states = {}
         self.actions = {}
@@ -356,6 +360,7 @@ class Setup(QDialog):
     def change_mode(self, index):
         self.prefs.setValue(MODE_KEY, index)
         self.set_resume(False)
+        self.preparation_errors.clear()
         self.preview_only = False
         self.skipped.clear()
         self.customize.setChecked(False)
@@ -398,6 +403,7 @@ class Setup(QDialog):
 
     def audio_changed(self):
         self.prefs.setValue("setup_cable", self.audio_driver.currentData())
+        self.preparation_errors.pop("cable", None)
         self.opened.discard("cable")
         self.toggle_item("cable", True, rescan=True)
 
@@ -408,11 +414,19 @@ class Setup(QDialog):
         obj.setToolTip(text)
 
     def receive(self, key, state, detail):
-        self.outcome[key] = state
         if key == "face":
             self.verified_files = model_files(self.studio.root) if state == "cached" else None
             if state == "missing":
-                self.remaining_bytes = int(detail or 0)
+                self.remaining_bytes = int(detail) if detail else None
+        # Returning from network settings triggers an offline scan. A file
+        # still being absent does not explain why its preparation failed.
+        if state == "missing" and key in self.preparation_errors:
+            state, detail = "error", self.preparation_errors[key]
+        elif state == "error" and key in self.requested:
+            self.preparation_errors[key] = detail
+        else:
+            self.preparation_errors.pop(key, None)
+        self.outcome[key] = state
         self.states[key].setToolTip(detail)
         if state == "installer" or (state == "installed" and key == "obs"):
             self.paths[key] = Path(detail)
@@ -446,7 +460,10 @@ class Setup(QDialog):
         elif state == "missing":
             cable = self.audio_driver.currentText() if self.audio_driver else "VB-CABLE"
             text = {
-                "face": f"待下载 · {self.remaining_bytes / 1e6:.0f} MB",
+                "face": ("待检测" if self.remaining_bytes is None else
+                         "已下载 · 待准备" if not self.remaining_bytes else
+                         "待下载 · 不足 1 MB" if self.remaining_bytes < 1e6 else
+                         f"待下载 · 约 {self.remaining_bytes / 1e6:.0f} MB"),
                 "voice": "引擎已内置 · 待准备" if self.bundled else "待准备",
                 "obs": "待下载 · OBS", "cable": "待下载 · " + cable,
             }[key]
@@ -587,6 +604,8 @@ class Setup(QDialog):
         waiting = self.waiting()
         installed = [k for k in self.required if self.outcome.get(k) == "installed"]
         if "voice" in selected and self.outcome.get("voice") == "choose":
+            if "face" in selected:
+                self.show_terms({"face"})
             self.note.setText(self.states["voice"].toolTip())
             self.start.setText("去声音页选择音色")
         elif selected:
@@ -727,6 +746,7 @@ class Setup(QDialog):
             return self.summary()
         self.requested = selected
         for key in selected:
+            self.preparation_errors.pop(key, None)
             self.outcome.pop(key, None)
             self.show_status(key, "正在准备…")
         self.note.setText("只准备换脸模型，完成后可选照片在本机预览。" if self.preview_only

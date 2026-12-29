@@ -74,6 +74,17 @@ def verify(path, size, expected):
         return False
 
 
+def pending_bytes(target, size, expected):
+    """Estimate a missing model's transfer without promoting a partial file."""
+    tmp = target.with_suffix(".part")
+    info = _regular(tmp, partial=True)
+    if info and info.st_size < size:
+        return size - info.st_size
+    if info and info.st_size == size and verify(tmp, size, expected):
+        return 0
+    return size
+
+
 def _receive(url, tmp, info, offset, size, msg, report, cancelled):
     headers = {"User-Agent": "AI-YingXiang", "Accept-Encoding": "identity"}
     if offset:

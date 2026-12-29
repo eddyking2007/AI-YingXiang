@@ -28,7 +28,8 @@ from .motion import Registration, side_view
 from .occlusion import draw_foreground, foreground
 from .profile import ProfileCheck
 from .profile_render import (
-    _far_eye, _lash_dot, _profile_corner, _profile_edge, _profile_lip, _profile_shadow, _smoothstep,
+    _far_eye, _lash_dot, _nose_motion, _profile_corner, _profile_edge, _profile_lip,
+    _profile_shadow, _profile_tip, _smoothstep,
 )
 from .profile_model import profile_path
 
@@ -137,6 +138,16 @@ def _reference_gain(anchors, previous=None):
         return base
     turned = _smoothstep((22 - width) / 8) * _smoothstep((shift - 11) / 4)
     return float(min(base + 0.17 * turned, previous + 0.045))
+
+
+def _reference_input(latent, profile, gain):
+    """Ease into a two-view photo descriptor on turns, keeping front views exact."""
+    if profile is None or gain <= 1.20:
+        return latent * gain
+    weight = float(_smoothstep((gain - 1.20) / .20))
+    base = latent.astype(np.float32, copy=False)
+    blended = _normalized(base + weight * (profile - base))
+    return (blended * (gain + .1 * weight)).astype(latent.dtype, copy=False)
 
 
 def _align(frame: np.ndarray, points: np.ndarray, size: int):
@@ -527,7 +538,7 @@ class SwapEngine:
         selected = _choose_provider(provider)
         self._projection = _projection(model)
         self._photo_detector = _session(det, "CPU")
-        self._recognizer = _session(rec, "CPU")  # once per reference photo
+        self._recognizer = _session(rec, "CPU")  # used only while loading a photo
         self._detector = self._photo_detector
         self._live_side = _LIVE_CPU
         self._workers = None
@@ -568,7 +579,7 @@ class SwapEngine:
         active = self._swapper.get_providers()
         self.provider = selected if _PROVIDERS[selected] in active else "CPU"
         self._image, self._identity = sorted(self._swapper.get_inputs(), key=lambda node: -len(node.shape))
-        self._latent = None
+        self._latent = self._profile_latent = None
         self.status = "请选择一张单人正面照"
         self._restorer = None
         if enhance and self.provider != "CPU":
@@ -638,20 +649,31 @@ class SwapEngine:
             raise _NarrowEyes(points)
         return points
 
+    def _encode_photo(self, crop):
+        data = cv2.dnn.blobFromImage(crop, 1 / 127.5, mean=(127.5,) * 3, swapRB=True)
+        key = self._recognizer.get_inputs()[0].name
+        embedding = self._recognizer.run(None, {key: data})[0].reshape(1, 512)
+        return _normalized(_normalized(embedding) @ self._projection)
+
     def set_source(self, photo_bgr: np.ndarray) -> None:
-        """Extract the reference identity once. A failed change clears the old identity."""
+        """Cache the reference. A failed change clears both descriptors."""
         self.reset_tracking()
-        self._latent = None
+        self._latent = self._profile_latent = None
         try:
             crop, _ = _align(photo_bgr, self._locate(photo_bgr, 640), 112)
-            data = cv2.dnn.blobFromImage(crop, 1 / 127.5, mean=(127.5,) * 3, swapRB=True)
-            key = self._recognizer.get_inputs()[0].name
-            embedding = self._recognizer.run(None, {key: data})[0].reshape(1, 512)
-            latent = _normalized(_normalized(embedding) @ self._projection)
+            latent = self._encode_photo(crop)
             self._latent = latent.astype(_input_type(self._identity), copy=False)
         except ValueError as error:
             self.status = str(error)
             raise
+        # Mirror only the already aligned crop of the selected photo. There
+        # is no extra detection or recognition of live frames.
+        try:
+            mirror = self._encode_photo(cv2.flip(crop, 1))
+            if (latent * mirror).sum() >= .8:
+                self._profile_latent = _normalized(latent + mirror)
+        except Exception:
+            _LOG.warning("镜像参考特征不可用，继续使用原照片特征", exc_info=True)
         self.status = "人脸已就绪"
 
     def reset_tracking(self):
@@ -756,7 +778,8 @@ class SwapEngine:
             gain = _reference_gain(anchors, last_gain)
             inputs = {
                 self._image.name: data.astype(_input_type(self._image), copy=False),
-                self._identity.name: self._latent * gain,
+                self._identity.name: _reference_input(
+                    self._latent, getattr(self, "_profile_latent", None), gain),
             }
             output = self._swapper.run(None, inputs)[0]
             if output.shape != (1, 3, 128, 128) or not np.isfinite(output).all():
@@ -801,8 +824,10 @@ class SwapEngine:
                         self._mesh = None
                 face = _far_eye(face, crop, anchors)
                 face = _lash_dot(face, crop, anchors)
+                face = _profile_tip(face, crop, anchors)
                 face = _profile_shadow(face, crop, anchors)
                 face = _profile_corner(face, anchors)
+                face = _nose_motion(face, anchors)
             if obstruction is not None:
                 face = draw_foreground(face, obstruction)
             result = _composite(frame_bgr, face, matrix, mask)

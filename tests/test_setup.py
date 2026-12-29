@@ -1,6 +1,7 @@
 """Exercise first-use flows without capturing devices or downloading external files."""
 import os
 import sys
+from hashlib import sha256
 from unittest import TestCase
 from unittest.mock import patch
 import tempfile
@@ -142,6 +143,97 @@ class SetupTests(TestCase):
             self.assertEqual(d.result(), Setup.LOCAL_PREVIEW)
             self.assertEqual(download.call_count, 2)
             driver.assert_not_called()
+
+    def test_preview_error_survives_return_during_and_after_download(self):
+        d = self.make()
+        started, release = Event(), Event()
+
+        def offline(*_):
+            started.set()
+            release.wait(2)
+            raise OSError("网络已断开")
+
+        with (patch("studio.setup.models.prepare", side_effect=offline) as download,
+              patch("studio.setup.drivers.fetch") as installer,
+              patch.object(d.sound, "activate") as voice):
+            d.try_face.click()
+            try:
+                until(started.is_set)
+                d.check_on_return()
+                self.assertTrue(d.scan_pending)
+            finally:
+                release.set()
+            until(lambda: not d.job)
+            self.assertIn("网络已断开", d.note.text())
+            d.check_on_return()
+            until(lambda: not d.job)
+            self.assertEqual(d.outcome["face"], "error")
+            self.assertIn("网络已断开", d.note.text())
+            self.assertIn("重试", d.start.text())
+            self.assertEqual(d.selected(), {"face"})
+            download.assert_called_once()
+            download.side_effect = None
+            d.start.click()
+            until(lambda: not d.job)
+            self.assertEqual(d.result(), Setup.LOCAL_PREVIEW)
+            self.assertEqual(download.call_count, 2)
+            installer.assert_not_called()
+            voice.assert_not_called()
+
+    def test_return_verification_replaces_an_old_preview_error_without_retry(self):
+        d = self.make()
+        with patch("studio.setup.models.prepare", side_effect=OSError("离线")) as download:
+            d.try_face.click()
+            until(lambda: not d.job)
+            self.assertIn("离线", d.note.text())
+            with patch("studio.setup.models.verify", return_value=True):
+                d.check_on_return()
+                until(lambda: not d.job)
+            self.assertEqual(d.result(), Setup.LOCAL_PREVIEW)
+            self.assertEqual(d.outcome["face"], "cached")
+            download.assert_called_once()
+
+    def test_unavailable_voice_keeps_separate_first_time_face_preview(self):
+        sound = self.studio.sound
+        sound.ready = sound.activated = True
+        sound.samples = []
+        d = self.make()
+        self.assertEqual(d.mode.currentIndex(), BOTH)
+        self.assertEqual(d.start.text(), "去声音页选择音色")
+        self.assertTrue(d.try_face.isVisible())
+        self.assertTrue(d.terms.isVisible())
+        self.assertIn(TERMS, d.terms.text())
+        self.assertNotIn(VOICE_TERMS, d.terms.text())
+        with (patch("studio.setup.models.prepare") as download,
+              patch("studio.setup.drivers.fetch") as installer,
+              patch.object(sound, "action") as voice):
+            d.terms.hide()
+            d.try_face.click()
+            download.assert_not_called()
+            self.assertFalse(d.prefs.contains(TERMS_KEY))
+            d.try_face.click()
+            until(lambda: not d.job)
+            self.assertEqual(d.result(), Setup.LOCAL_PREVIEW)
+            self.assertTrue(d.prefs.value(TERMS_KEY, type=bool))
+            self.assertFalse(d.prefs.contains(VOICE_KEY))
+            self.assertEqual(self.studio.mode, BOTH)
+            download.assert_called_once()
+            installer.assert_not_called()
+            voice.assert_not_called()
+
+    def test_choosing_voice_does_not_consent_to_the_visible_face_terms(self):
+        sound = self.studio.sound
+        sound.ready = sound.activated = True
+        sound.samples = []
+        with patch("studio.setup.models.verify", return_value=True):
+            d = self.make()
+        self.assertTrue(d.try_face.isVisible() and d.terms.isVisible())
+        with patch.object(d, "run_tasks") as work:
+            d.start.click()
+            self.assertEqual(d.result(), Setup.CHOOSE_VOICE)
+            self.assertFalse(d.prefs.contains(TERMS_KEY))
+            self.assertFalse(d.prefs.contains(VOICE_KEY))
+            work.assert_not_called()
 
     def interrupted_preview(self):
         d = self.make()
@@ -771,6 +863,27 @@ class SetupTests(TestCase):
         missing = list(FILES.values())[-1][0]
         self.assertIn(f"{missing / 1e6:.0f} MB", d.states["face"].text())
         self.assertEqual(d.remaining_bytes, missing)
+
+    def test_full_part_still_needs_confirmation_but_no_network_or_driver(self):
+        payload = b"verified offline"
+        models = {"face.onnx": (len(payload), sha256(payload).hexdigest())}
+        folder = self.root / "runtime/models"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "face.part").write_bytes(payload)
+        with (patch("studio.setup.models.FILES", models),
+              patch("urllib.request.urlopen", side_effect=AssertionError("unexpected network"))):
+            d = self.make()
+            self.assertEqual(d.remaining_bytes, 0)
+            self.assertIn("待准备", d.states["face"].text())
+            self.assertFalse(d.ready("face"))
+            self.assertFalse((folder / "face.onnx").exists())
+            self.assertFalse(d.prefs.contains(TERMS_KEY))
+            with patch("studio.setup.drivers.fetch") as driver:
+                d.try_face.click()
+                until(lambda: not d.job)
+                driver.assert_not_called()
+            self.assertEqual(d.result(), Setup.LOCAL_PREVIEW)
+            self.assertEqual((folder / "face.onnx").read_bytes(), payload)
 
     def test_network_jobs_overlap_without_auto_opening_an_installer(self):
         d = self.make()

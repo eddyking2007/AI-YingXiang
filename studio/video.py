@@ -137,6 +137,18 @@ class _CaptureTiming(NamedTuple):
     resumed: float   # First distinct frame after the last interruption.
 
 
+class _VoiceHold(threading.Event):
+    """Remember a release even if the entire hold passed between two polls."""
+
+    released_at = -1.0
+
+    def clear(self):
+        if self.is_set():
+            # Publish the cutoff before the output thread can observe False.
+            self.released_at = time.monotonic()
+        super().clear()
+
+
 def _same_pixels(frame, previous):
     if frame.shape != previous.shape:
         return False
@@ -361,7 +373,7 @@ class VideoSession(QThread):
         self.sharing = threading.Event()
         # A linked session can open OBS on its waiting card while the voice
         # engine warms up. Local preview keeps running independently.
-        self.hold = threading.Event()
+        self.hold = _VoiceHold()
         self.cancel = threading.Event()
         self.last = None
         self.capture_size = None
@@ -396,8 +408,21 @@ class VideoSession(QThread):
             except Exception:
                 pass
 
+    def _write(self, device, frame):
+        """Return a deadline for deferring duplicate writes of a slow safety card."""
+        started = time.monotonic()
+        device.send(frame)
+        if frame is self.waiting:
+            done = time.monotonic()
+            if done - started >= _HOLD_PERIOD:
+                # Another blocked card would discard the very captures needed
+                # for recovery. Allow one in-flight job and two fresh frames.
+                return done + 3 * _RENDER_GAP
+        return 0.0
+
     def run(self):
         camera = device = renderer = None
+        route = (self.sharing.is_set(), self.hold.is_set(), self.hold.released_at)
         try:
             calibration = self.spec is None
             if not calibration:
@@ -420,7 +445,7 @@ class VideoSession(QThread):
             last_resume = last_processed = 0.0
             pending_since = None
             retry_until = 0.0
-            route, accept_after = None, 0.0
+            accept_after = defer_card_until = 0.0
             route_ready = True
             slow = False
             out, text = self.waiting, ""
@@ -430,7 +455,7 @@ class VideoSession(QThread):
                     try:
                         device = self._virtual(self.size)
                         self.last = self.waiting
-                        device.send(self.waiting)
+                        defer_card_until = self._write(device, self.waiting)
                         clock.sent(self.waiting, time.monotonic(), restart=True)
                         self.output.emit(True, "OBS Virtual Camera")
                     except Exception as e:
@@ -443,11 +468,15 @@ class VideoSession(QThread):
                     device = None
                     self.output.emit(False, "")
                 held = self.hold.is_set()
-                new_route = (device is not None, held)
-                if route is not None and new_route != route:
+                released = self.hold.released_at
+                new_route = (device is not None, held, released)
+                if new_route != route:
                     # Do not send completed or in-flight frames from e.g. local
                     # preview into a newly opened or newly unmuted destination.
-                    accept_after = time.monotonic()
+                    if route[0] == new_route[0] and not held:
+                        accept_after = max(accept_after, released)
+                    else:
+                        accept_after = time.monotonic()
                     route_ready = False
                     guard.switch_route(new_route)
                     # switch_route clears the hold deadline. Clear the displayed
@@ -551,7 +580,15 @@ class VideoSession(QThread):
                 clock.sent(out, now, restart=protect)
                 if device is not None and self.sharing.is_set():
                     try:
-                        device.send(self.waiting if not route_ready or held or self.hold.is_set() else out)
+                        muted = held or self.hold.is_set() or released != self.hold.released_at
+                        frame = self.waiting if not route_ready or muted else out
+                        # A duplicate must not interrupt a fresh confirmation
+                        # that started just before the retry deadline.
+                        if (not calibration and frame is self.waiting and defer_card_until
+                                and now < max(defer_card_until, guard.confirm_until)
+                                and gap < _CAMERA_GAP and now - last_result < _RENDER_GAP):
+                            continue
+                        defer_card_until = self._write(device, frame)
                     except Exception as e:
                         self._close_device(device)
                         device = None
