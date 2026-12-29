@@ -60,7 +60,7 @@ class OutputTimingTests(TestCase):
         self.now = 0.0
         self.sent, self.errors, self.statuses = [], [], []
         self.previews = []
-        camera = Mock()
+        self.camera = camera = Mock()
         camera.timing = video._CaptureTiming(0, 0, 0)
         camera.read.return_value = None
         engine, device = Mock(), Mock()
@@ -132,6 +132,39 @@ class OutputTimingTests(TestCase):
                 self.assertFalse(self.errors)
                 self.assertEqual(self.sent, [CARD] + ([109] if active else []) + [CARD, 114])
                 self.assertEqual(self.previews[-4:], [CARD, CARD, CARD, 114])
+
+    def test_reentry_cannot_flash_an_old_face_if_camera_stalls_during_publication(self):
+        for resume in (None, 0.62, 0.60):
+            with self.subTest(resume=resume):
+                def pause(text, _session):
+                    if text == "正在换脸" and self.now == 0.56:
+                        self.now = 0.65
+                        if resume is not None:
+                            restart = resume if resume - 0.16 >= video._CAMERA_GAP else 0.
+                            self.camera.timing = video._CaptureTiming(resume, resume, restart)
+
+                # Last distinct capture at 160 ms. During the 90 ms signal
+                # the camera either stops, resumes after 460 ms, or returns
+                # just in time (440 ms). Only the last case has no gap.
+                self.replay([
+                    (0.04, 0.03, [(0.03, 109)]),
+                    (0.08, 0.06, [(0.06, 2)]),
+                    (0.14, 0.10, [(0.10, 110)]),
+                    (0.24, 0.16, []), (0.34, None, []), (0.44, None, []),
+                    (0.54, None, []), (0.56, None, [(0.16, 111)]),
+                    (0.67, None, []),
+                    (0.72, 0.70, [(0.70, 112)]),
+                    (0.77, 0.75, [(0.75, 113)]),
+                ], on_status=pause)
+                self.assertFalse(self.errors)
+                for frames in (self.sent, self.previews):
+                    self.assertEqual(frames[-1], 113)
+                    self.assertNotIn(110, frames)
+                    if resume == 0.60:
+                        self.assertIn(111, frames)
+                    else:
+                        self.assertNotIn(111, frames)
+                        self.assertNotIn(112, frames)
 
     def test_miss_that_expires_before_publication_immediately_masks_preview(self):
         def pause(text, _session):

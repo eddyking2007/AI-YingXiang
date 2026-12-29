@@ -350,6 +350,74 @@ class SwapTests(unittest.TestCase):
             self.assertEqual(_reference_gain(_ARC + [8, 0], gains[-1]), 1)
             self.assertEqual(_reference_gain(profile), 1.25)
 
+    def test_fast_turn_uses_matching_view_without_a_jump_in_strength(self):
+        from studio.swap import _turn_direction
+
+        for dtype in (np.float16, np.float32):
+            base = np.eye(1, 512, dtype=dtype)
+            view = base.astype(np.float32) * .96 + np.roll(base, 1).astype(np.float32) * .28
+            for side in (-1, 1):
+                profile = np.float32([[58, 52], [70, 52], [64 + side * 16, 71], [61, 93], [72, 93]])
+                old = profile.copy()
+                old[:2, 0] = [51, 77]
+                prev = SimpleNamespace(rendered=old, gain=1.09, turn_lead=0.)
+                gain = _reference_gain(profile, prev.gain)
+                angle = _turn_direction(profile, prev, gain, {side: view})
+                self.assertAlmostEqual(angle, 1.42)
+                value = _reference_input(base, view, gain, direction=angle)
+                self.assertEqual(value.dtype, dtype)
+                np.testing.assert_allclose(value, view * gain, atol=.001)
+                self.assertAlmostEqual(float(np.linalg.norm(value.astype(np.float32))), gain, places=3)
+                self.assertLess(np.linalg.norm(value), np.linalg.norm(_reference_input(base, view, angle)))
+
+    def test_no_direction_lead_for_unverified_reversing_or_stationary_turns(self):
+        from studio.swap import _turn_direction
+
+        profile = np.float32([[58, 52], [70, 52], [80, 71], [61, 93], [72, 93]])
+        front = _ARC + [8, 0]
+        other = profile.copy()
+        other[2, 0] = 48
+        for prior, now, key, gain in [(profile, profile, -1, 1.2), (profile, front, 1, 1.0),
+                                      (other, profile, 1, 1.2), (front, profile, 1, 1.2),
+                                      (profile, profile, 1, 1.17), (profile, profile, 1, 1.14)]:
+            prev = SimpleNamespace(rendered=prior, gain=1.155, turn_lead=0.)
+            self.assertEqual(_turn_direction(now, prev, gain, {key: self.engine._latent}), gain)
+
+    def test_fast_turn_changes_only_photo_direction_and_never_carries_back_to_front(self):
+        base = np.eye(1, 512, dtype=np.float32)
+        view = .96 * base + .28 * np.roll(base, 1)
+        self.engine._profile_latent = self.engine._latent = base
+        self.engine._turn_views = {1: view}
+        self.engine._swapper.run.return_value = [np.full((1, 3, 128, 128), .62, np.float32)]
+        half = np.float32([[51, 52], [77, 52], [75, 71], [61, 93], [72, 93]])
+        side = np.float32([[58, 52], [70, 52], [80, 71], [61, 93], [72, 93]])
+        for points, expected in [(half, base), (side, view), (_ARC + [8, 0], base)]:
+            with patch.object(self.engine, "_live_alignment", return_value=(points, self.img, np.eye(2, 3))):
+                self.assertIsNotNone(self.engine.process(self.img))
+            actual = self.engine._swapper.run.call_args.args[1]["person"]
+            gain = self.engine._registration.gain
+            self.assertLess(gain, 1.2)
+            np.testing.assert_allclose(actual, expected * gain, atol=1e-6)
+        self.assertEqual(gain, 1.)
+
+    def test_settling_in_profile_does_not_drop_the_direction_for_one_frame(self):
+        from studio.swap import _turn_direction
+
+        side = np.float32([[58, 52], [70, 52], [80, 71], [61, 93], [72, 93]])
+        prev = SimpleNamespace(rendered=side, gain=1.254, turn_lead=.166)
+        views = {1: self.engine._latent, -1: self.engine._latent}
+        for gain in (1.254, 1.262, 1.286, 1.299):
+            self.assertAlmostEqual(_turn_direction(side, prev, gain, views), 1.42)
+        # A real reversal drops the lead even if both sides were verified.
+        reverse = side.copy()
+        reverse[2, 0] = 48
+        self.assertEqual(_turn_direction(reverse, prev, 1.286, views), 1.286)
+        returning = side.copy()
+        returning[2, 0] = 75
+        self.assertEqual(_turn_direction(returning, prev, 1.25, views), 1.25)
+        prev.turn_lead = 0.
+        self.assertEqual(_turn_direction(side, prev, 1.266, views), 1.266)
+
     def test_new_detection_does_not_inherit_the_previous_profile_strength(self):
         profile = np.float32([[58, 52], [70, 52], [80, 71], [61, 93], [72, 93]])
         aligned = profile, self.img, np.eye(2, 3)
@@ -660,6 +728,32 @@ class SwapTests(unittest.TestCase):
             self.engine.set_source(self.img)
         self.assertIsNone(self.engine._registration)
         self.assertIsNone(self.engine.process(self.img))
+
+    @patch("studio.swap.expression.profile_blink")
+    @patch("studio.swap.expression.retarget")
+    @patch("studio.swap.expression.measure", return_value=np.zeros((478, 2), np.float32))
+    def test_inference_delay_does_not_split_one_frames_tracking_state(self, measure, render, blink):
+        self.engine._mesh = Mock()
+        offset = (np.full((5, 2), 0.3, np.float32), 0.8)
+        render.side_effect = lambda face, *args, **kwargs: (face, offset)
+        blink.side_effect = lambda mesh, crop, face, *args, **kwargs: face
+        clock = Mock()
+        clock.monotonic.return_value = 1.
+
+        def infer(*args):
+            clock.monotonic.return_value += .020
+            return [np.full((1, 3, 128, 128), .62, np.float32)]
+
+        self.engine._swapper.run.side_effect = infer
+        with patch("studio.motion.time", clock), patch("studio.swap.time", clock):
+            self.assertIsNotNone(self.engine.process(self.img))
+            for delay, expected in ((.449, offset), (.451, None)):
+                self.engine._registration.lid_gaps = [.22]
+                clock.monotonic.return_value += delay
+                self.assertIsNotNone(self.engine.process(self.img))
+                self.assertIs(render.call_args.args[-1], expected)
+                self.assertEqual(blink.call_args.kwargs["history"], [.22] if expected else [])
+                self.assertEqual(self.engine._registration.stamp, clock.monotonic.return_value)
 
     def test_measurement_cannot_override_invalid_swap(self):
         self.engine._mesh = Mock()

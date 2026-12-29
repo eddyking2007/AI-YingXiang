@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from functools import lru_cache
 from pathlib import Path
@@ -209,14 +210,44 @@ def _steady_profile_gain(previous, crop, anchors, gain):
     return float(gain + weight * (prior - gain))
 
 
-def _reference_input(latent, profile, gain):
+def _turn_direction(anchors, previous, gain, views):
+    """Let a verified side follow a fast turn independently of feature strength."""
+    width = anchors[1, 0] - anchors[0, 0]
+    if width >= 26 or not views or gain >= 1.40:
+        return gain
+    shift = anchors[2, 0] - anchors[:2, 0].mean()
+    side = 1 if shift > 0 else -1
+    if side not in views or abs(shift) <= 8:
+        return gain
+    old = previous.rendered if previous.rendered is not None else previous.anchors
+    prior = side * (old[2, 0] - old[:2, 0].mean())
+    if prior <= 3:
+        return gain
+    # Only catch up when the strength ramp is limiting a real turn. Leave
+    # the stationary profile filter alone, even if its nose estimate jumps.
+    lag = _reference_gain(anchors, initial_view=True) - gain
+    if lag <= 0:
+        return gain
+    follow = _smoothstep((26 - width) / 10) * _smoothstep((abs(shift) - 8) / 5)
+    follow *= _smoothstep((prior - 3) / 5)
+    advance = lag * _smoothstep((gain - previous.gain - .03) / .015)
+    # On settling, the stationary filter can reduce the strength increment.
+    # Don't jump back to the front view for one frame. Never outrun the
+    # current side estimate or keep a lead after strength has caught up.
+    keep = min(lag, previous.turn_lead, previous.gain + previous.turn_lead - gain)
+    return float(gain + follow * max(advance, keep))
+
+
+def _reference_input(latent, profile, gain, *, direction=None):
     """Ease into a two-view photo descriptor on turns, keeping front views exact."""
-    if profile is None or gain <= 1.20:
+    direction = gain if direction is None else direction
+    if profile is None or direction <= 1.20:
         return latent * gain
-    weight = float(_smoothstep((gain - 1.20) / .20))
+    weight = float(_smoothstep((direction - 1.20) / .20))
+    strength = weight if gain == direction else float(_smoothstep((gain - 1.20) / .20))
     base = latent.astype(np.float32, copy=False)
     blended = _normalized(base + weight * (profile - base))
-    return (blended * (gain + .1 * weight)).astype(latent.dtype, copy=False)
+    return (blended * (gain + .1 * strength)).astype(latent.dtype, copy=False)
 
 
 def _align(frame: np.ndarray, points: np.ndarray, size: int):
@@ -1141,11 +1172,16 @@ class SwapEngine:
             return None
         try:
             points, crop, matrix = self._live_alignment(frame_bgr)
-            _check_frame_margin(frame_bgr.shape, points, matrix,
-                                previous is not None and previous.current(frame_bgr.shape))
+            # Inference can cross the history timeout. Use one observation
+            # time for pose, motion and expression, then stamp the new result
+            # only after a successful render.
+            observed = time.monotonic()
+            if previous is not None and not previous.current(frame_bgr.shape, now=observed):
+                previous = None
+            _check_frame_margin(frame_bgr.shape, points, matrix, previous is not None)
             refined = None
             if previous is not None:
-                refined = previous.refine(crop, points, matrix, frame_bgr.shape)
+                refined = previous.refine(crop, points, matrix, frame_bgr.shape, now=observed)
                 if refined is not None:
                     matrix = refined
                     crop = _sample(frame_bgr, matrix, 128)
@@ -1165,7 +1201,7 @@ class SwapEngine:
                     _LOG.warning("表情测量已停用，继续使用基础融合", exc_info=True)
                     self._mesh = live = None
             data = cv2.dnn.blobFromImage(model_input, 1 / 255, swapRB=True)
-            last_gain = previous.gain if previous and previous.current(frame_bgr.shape) else None
+            last_gain = previous.gain if previous is not None else None
             if last_gain is None and getattr(self, "_turn_views", None):
                 side = 1 if anchors[2, 0] > anchors[:2, 0].mean() else -1
                 gain = _reference_gain(anchors, initial_view=side in self._turn_views)
@@ -1173,10 +1209,13 @@ class SwapEngine:
                 gain = _reference_gain(anchors, last_gain)
                 if last_gain is not None and refined is not None and obstruction is None:
                     gain = _steady_profile_gain(previous, crop, anchors, gain)
+            direction = gain
+            if last_gain is not None and obstruction is None:
+                direction = _turn_direction(anchors, previous, gain, getattr(self, "_turn_views", None))
             inputs = {
                 self._image.name: data.astype(_input_type(self._image), copy=False),
                 self._identity.name: _reference_input(
-                    self._latent, self._turn_reference(anchors, gain), gain),
+                    self._latent, self._turn_reference(anchors, direction), gain, direction=direction),
             }
             workers = getattr(self, "_workers", None)
             eye = None
@@ -1222,7 +1261,7 @@ class SwapEngine:
                 try:
                     landmarks = generated.result()
                     face = remove_glints(face, landmarks, anchors)
-                    history = previous.residual if previous and previous.current(frame_bgr.shape) else None
+                    history = previous.residual if previous is not None else None
                     face, residual = expression.retarget(
                         face, live, landmarks, anchors, tone, history, photo=getattr(self, "_lip_tone", None)
                     )
@@ -1235,7 +1274,7 @@ class SwapEngine:
                 if getattr(self, "_mesh", None) is not None:
                     try:
                         if previous is not None:
-                            lid_gaps = previous.recent_gaps(anchors, frame_bgr.shape)
+                            lid_gaps = previous.recent_gaps(anchors, frame_bgr.shape, now=observed)
                         face = expression.profile_blink(self._mesh, crop, face, anchors, measured=eye,
                                                         history=lid_gaps)
                     except Exception:
@@ -1258,6 +1297,7 @@ class SwapEngine:
                 self._registration.rendered = anchors
                 self._registration.residual = residual
                 self._registration.gain = gain
+                self._registration.turn_lead = direction - gain
                 self._registration.lid_gaps = lid_gaps
         except ValueError as error:
             self.tracking_miss = isinstance(error, DetectionMiss)

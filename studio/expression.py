@@ -123,22 +123,28 @@ def profile_eye(net, crop, anchors):
     return index, weight, threshold, live
 
 
-def _check_closure(crop, live, anchor, index, gaps):
-    """Check a missed closure against the other half of the same mesh."""
+def _check_closure(crop, live, anchor, index, gaps, *, span=None):
+    """Cross-check ambiguous lid measurements on both halves of the same mesh."""
     a, points = live
-    if len(gaps) < 2 or not .105 < a < .19:
+    if not gaps or not .105 < a < .19:
         return a
+    # In a deep profile, one side of the symmetric probe can understate
+    # aperture. Only consider this when the last matching pose was open.
+    opening = 0.
+    if span is not None and span < 15 and a < .17:
+        opening = ease((15 - span) / 3) * ease((gaps[-1] - .15) / .04)
+        opening *= ease((a - .105) / .02)
     # Two preceding open frames and a falling lid. A narrow eye at rest
     # or a half-open eye after a blink must not be forced shut.
     low = min(gaps[-2:])
-    support = ease((low - .20) / .05) * ease((low - a - .04) / .06)
-    if not support:
+    support = ease((low - .20) / .05) * ease((low - a - .04) / .06) if len(gaps) >= 2 else 0.
+    if not (support or opening):
         return a
     axis = anchor[0] + (1 - 2 * index) * 17
     other = points.copy()
     other[:, 0] = (points[:, 0] - axis) * 1.10 + 63.5
     b = _lid_gap(other, 1 - index)
-    if b is None or not -.05 <= b < min(a, .12):
+    if b is None:
         return a
     ends = _ENDS[1 - index]
     other[ends] = points[ends[::-1]]
@@ -148,7 +154,18 @@ def _check_closure(crop, live, anchor, index, gaps):
     if width < 8:
         return a
     dist = np.linalg.norm(other[ends] - corners, axis=1).max()
-    support *= ease((.30 - dist / width) / .10) * ease((.12 - b) / .025)
+    match = ease((.30 - dist / width) / .10)
+    if b > a and opening and match:
+        # Require a current iris, two consistent corners and a second open
+        # reading. A subpixel change can move one strip above the iris.
+        opening *= match * ease((b - .14) / .03) * ease((.10 - (b - a)) / .04)
+        if not opening:
+            return a
+        iris = max(_profile_slit(crop, points, index), _profile_slit(crop, other, 1 - index))
+        return float(a + opening * ease((iris - .16) / .16) * max(0., min(.17, b, gaps[-1]) - a))
+    if not -.05 <= b < min(a, .12):
+        return a
+    support *= match * ease((.12 - b) / .025)
     support *= ease((.19 - a) / .03) * ease((a - .105) / .025)
     if not support:
         return a
@@ -184,7 +201,8 @@ def profile_blink(net, crop, face, anchors, *, measured=None, history=None):
             history.clear()
         return face
     index, weight, threshold, live = eye
-    a = _check_closure(crop, live, anchors[index], index, history or ())
+    a = _check_closure(crop, live, anchors[index], index, history or (),
+                       span=anchors[1, 0] - anchors[0, 0])
     support, partial = _partial_blink(history or (), a)
     if history is not None:
         history.append(a)

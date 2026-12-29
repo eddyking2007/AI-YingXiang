@@ -623,7 +623,7 @@ class Setup(QDialog):
                 self.note.setText("上次选择了仅预览。继续时只准备换脸模型，不下载音色或虚拟设备。")
                 self.start.setText("同意并继续换脸预览" if self.shown_terms else "继续准备换脸预览")
             elif self.face_preview_scope():
-                self.note.setText("只准备换脸模型。完成后自动返回主界面，选照片后点「开始预览」。")
+                self.note.setText("只准备换脸模型，完成后自动返回主界面。选择「选照片并预览」会开启相机，也可以只选照片。")
                 self.start.setText("同意并准备换脸预览" if self.shown_terms else "准备换脸预览")
             elif selected == {"face"} and self.outcome.get("face") == "cached":
                 self.note.setText("已找到本机换脸模型，只需确认使用条款，无需重新下载模型。")
@@ -642,7 +642,7 @@ class Setup(QDialog):
                 self.note.setText(text)
         elif self.face_preview_scope():
             self.start.setText("进入换脸预览")
-            self.note.setText("换脸模型已就绪。回到主界面后，选照片并点「开始预览」。")
+            self.note.setText("换脸模型已就绪。回到主界面，连接相机后可选照片并预览。画面仅在本机显示。")
         elif target := self.next_driver():
             self.actions[target].hide()  # Do not duplicate the primary action in its row.
             if self.outcome[target] == "installed":

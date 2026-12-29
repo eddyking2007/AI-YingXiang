@@ -212,6 +212,16 @@ def _mesh_output(index, aperture):
 
 
 class CornerTests(TestCase):
+    @staticmethod
+    def mesh(center=64, width=40):
+        points = np.zeros((478, 2), np.float32)
+        angle = np.arange(len(turns._FACE_OVAL)) * 2 * np.pi / len(turns._FACE_OVAL)
+        points[turns._FACE_OVAL, 0] = center + width * np.sin(angle)
+        points[turns._FACE_OVAL, 1] = 64 - 52 * np.cos(angle)
+        points[61], points[291] = (48, 93), (80, 93)
+        points[[13, 14]] = [64, 93]
+        return points
+
     def test_camera_grid_only_preserves_seam_and_follows_mirroring(self):
         src = np.full((128, 128, 3), 130, np.uint8)
         dst = src.copy()
@@ -219,8 +229,7 @@ class CornerTests(TestCase):
         src[93, 44:85] = 70
         dst[91:96, 44:48] = 90
         dst[93, 44:85] = 70
-        points = np.zeros((478, 2), np.float32)
-        points[61], points[291] = (48, 93), (80, 93)
+        points = self.mesh()
         anchors = np.float32([[47, 52], [79, 52], [70, 69], [50, 93], [76, 93]])
         with (patch.object(turns, "_alignment", return_value=(anchors, src, np.eye(2, 3))),
               patch.object(turns.expression, "measure", return_value=points) as measure):
@@ -229,10 +238,61 @@ class CornerTests(TestCase):
             points[[61, 291], 0] = [47, 79]
             self.assertEqual(turns.corner_shadows(None, None, src[:, ::-1], dst[:, ::-1]),
                              [[0, 0], [0, 40]])
-            points[14, 1] = 4
+            points[14, 1] += 4
             self.assertIsNone(turns.corner_shadows(None, None, src, dst))
-            points[14, 1], points[61, 0] = 0, 1
+            points[14, 1], points[61, 0], points[291, 0] = 93, 1, 126
             self.assertIsNone(turns.corner_shadows(None, None, src, dst))
+
+    def test_hidden_corner_is_missing_even_when_the_mesh_invents_a_cheek(self):
+        image = np.full((128, 128, 3), 120, np.uint8)
+        anchors = np.float32([[47, 52], [79, 52], [63, 69], [48, 93], [80, 93]])
+        with (patch.object(turns, "_alignment", return_value=(anchors, image, np.eye(2, 3))),
+              patch.object(turns.expression, "measure", return_value=self.mesh())):
+            for shift, side in ((10, 1), (-10, 0)):
+                anchors[2, 0] = 63 + shift
+                scores = np.asarray(turns.corner_shadows(None, None, image, image))
+                self.assertTrue(np.isnan(scores[:, side]).all())
+                np.testing.assert_array_equal(scores[:, 1-side], [0, 0])
+
+    def test_skin_samples_must_stay_inside_the_face_and_the_video(self):
+        image = np.full((128, 128, 3), 120, np.uint8)
+        anchors = np.float32([[47, 52], [79, 52], [63, 69], [48, 93], [80, 93]])
+        points = self.mesh(center=53)
+        # Right seam still inside the cheek, lower comparison strip on the wall.
+        oval = points[turns._FACE_OVAL]
+        self.assertGreater(turns.cv2.pointPolygonTest(oval, (84, 93), True), 1)
+        self.assertLess(turns.cv2.pointPolygonTest(oval, (84, 100), True), 0)
+        matrix = np.eye(2, 3)
+        with (patch.object(turns, "_alignment", return_value=(anchors, image, matrix)),
+              patch.object(turns.expression, "measure", return_value=points)):
+            scores = turns.corner_shadows(None, None, image, image)
+            np.testing.assert_equal(scores, [[0, np.nan], [0, np.nan]])
+            points[:] = self.mesh()
+            matrix[0, 2] = 46
+            scores = turns.corner_shadows(None, None, image, image)
+            np.testing.assert_equal(scores, [[np.nan, 0], [np.nan, 0]])
+            points[:] = 0
+            self.assertIsNone(turns.corner_shadows(None, None, image, image))
+
+    def test_missing_side_breaks_only_its_own_sequence(self):
+        def replay(*args, observe, returns, exposure_seed):
+            for _ in range(4):
+                observe(None, None)
+            return ["new"] * 4, {}, [0, 0]
+
+        readings = [[[1, 2], [2, 30]], [[1, np.nan], [6, np.nan]],
+                    [[1, 3], [7, 2]], [[1, 4], [8, 5]]]
+        with (patch.object(turns, "SwapEngine"), patch.object(turns, "verify", return_value=True),
+              patch.object(turns, "_portrait"), patch.object(turns, "replay", side_effect=replay),
+              patch.object(turns, "corner_shadows", side_effect=readings),
+              redirect_stdout(StringIO()) as stdout):
+            self.assertEqual(turns.main([__file__, "--measure-corners", "--start", "528", "--count", "4"]), 0)
+        report = stdout.getvalue()
+        self.assertIn("画面左嘴角可测 4/4", report)
+        self.assertIn("画面右嘴角可测 3/4", report)
+        self.assertIn("相邻 3 对画面左嘴角最大变化 4.00，第 528 → 529 帧", report)
+        self.assertIn("相邻 1 对画面右嘴角最大变化 2.00，第 530 → 531 帧", report)
+        self.assertNotIn("nan", report.lower())
 
     def test_reports_absolute_frame_and_skips_lost_or_held_samples(self):
         def replay(*args, observe, returns, exposure_seed):

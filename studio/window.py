@@ -26,7 +26,7 @@ from .updates import UpdateControl
 from .video import camera_devices, VideoSession
 from .inputs import CAMERA, MIC, InputChecks, request_access
 from .models import TERMS, TERMS_KEY
-from .setup import Setup, WIZARD_KEY, has_local_voice
+from .setup import Setup, WIZARD_KEY, has_local_voice, model_files
 from .modes import BOTH, FACE, VOICE, MODES, MODE_KEY, mode_index
 
 MAC = sys.platform == "darwin"
@@ -85,6 +85,7 @@ class Studio(QWidget):
         self.root = root
         self.prefs = prefs or QSettings("AIYingXiang", "Studio")
         self.preview_first = self.prefs.value("preview_first", False, type=bool)
+        self.preview_files = None
         self.discover = discover
         self.setObjectName("window")
         self.setWindowTitle("AI映像 · 微信通话助手")
@@ -210,6 +211,8 @@ class Studio(QWidget):
         self.details = button("详情", self.show_error, "link", 28)
         self.details.hide()
         self.play = button("开始预览", self.toggle_preview, "quiet", 44)
+        self.first_preview = button("选照片并预览（开启相机）", self.pick_and_preview, "primary", 44)
+        self.first_preview.setToolTip("选好照片后开启相机，仅在本机预览。不会开启麦克风或输出到微信。")
         self.send = button("开启虚拟摄像头", self.toggle_out, "primary", 44)
         self.send.setMinimumWidth(168)
         self.fix = button("检查设备", self.repair, "regular", 40)
@@ -218,7 +221,7 @@ class Studio(QWidget):
         self.halt.setEnabled(False)
         bottom = row()
         bottom.addWidget(self.message, 1)
-        for obj in [self.details, self.fix, self.halt, self.play, self.send]:
+        for obj in [self.details, self.fix, self.halt, self.play, self.first_preview, self.send]:
             bottom.addWidget(obj)
         page.addLayout(bottom)
         self.ticker = QTimer(self)
@@ -353,6 +356,18 @@ class Studio(QWidget):
         self.preview_first = enabled
         self.prefs.setValue("preview_first", enabled)
 
+    def first_preview_context(self):
+        # A saved preference alone must never turn a photo picker into a
+        # camera action. Only this wizard's verified files enable the shortcut.
+        if (not self.preview_files or not self.preview_first or self.video or self.using_card
+                or self.mode == VOICE or self.stack.currentIndex() != 0 or self.card_return
+                or self.resume_quality is not None or not self.setup_available()
+                or not self.prefs.value(TERMS_KEY, False, type=bool)
+                or self.preview_files != model_files(self.root)):
+            return None
+        return (self.camera_choice(), self.mode, self.engine.currentData(),
+                self.quality.currentData(), self.preview_files)
+
     def select_mode(self, index, user=True):
         self.modes.button(index).setChecked(True)
         if user:
@@ -389,7 +404,9 @@ class Studio(QWidget):
             option.setEnabled(not busy)
         self.halt.setVisible((self.shared or self.audio_active) and self.mode != VOICE)
         self.halt.setEnabled(busy)
-        self.play.setVisible(self.mode != VOICE and not self.waiting_voice and not self.shared)
+        shortcut = not self.photo and self.first_preview_context() is not None
+        self.first_preview.setVisible(shortcut)
+        self.play.setVisible(not shortcut and self.mode != VOICE and not self.waiting_voice and not self.shared)
         self.setup_btn.setEnabled(self.setup_available())
         self.quality.setEnabled(self.can_change_preview() if self.video else not self.waiting_voice)
         self.setup_btn.setToolTip("将先结束本机预览，再打开安装与检测。"
@@ -414,7 +431,7 @@ class Studio(QWidget):
         elif self.mode != VOICE and not audition and self.using_card:
             title = "输出测试卡"
         elif self.mode != VOICE and not audition and not self.photo:
-            title = "选择照片"
+            title = "仅选照片" if shortcut else "选择照片"
         elif self.mode != FACE and not self.sound.activated and not self.local_voice:
             title = "准备变声"
         elif self.mode != FACE and self.sound.select_sample() and not self.audio_active:
@@ -430,7 +447,7 @@ class Studio(QWidget):
         preview = (self.preview_first and self.photo and self.mode != VOICE and not self.using_card
                    and self.stack.currentIndex() == 0 and not active)
         restyle(self.play, "primary" if preview else "quiet")
-        restyle(self.send, "active" if active else "quiet" if preview else "primary")
+        restyle(self.send, "active" if active else "quiet" if preview or shortcut else "primary")
 
     def wechat_mic(self):
         if MAC and "vb-cable" in self.sound.sink.currentText().lower():
@@ -604,17 +621,38 @@ class Studio(QWidget):
             self.sound.activate()
         self.output_label()
 
+    def photo_file(self, title):
+        return QFileDialog.getOpenFileName(self, title, "", "照片 (*.jpg *.jpeg *.png *.webp *.bmp)")[0]
+
     def pick_photo(self):
-        file, _ = QFileDialog.getOpenFileName(
-            self, "选择单人正脸照", "", "照片 (*.jpg *.jpeg *.png *.webp *.bmp)"
-        )
+        file = self.photo_file("选择单人正脸照")
         if file:
             self.set_photo(file)
+
+    def preview_changed(self):
+        if not self.closing:
+            self.output_label()
+            self.hint("设置或设备已变化，未自动开启相机。请确认后再预览。")
+
+    def pick_and_preview(self):
+        context = self.first_preview_context()
+        if self.photo or context is None:
+            return self.preview_changed()
+        file = self.photo_file("选择单人正脸照后开启相机 · 仅本机预览")
+        if not file:
+            return
+        # File and permission dialogs can run a nested Qt event loop.
+        if self.photo or context != self.first_preview_context():
+            return self.preview_changed()
+        self.set_photo(file)
+        if self.photo == file:
+            self.begin(False, local_pick=(file, context))
 
     def remember_photo(self):
         self.prefs.setValue("last_photo", self.photo if self.remember.isChecked() else "")
 
     def clear_photo(self):
+        self.preview_files = None
         self.photo = ""
         self.forget.hide()
         self.pick.setIcon(QIcon())
@@ -761,7 +799,7 @@ class Studio(QWidget):
         self.prefs.setValue(TERMS_KEY, True)
         return True
 
-    def begin(self, share):
+    def begin(self, share, *, local_pick=None):
         choice = self.camera_choice()
         spec = choice[1]
         if spec is not None and not self.photo:
@@ -774,6 +812,8 @@ class Studio(QWidget):
                 return
             if not self.permitted(CAMERA):
                 return
+            if local_pick is not None and local_pick != (self.photo, self.first_preview_context()):
+                return self.preview_changed()
             spec = self.recheck_camera(choice)
             if spec is None:
                 self.hint("摄像头已变化，未开启画面。请确认「摄像头输入」后重试。")
@@ -1112,6 +1152,7 @@ class Studio(QWidget):
             return
         wizard = Setup(self)
         result = wizard.exec()
+        self.preview_files = wizard.verified_files if result == Setup.LOCAL_PREVIEW and not self.photo else None
         completed = result == QDialog.Accepted and not wizard.skipped
         if result == Setup.LOCAL_PREVIEW:
             self.prefer_preview(True)
@@ -1128,6 +1169,9 @@ class Studio(QWidget):
             if result == Setup.LOCAL_PREVIEW:
                 if self.using_card:
                     self.hint("换脸模型已就绪。请连接并选择实体摄像头，再选照片预览。")
+                elif not self.first_preview.isHidden():
+                    self.pick.setFocus(Qt.OtherFocusReason)
+                    self.hint("预览会开启相机，画面仅在本机显示。「仅选照片」和拖入照片都不会开启相机。")
                 else:
                     (self.play if self.photo else self.pick).setFocus(Qt.OtherFocusReason)
                     first = "点「开始预览」。" if self.photo else "选照片，再点「开始预览」。"

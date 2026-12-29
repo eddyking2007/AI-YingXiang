@@ -177,19 +177,21 @@ class Registration:
     lid_gaps: list[float] = field(default_factory=list)
     rendered: np.ndarray | None = None
     rigid: float = 0.
+    turn_lead: float = 0.
 
     @classmethod
     def remember(cls, crop, points, matrix, shape):
         anchors = points @ matrix[:, :2].T + matrix[:, 2]
         return cls(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), anchors, shape, time.monotonic())
 
-    def current(self, shape):
-        return shape == self.shape and time.monotonic() - self.stamp <= 0.45
+    def current(self, shape, *, now=None):
+        observed = time.monotonic() if now is None else now
+        return shape == self.shape and 0 <= observed - self.stamp <= 0.45
 
-    def recent_gaps(self, anchors, shape):
+    def recent_gaps(self, anchors, shape, *, now=None):
         # A landmark switch or a new pose can change apparent aperture even
         # with both eyes open. Do not apply the other view's blink.
-        if not self.lid_gaps or not self.current(shape):
+        if not self.lid_gaps or not self.current(shape, now=now):
             return []
         if np.max(np.linalg.norm(self.anchors - anchors, axis=1)) >= 3:
             return []
@@ -206,9 +208,9 @@ class Registration:
         t = np.clip((4 - distance) / 1.25, 0., 1.)
         return anchors + .75 * self.rigid * (t * t * (3 - 2 * t)) * delta
 
-    def refine(self, crop, points, matrix, shape):
+    def refine(self, crop, points, matrix, shape, *, now=None):
         self.rigid = 0.
-        if not self.current(shape):
+        if not self.current(shape, now=now):
             return None
         anchors = points @ matrix[:, :2].T + matrix[:, 2]
         change = np.max(np.linalg.norm(anchors - self.anchors, axis=1))

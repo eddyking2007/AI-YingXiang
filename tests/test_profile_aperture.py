@@ -180,3 +180,33 @@ class BlinkSequenceTests(TestCase):
                 self.assertEqual(expr._check_closure(crop, (.155, shifted), anchor, index, clean), .155)
                 shifted[other] = 0
                 self.assertEqual(expr._check_closure(crop, (.155, shifted), anchor, index, clean), .155)
+
+    def test_side_on_open_eye_needs_current_iris_matching_corners_and_recent_support(self):
+        for index in (0, 1):
+            anchor = np.float32([46 if index == 0 else 82, 52])
+            axis = anchor[0] + (1 - 2 * index) * 17
+            crop, points = eye(index, iris=72)
+            closed, _ = eye(index)
+            _, reflected = eye(1 - index)
+            other = np.unique(np.ravel(expr._CURVES[1 - index]))
+            points[other] = reflected[other]
+            points[other, 0] += 2 * axis - anchor[0] - (82 if index == 0 else 46)
+            points[other, 1] = 52 + .54 * (points[other, 1] - 52)
+
+            def check(image=crop, history=(.194,), span=10, gap=.126):
+                return expr._check_closure(image, (gap, points), anchor, index, history, span=span)
+
+            with self.subTest(index=index):
+                self.assertAlmostEqual(check(), .17)
+                with patch.object(expr, "_profile_slit", side_effect=[0., .35]):
+                    self.assertAlmostEqual(check(), .17)
+                self.assertEqual(check(closed), .126)
+                self.assertEqual(check(gap=.09), .09)
+                self.assertEqual(check(span=18), .126)
+                self.assertEqual(check(history=()), .126)
+                self.assertEqual(check(history=(.3, .12)), .126)
+                points[other, 0] += 7
+                self.assertEqual(check(), .126)
+                points[other, 0] -= 7
+                points[other, 1] = 52 + .5 * (points[other, 1] - 52)
+                self.assertEqual(check(), .126)

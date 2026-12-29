@@ -48,15 +48,17 @@ def _photo_eye_colour(crop, anchors):
 
 
 def _corner_depth(image, x, y):
-    # Average the two darkest rows to avoid snapping to one JPEG sample.
+    # A real, thin mouth seam can be darker than a generated wide shadow.
+    # Compare the width of the dark band as well as its centre. Let the
+    # central five rows slide slightly to tolerate a tilted mouth.
     scale = len(image) // 128
     center = ((float(x) + .5) * scale - .5, (float(y) + .5) * scale - .5)
-    strip = cv2.getRectSubPix(image, (5 * scale, 13 * scale), center)
+    strip = cv2.getRectSubPix(image, (5 * scale, 15 * scale), center)
     if scale != 1:
-        strip = cv2.resize(strip, (5, 13), interpolation=cv2.INTER_AREA)
+        strip = cv2.resize(strip, (5, 15), interpolation=cv2.INTER_AREA)
     line = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY).mean(axis=1, dtype=np.float32)
     cheek = .5 * (line[:3].mean() + line[-3:].mean())
-    return cheek, np.sort(line[4:9])[:2].mean()
+    return cheek, np.sort(line[4:11])[:5].mean()
 
 
 def _closed_wing(face, crop, anchors, live):
@@ -65,7 +67,7 @@ def _closed_wing(face, crop, anchors, live):
         return face
     yaw = anchors[2, 0] - anchors[:2, 0].mean()
     span = anchors[1, 0] - anchors[0, 0]
-    if not (abs(yaw) > 2 and span > 21):
+    if not (2 < abs(yaw) < 16 and span > 24):
         return face
     side = 1 if yaw > 0 else -1
     x, y = live[61 if side == 1 else 291]
@@ -75,17 +77,20 @@ def _closed_wing(face, crop, anchors, live):
         return face
     # Use the current camera image only for a local contrast bound. A crease
     # already present on the cheek must not trigger a correction.
-    cheek, seam = _corner_depth(crop, x - 2 * side, y)
-    skin, dip = _corner_depth(face, x - 2 * side, y)
-    excess = skin * min(1., seam / max(1., cheek)) - dip
-    if excess <= .5 or skin <= 55 or cheek <= 45:
+    cheek, shadow = _corner_depth(crop, x - 2.5 * side, y)
+    skin, dip = _corner_depth(face, x - 2.5 * side, y)
+    excess = skin * min(1., shadow / max(1., cheek)) - dip - 1.25
+    if excess <= 0 or skin <= 55 or cheek <= 45:
         return face
-    confidence = _smoothstep((abs(yaw) - 2) / 11) * _smoothstep((span - 21) / 5)
+    # expression.visibility stops measuring the mesh at span 24 or offset
+    # 16. Fade before either boundary instead of dropping a full correction.
+    confidence = _smoothstep((abs(yaw) - 2) / 4.5)
+    confidence *= min(_smoothstep(span - 24), (16 - abs(yaw)) / 4)
     confidence *= _smoothstep((offset + 2.75) / 3.4) * _smoothstep((6 - offset) / 2)
-    confidence *= _smoothstep((2 - gap) / 1.15) * _smoothstep((gap + 1.4) / .8)
-    confidence *= _smoothstep((excess - .5) / 5) * _smoothstep((skin - 55) / 38)
-    confidence *= _smoothstep((dip / skin - .34) / .22) * _smoothstep((cheek - 45) / 30)
-    if confidence * min(16., excess * .90) < .4:
+    confidence *= _smoothstep((2 - gap) / .55) * _smoothstep((gap + 1.4) / .8)
+    confidence *= _smoothstep((skin - 55) / 38) * _smoothstep((cheek - 45) / 30)
+    confidence *= _smoothstep((dip / skin - .42) / .23)
+    if confidence * min(16., excess) < .5:
         return face
     scale = len(face) // 128
     cx, cy = round(float(x)), round(float(y))
@@ -95,19 +100,19 @@ def _closed_wing(face, crop, anchors, live):
     v = (np.arange(patch.shape[0], dtype=np.float32)[:, None] + .5) / scale + (cy - y) - 6.5
     gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
     red = cv2.subtract(patch[:, :, 2], patch[:, :, 1], dtype=cv2.CV_32F)
-    edge = _smoothstep((u + 7) / 3.5) * _smoothstep((1.5 - u) / 2.4)
-    edge = edge * _smoothstep((4.7 - abs(v)) / 3) * _smoothstep((gray / skin - .32) / .25)
-    edge *= _smoothstep((red - 8) / 12) * _smoothstep((47 - red) / 11)
-    # Preserve the narrow dark seam. Most of the visible defect is excess
-    # thickness above and below the natural corner, not the line itself.
-    low = cv2.erode(gray, np.ones((6 * scale + 1, 1), np.uint8))
-    edge *= .15 + .85 * _smoothstep((gray - low) / 9)
-    amount = np.minimum(np.clip((skin - gray - 8) * .52, 0, 16), .90 * excess)
-    lift = edge * confidence * amount
+    edge = _smoothstep((u + 7) / 3) * _smoothstep((1.35 - u) / 2.35)
+    edge = edge * _smoothstep((5 - abs(v)) / 2.6) * _smoothstep((gray / skin - .38) / .25)
+    edge *= _smoothstep((red - 11) / 10) * _smoothstep((48 - red) / 12)
+    # Protect narrow lines against their vertical neighbourhood. A broad
+    # flat shadow has no such edge. The blurred pixels never enter output.
+    local = cv2.blur(gray, (1, 4 * scale + 1))
+    edge *= 1 - .84 * _smoothstep((local - gray - 7) / 12)
+    amount = np.minimum(np.clip((skin - gray - 2) * .65, 0, 16), excess)
+    lift = confidence * edge * amount
     if lift.max() < .5:
         return face
     out = face.copy()
-    out[box] = cv2.add(patch, cv2.merge((lift, lift * .93, lift * 1.16)), dtype=cv2.CV_8U)
+    out[box] = cv2.add(patch, cv2.merge((lift, lift, lift)), dtype=cv2.CV_8U)
     return out
 
 

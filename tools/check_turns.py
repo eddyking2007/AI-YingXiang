@@ -207,8 +207,17 @@ def _corner_shade(strip):
     return float((gray[1:4].mean() + gray[-4:-1].mean()) / 2 - shade)
 
 
+# Face Mesh oval, in contour order. The mouth mesh can still supply the
+# hidden endpoint after the head has turned past the far cheek.
+_FACE_OVAL = np.int32([
+    10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288,
+    397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136,
+    172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109,
+])
+
+
 def corner_shadows(engine, mesh, original, output):
-    """Use the same two camera-defined strips on both images, even on bad outputs."""
+    """Return input/output pairs in screen order. A missing side gets NaN."""
     aligned = _alignment(engine, original)
     if aligned is None:
         return None
@@ -216,21 +225,33 @@ def corner_shadows(engine, mesh, original, output):
     if not expression.visibility(anchors):
         return None
     points = expression.measure(mesh, crop)
-    if (points is None or not np.isfinite(points).all()
+    if (points is None or points.shape != (478, 2) or not np.isfinite(points).all()
             or not -1.4 < points[14, 1] - points[13, 1] < 2
             or points[291, 0] - points[61, 0] < 10):
         return None
+    oval = points[_FACE_OVAL].astype(np.float32)
+    shift = anchors[2, 0] - anchors[:2, 0].mean()
+    span = anchors[1, 0] - anchors[0, 0]
     v, u = np.indices((17, 4), dtype=np.float32)
-    values = [[], []]
-    for corner, sign in ((61, -1), (291, 1)):
+    values = [[np.nan, np.nan], [np.nan, np.nan]]
+    for k, (corner, sign) in enumerate(((61, -1), (291, 1))):
+        # Do not rate a strongly foreshortened far corner even if the mesh
+        # projects it inside the silhouette. Decide using only input data.
+        if sign * shift > .25 * span:
+            continue
         xy = points[corner] + np.stack(((u + 1) * sign, v - 8), axis=2)
+        # Include the skin samples above and below the seam. Keep a pixel
+        # of clearance so that interpolation does not pick up hair or wall.
+        if any(cv2.pointPolygonTest(oval, (float(x), float(y)), True) < 1
+               for x, y in xy[1:-1].reshape(-1, 2)):
+            continue
         grid = cv2.transform(xy.astype(np.float32), cv2.invertAffineTransform(matrix))
         if (not np.isfinite(grid).all() or (grid < 0).any()
                 or (grid >= np.array(original.shape[1::-1]) - 1).any()):
-            return None
+            continue
         for row, image in zip(values, (original, output)):
-            row.append(_corner_shade(cv2.remap(image, grid, None, cv2.INTER_LINEAR)))
-    return values
+            row[k] = _corner_shade(cv2.remap(image, grid, None, cv2.INTER_LINEAR))
+    return values if np.isfinite(values[0]).any() else None
 
 
 def lip_contrast_changes(paired):
@@ -489,7 +510,7 @@ def main(argv=None):
     metrics.add_argument("--measure-chin", action="store_true",
                          help="compare shadow and highlight contrast below the lower lip")
     metrics.add_argument("--measure-corners", action="store_true",
-                         help="compare shading outside each closed mouth corner without counting the seam")
+                         help="compare each visible closed-mouth corner separately, excluding the seam")
     metrics.add_argument("--measure-profile-eye", action="store_true",
                          help="measure the visible eye on profiles and report zero-based clip frame numbers")
     metrics.add_argument("--return-at", type=int, action="append", default=[],
@@ -601,15 +622,18 @@ def main(argv=None):
                   f"间隔 {delay} 帧，恢复后新画面 {run.count('new')}/{len(run) - delay}")
         return 0 if success else 1
     if args.measure_chin or args.measure_corners:
-        region = "唇下区域" if args.measure_chin else "闭嘴嘴角"
+        region = "唇下区域" if args.measure_chin else "闭嘴嘴角（至少一侧）"
         labels = ("暗带", "亮边") if args.measure_chin else ("画面左嘴角", "画面右嘴角")
         frames = (i for i, state in enumerate(states, args.start) if state == "new")
         paired = [(i, v) for i, v in zip(frames, measurements) if v is not None]
         print(f"可测{region} {len(paired)}/{args.count} 帧，仅作明暗对照")
-        if not paired:
-            return 1
         for k, label in enumerate(labels):
-            scores = [(i, (a[k], b[k])) for i, (a, b) in paired]
+            scores = [(i, (a[k], b[k])) for i, (a, b) in paired
+                      if np.isfinite(a[k]) and np.isfinite(b[k])]
+            if args.measure_corners:
+                print(f"{label}可测 {len(scores)}/{args.count} 帧，遮挡或定位不可靠的样本不计入")
+            if not scores:
+                continue
             peak, (_, level) = max(scores, key=lambda item: item[1][1])
             medians = np.median([v for _, v in scores], axis=0).round(2)
             print(f"{label}对比度中位数，原片、输出 {medians}，输出最高 {level:.2f}，第 {peak} 帧")
@@ -623,7 +647,9 @@ def main(argv=None):
                 j, change = max(changes, key=lambda pair: pair[1])
                 print(f"扣除原片变化后，相邻 {len(changes)} 对{label}最大变化 {change:.2f}，"
                       f"第 {j-1} → {j} 帧")
-        return 0
+            elif args.measure_corners:
+                print(f"{label}无连续可测帧，未计算变化")
+        return 0 if paired else 1
     if contrast:
         part = "鼻尖" if args.measure_profile_colour else "下唇"
         unit = "红绿通道差" if args.measure_profile_colour else "亮度差"

@@ -2,7 +2,7 @@
 from contextlib import contextmanager
 from pathlib import Path
 from queue import Empty, Queue
-from threading import Event
+from threading import Event, get_ident
 import time
 from unittest import TestCase
 from unittest.mock import patch
@@ -360,6 +360,39 @@ class VideoRecoveryTests(TestCase):
             close.assert_called_once()
         self.assertEqual(self.sent[self.sent.index(110):], [110, CARD])
         self.assertIsNone(self.video.last)
+
+    def test_stop_releases_camera_on_reader_thread_before_blocked_send_returns(self):
+        entered, resume = Event(), Event()
+        reads, releases = [], []
+        read, release = self.cam.read, self.cam.release
+
+        def capture():
+            reads.append(get_ident())
+            if len(reads) > 1:
+                entered.set()
+                resume.wait(3)
+            return read()
+
+        def close():
+            releases.append(get_ident())
+            release()
+
+        self.cam.read, self.cam.release = capture, close
+        with self.blocked_writer():
+            try:
+                self.assertTrue(entered.wait(1))
+                self.video.stop()
+                self.assertFalse(self.cam.released)  # A driver read is in flight.
+                self.cam.feed.put(11)
+            finally:
+                resume.set()
+            wait_for(lambda: self.cam.released, timeout=0.8)
+            self.assertTrue(self.video.isRunning())
+            self.assertFalse(self.closed)
+        self.assertTrue(self.video.wait(1500))
+        self.assertEqual(releases, [reads[0]])
+        self.assertEqual(self.engine.inputs, [10])
+        self.assertTrue(self.video.preview_released)
 
     def test_slow_device_open_does_not_replay_a_startup_frame(self):
         with self.blocked_writer(CARD):

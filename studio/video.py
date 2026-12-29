@@ -206,10 +206,12 @@ def _same_pixels(frame, previous):
 class LatestCamera:
     """Capture constantly and replace the last unread image to prevent stale queues."""
 
-    def __init__(self, cap):
+    def __init__(self, cap, *, cancel=None):
         self.cap = cap
         self.released = False
-        self.stop = threading.Event()
+        # The output thread can be inside a blocking driver call. Observe
+        # cancellation directly, but release the camera on its reader thread.
+        self.stop = cancel if cancel is not None else threading.Event()
         self.changed = threading.Event()
         self.latest = None
         now = time.monotonic()
@@ -234,6 +236,8 @@ class LatestCamera:
                     continue
                 self._publish(frame, time.monotonic())
         finally:
+            if self.stop.is_set():
+                self.changed.set()
             self.cap.release()
             self.released = True
 
@@ -256,7 +260,7 @@ class LatestCamera:
         self.changed.wait()
         with self._lock:
             self.changed.clear()
-            return self.latest
+            return None if self.stop.is_set() else self.latest
 
     def close(self):
         self.stop.set()
@@ -496,7 +500,7 @@ class VideoSession(QThread):
                 if self.cancel.is_set():
                     return
                 self.status.emit("正在连接摄像头…")
-                camera = LatestCamera(self._camera(self.spec))
+                camera = LatestCamera(self._camera(self.spec), cancel=self.cancel)
                 camera.thread.start()
                 renderer = _Renderer(camera, engine, self.size)
             guard = FrameGuard(self.waiting)
@@ -636,11 +640,17 @@ class VideoSession(QThread):
                     self.status.emit(text)
                     prev = text
                 publish_at = time.monotonic()
-                if not calibration and (publish_at >= last_poll + _HOLD_PERIOD or guard.expired(publish_at)):
-                    # A pause can straddle selection and signal delivery.
-                    # Recheck the route and expiry before publishing again.
-                    self._preview = (self.waiting, None)
-                    continue
+                if not calibration:
+                    # Signal delivery can straddle a camera gap even during
+                    # a short poll. Never publish the old result if input has
+                    # stopped or resumed since selection. Recheck next poll.
+                    timing = camera.timing
+                    stale = out is not self.waiting and (
+                        publish_at - timing.changed >= _CAMERA_GAP or timing.resumed > last_resume
+                    )
+                    if stale or publish_at >= last_poll + _HOLD_PERIOD or guard.expired(publish_at):
+                        self._preview = (self.waiting, None)
+                        continue
                 if text:
                     # Renew on output polls, not on inference completions.
                     # A slow renderer is fine, but a known miss must still
@@ -678,6 +688,7 @@ class VideoSession(QThread):
             if not self.cancel.is_set():
                 self.problem.emit(str(e))
         finally:
+            self.cancel.set()
             self._close_device(device)
             if renderer:
                 renderer.stop.set()
