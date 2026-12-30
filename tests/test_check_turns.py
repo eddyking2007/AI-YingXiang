@@ -10,6 +10,46 @@ import numpy as np
 from tools import check_turns as turns
 
 
+class ProfileGapTests(TestCase):
+    def test_only_positions_valid_in_both_views_are_compared(self):
+        anchors = np.float32([[55, 55], [72, 55], [78, 74], [63, 88], [82, 90]])
+        frame = np.zeros((128, 128, 3), np.uint8)
+        for direction in (1, -1):
+            anchors[2, 0] = 63 + 15 * direction
+            points = [None if n is None else (0, 0, 0, n)
+                      for n in (10, None, 1, 4, None, 8, 2, 3)]
+            with (patch.object(turns, "_alignment", return_value=(anchors, frame, np.eye(2, 3))),
+                  patch.object(turns.expression, "_side_lip", side_effect=points) as detect):
+                self.assertEqual(turns.profile_gap(None, None, frame, frame), (1.5, 3.5, 2))
+                self.assertEqual(detect.call_args.args[2:4], (82 if direction == 1 else 63, direction))
+
+    def test_unrelated_measurements_do_not_produce_zero_error(self):
+        anchors = np.float32([[55, 55], [72, 55], [78, 74], [63, 88], [82, 90]])
+        frame = np.zeros((128, 128, 3), np.uint8)
+        gap = (0, 0, 0, 2)
+        samples = [gap, None, None, gap, gap, (0, 0, 0, np.nan), None, None]
+        with (patch.object(turns, "_alignment", return_value=(anchors, frame, np.eye(2, 3))),
+              patch.object(turns.expression, "_side_lip", side_effect=samples)):
+            self.assertIsNone(turns.profile_gap(None, None, frame, frame))
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(turns._report_profile_gap(["new"], [None], 0), 1)
+        self.assertNotIn("误差均值", output.getvalue())
+
+    def test_gap_cli_reports_original_frame_number_despite_interruptions(self):
+        def replay(*args, observe, **kwargs):
+            for _ in range(3):
+                observe("original", "output")
+            return ["new", "hold", "cover", "new", "confirm", "new"], {}, [0, 0]
+
+        with (patch.object(turns, "SwapEngine"), patch.object(turns, "verify", return_value=True),
+              patch.object(turns, "_portrait"), patch.object(turns, "replay", side_effect=replay),
+              patch.object(turns, "profile_gap", side_effect=[(1, 1, 4), None, (4, 1, 1)]),
+              redirect_stdout(StringIO()) as output):
+            self.assertEqual(turns.main([__file__, "--measure-profile-gap", "--start", "30", "--count", "6"]), 0)
+        for text in ("可比 2/6", "新画面中不可比 1", "没有新画面 3", "均值 1.500", "第 35 帧", "共同位置 1/4"):
+            self.assertIn(text, output.getvalue())
+
+
 class InterruptionTests(TestCase):
     def test_longer_return_gap_after_first_recovery_includes_pending_frames(self):
         states = ["new"] * 41

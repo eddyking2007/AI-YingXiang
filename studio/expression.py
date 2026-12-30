@@ -836,7 +836,7 @@ def _side_lip(net, image, x, direction, offset):
     return corner, float(p[61, 1]), (top + bottom) * .5, bottom - top
 
 
-def profile_close(net, crop, face, anchors, *, history=None):
+def profile_close(net, crop, face, anchors, *, history=None, colour=None):
     """Match a spurious opening to a visibly closed profile."""
     span = anchors[1, 0] - anchors[0, 0]
     shift = anchors[2, 0] - anchors[:2, 0].mean()
@@ -880,13 +880,57 @@ def profile_close(net, crop, face, anchors, *, history=None):
         strength = min(strength, ceiling)
     if strength < .025:
         return face
-    result = _meet_lips(face, x, y, direction, live, rendered, strength)
+    result = _meet_lips(face, x, y, direction, live, rendered, strength, colour)
     if history is not None:
         history.sample = direction, live, rendered, strength
     return result
 
 
-def _meet_lips(face, x, y, direction, live, rendered, strength):
+def _profile_lip_colour(mix, light, cheek, u, v, weight, scale, colour):
+    """Limit a local blue cast using the selected photo, preserving luminance."""
+    blue, red = colour
+    warm = mix[..., 2] - mix[..., 1]
+    cool = mix[..., 0] - mix[..., 1]
+    # Insist on warm tissue in both the render and the reference. Exclude
+    # highlights, the background and isolated upsampling fringes.
+    region = ease((warm - 5) / 12) * ease((1.13 - light / cheek) / .24)
+    region *= ease((u + 17) / 5) * ease((6.5 - u) / 3.5) * ease((10 - abs(v)) / 4)
+    peak = cv2.max(cv2.max(mix[..., 0], mix[..., 1]), mix[..., 2])
+    region *= weight * ease((242 - peak) / 28) * ease((210 - light) / 28)
+    excess = cv2.blur(cool, (2 * scale + 1,) * 2)
+    # A naturally cool lipstick must not be neutralized.
+    remove = np.clip(cool - light * blue, 0, 15) * ease((excess + 4) / 8)
+    remove *= .75 * ease(-blue / .09) * region
+    add = np.clip(light * red * .69 - warm, 0, 16) * .30 * region
+    shift = .114 * remove - .299 * add
+    mix[..., 0] += shift - remove
+    mix[..., 1] += shift
+    mix[..., 2] += shift + add
+
+
+def _profile_contact(mix, light, cheek, u, v, line, weight, scale):
+    """Close a bright slit only where both adjacent surfaces are lip tissue."""
+    # The seam height is constant down a column. Sample two scanlines,
+    # not two more full patches. Never pull in the live person's lips.
+    columns = np.arange(mix.shape[1], dtype=np.float32)[None, :]
+    rows = (line[:1] + .5) * scale - .5
+
+    def sample(side):
+        return cv2.remap(mix, columns, rows + side * (1.95 * scale),
+                         cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+    upper, lower = sample(-1), sample(1)
+    red = np.minimum(upper[..., 2] - upper[..., 1], lower[..., 2] - lower[..., 1])
+    bright = np.maximum(cv2.cvtColor(upper, cv2.COLOR_BGR2GRAY),
+                        cv2.cvtColor(lower, cv2.COLOR_BGR2GRAY))
+    band = ease((u + 10) / 4) * ease((5 - u) / 3) * weight
+    band *= ease((red + 1) / 8) * ease((cheek * 1.16 - bright) / 22)
+    peak = ease((light - bright - 2) / 13) * ease((1.45 - abs(v)) / 1.25)
+    mix += (.5 * (upper + lower) - mix) * (.86 * peak * band)[..., None]
+    return .085 * band * np.exp(-1.35 * v**2)
+
+
+def _meet_lips(face, x, y, direction, live, rendered, strength, colour=None):
     """Resample two surfaces independently so the background is not pinched into a line."""
     _, end, seam, _ = live
     corner, start, centre, gap = rendered
@@ -909,8 +953,11 @@ def _meet_lips(face, x, y, direction, live, rendered, strength):
     reach = float(ease((17 - max(texture, stripes)) / 9))
     edge = ease((3.5 + 8 * reach - u) / (3.5 + 1.5 * reach))
     band = ease((u - corner + 4) / 9) * edge
-    target = centre + max(-2.7, min(2.7, seam - centre)) * .84
-    line = target + max(-2.8, min(2.8, end - seam)) * (1 - along)
+    target = centre + max(-2.7, min(2.7, seam - centre)) * .92
+    # Follow the live opening while keeping the shape of the generated
+    # corner. Straightening it completely can erase a characteristic smile.
+    slope = .35 * (end - seam) + .65 * (start - centre)
+    line = target + max(-2.8, min(2.8, slope)) * (1 - along)
     # Follow the slight upslope from the lower lip towards its tip.
     line += .38 * ease((u + 10) / 6) - .88 * ease((u + 4) / 7)
     v = yy + y0 - line
@@ -921,9 +968,14 @@ def _meet_lips(face, x, y, direction, live, rendered, strength):
     scale = ease((u + 10) / 10) * edge * ease((12 - abs(v)) / 7)
     scale *= direction * min(1., gap / 5)
 
+    # The tip needs more travel than the inner lip. Let each surface
+    # retain its thickness instead of squeezing both into the crease.
+    travel = gap * (.29 + .09 * ease((u + 1) / 5)) * along
+    move -= .022 * gap * v * ease((u + 11) / 9)
+
     def layer(side):
-        dx = strength * scale * (.54 + .25 * side)
-        dy = (move + gap * .38 * side * along) * radius * strength
+        dx = strength * scale * (.55 + .28 * side)
+        dy = (move + travel * side) * radius * strength
         return cv2.remap(patch, (xx + .5 + dx) * z - .5, (yy + .5 + dy) * z - .5,
                          cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
 
@@ -939,7 +991,7 @@ def _meet_lips(face, x, y, direction, live, rendered, strength):
     glint = cv2.cvtColor(mix - top, cv2.COLOR_BGR2GRAY)
     gain = ease((glint - 10) / 20) * ease((3 - abs(v)) / 2)
     gain *= ease((u - corner + 1) / 5) * ease((3.5 - u) / 3.5) * strength
-    mix += (top - mix) * (.68 * gain)[..., None]
+    mix += (top - mix) * (.87 * gain)[..., None]
     light = cv2.cvtColor(mix, cv2.COLOR_BGR2GRAY)
     area = ease((u + 16) / 6) * ease((3.5 - u) / 3.5) * ease((13 - abs(v - 1)) / 6)
     area *= strength * ease((1.17 - light / cheek) / .28) * ease((r - g - 6) / 9)
@@ -947,8 +999,13 @@ def _meet_lips(face, x, y, direction, live, rendered, strength):
     mix[..., 2] += .79 * tint
     mix[..., 1] -= .21 * tint
     mix[..., 0] -= .38 * tint
-    lift = np.clip(.90 * cheek - light, 0, 29) * .64 * area
-    shadow = np.exp(-1.02 * v**2) * area * ease((u - corner + 1) / 4) * .175
+    lift = np.clip(.90 * cheek - light, 0, 29) * .70 * area
+    shadow = np.exp(-1.02 * v**2) * area * ease((u - corner + 1) / 4) * .08
+    weight = edge * strength
+    if colour is not None:
+        _profile_lip_colour(mix, light, cheek, u, v, weight, z, colour)
+    contact = _profile_contact(mix, light, cheek, u, v, line - y0, weight, z)
+    shadow = np.maximum(shadow, contact)
     result = face.copy()
     adjusted = (mix + lift[..., None]) * (1 - shadow[..., None])
     result[box] = np.clip(adjusted + .5, 0, 255).astype(np.uint8)
@@ -979,8 +1036,9 @@ def _light_confidence(light):
                  * ease((dark - .35 * bright) / 25))
 
 
-def photo_tone(crop, points, anchors):
-    """Keep only two lip/skin ratios from the selected 128px reference."""
+def _photo_lips(crop, points, anchors):
+    if anchors is None or anchors.shape != (5, 2) or not np.isfinite(anchors).all():
+        return None
     if points is None or _geometry(points, anchors) is None or visibility(anchors) < .7:
         return None
     light = _mouth_light(crop, points)
@@ -997,9 +1055,36 @@ def photo_tone(crop, points, anchors):
         if grid.min() < 1 or grid.max() > 126:
             return None
         pixels = cv2.remap(crop, grid.astype(np.float32, copy=False), None, cv2.INTER_LINEAR)
-        value = float(np.median(cv2.cvtColor(pixels, cv2.COLOR_BGR2GRAY)) / light.mean())
-        values.append(min(.91, value))
-    return tuple(values)
+        values.append(pixels)
+    return light.mean(), values
+
+
+def photo_tone(crop, points, anchors):
+    """Keep only two lip/skin ratios from the selected 128px reference."""
+    samples = _photo_lips(crop, points, anchors)
+    if samples is None:
+        return None
+    light, lips = samples
+    return tuple(min(.91, float(np.median(cv2.cvtColor(pixels, cv2.COLOR_BGR2GRAY)) / light))
+                 for pixels in lips)
+
+
+def photo_lip_colour(crop, points, anchors):
+    """Cache colour differences relative to brightness, never image pixels."""
+    samples = _photo_lips(crop, points, anchors)
+    if samples is None:
+        return None
+    ratios = []
+    for pixels in samples[1]:
+        patch = pixels.astype(np.float32)
+        b, g, r = cv2.split(patch)
+        light = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+        if not 30 < np.median(light) < 222 or np.median(r - g) < 6:
+            return None
+        light = np.maximum(light, 20.)
+        ratios.append((np.median((b - g) / light), np.median((r - g) / light)))
+    blue, red = np.mean(ratios, axis=0)
+    return float(blue), min(.70, float(red))
 
 
 def _beard_samples(crop, points):

@@ -120,11 +120,30 @@ class ProfileCheck:
         # higher resolution. Never blend the rejected coordinates.
         return self._sample_pair(frame, primary, gate, workers, detail=True)[0]
 
-    def _sample_pair(self, frame, primary, gate, workers, *, detail):
+    def reject_multiple(self, frame, *, workers=None):
+        """Veto a distant second face without accepting any new location."""
+        h, w = frame.shape[:2]
+        ratio = min(1., 768 / max(h, w))
+        size = (max(1, round(w * ratio)), max(1, round(h * ratio)))
+        image = _reduce(frame, *size, workers)
+        # As in _sample_pair, each pass sets its own input size. This is
+        # the worker's auxiliary detector, never the live SCRFD graph.
+        self.detector.setInputSize(size)
+        _, rows = self.detector.detect(image)
+        if rows is not None and len(rows) > 1:
+            raise ValueError("检测到多张人脸，请保持单人入镜")
+
+    def _sample_pair(self, frame, primary, gate, workers, *, detail, midscale=False):
         h, w = frame.shape[:2]
         # Normalize the eye-to-mouth distance for the independent detector.
         # Keep the full camera field, including possible additional people.
-        resize = min(1.0, (36 if detail else 28) / gate[0], 448 / max(w, h))
+        # A full-width 448 px view can undersample a smaller profile.
+        # For the intermediate scale use only the extra field resolution
+        # needed to retain 32 samples. Never change the measured height.
+        if midscale:
+            resize = min(1.0, 32 / gate[0], 512 / max(w, h))
+        else:
+            resize = min(1.0, (36 if detail else 28) / gate[0], 448 / max(w, h))
         size = (round(w * resize), round(h * resize))
         if min(size) < 32:
             return None, None

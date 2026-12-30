@@ -1,10 +1,17 @@
 # SPDX-License-Identifier: AGPL-3.0-only
+from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import Mock
 
 import cv2
 import numpy as np
 
+from studio.expression import photo_lip_colour, profile_close
+from studio.motion import ProfileSeam
 from studio.profile_render import _photo_eye_colour, _photo_nose, _profile_eye_colour, _profile_tone
+from studio.swap import SwapEngine
+from tests import test_expression as frontal
+from tests.test_profile_close import mesh, scene
 
 
 class EyeColourTests(TestCase):
@@ -112,3 +119,146 @@ class ProfileColourTests(TestCase):
                 p[2, index] += step
                 outputs.append(_profile_tone(self.face, self.crop, p, 0.))
             self.assertLessEqual(cv2.norm(*outputs, cv2.NORM_INF), 1)
+
+
+class LipColourTests(TestCase):
+    """Compare the same closed-mouth warp with and without photo colour."""
+
+    def setUp(self):
+        self.points = frontal.LipLightTests.lips()
+        self.anchors = frontal.ANCHORS.copy()
+
+    @staticmethod
+    def photo(upper=(64, 80, 128), lower=(82, 96, 152)):
+        image = np.full((128, 128, 3), 180, np.uint8)
+        image[84:89, 52:77] = upper
+        image[95:101, 52:77] = lower
+        return image
+
+    @staticmethod
+    def render(anchors, live, face, colour, gap=.6, history=None):
+        net = Mock()
+        net.run.side_effect = mesh(gap), mesh(6.)
+        return profile_close(net, live, face, anchors, colour=colour, history=history)
+
+    @staticmethod
+    def purple(scale=1, mirror=False):
+        anchors, live, face = scene(mirror=mirror)
+        if mirror:
+            face = cv2.flip(face, 1)
+        face[85:89, 56:74] = face[95:100, 56:74] = (102, 90, 145)
+        face[85:88, 61:64] = (232, 222, 245)
+        # Stripes with a hue similar to each lip must remain outside the mask.
+        face[:, 74:] = (100, 90, 118)
+        face[::2, 74:] = (165, 166, 186)
+        if mirror:
+            face = cv2.flip(face, 1)
+        return anchors, live, cv2.resize(face, (128 * scale,) * 2, interpolation=cv2.INTER_NEAREST)
+
+    def test_reference_uses_both_lips_without_teeth_or_exposure_bias(self):
+        upper, lower = (64, 80, 128), (82, 96, 152)
+        def ratios(b, g, r):
+            y = .114*b + .587*g + .299*r
+            return np.array([b-g, r-g]) / y
+        expected = .5 * (ratios(*upper) + ratios(*lower))
+        for inner in (0, 255):
+            image = self.photo(upper, lower)
+            image[89:95, 52:77] = inner
+            for crop in (image, image // 2):
+                before = crop.copy()
+                actual = photo_lip_colour(crop, self.points, self.anchors)
+                np.testing.assert_allclose(actual, expected, atol=1e-6)
+                np.testing.assert_array_equal(crop, before)
+
+    def test_reject_missing_mesh_bad_landmarks_dark_neutral_or_clipped_lips(self):
+        image, points = self.photo(), self.points
+        for data, pose in ((None, self.anchors), (points[:-1], self.anchors), (points, self.anchors[:-1]),
+                           (points, None)):
+            self.assertIsNone(photo_lip_colour(image, data, pose))
+        for invalid in (np.inf, np.nan):
+            for index in (0, 2, 3):
+                pose = self.anchors.copy()
+                pose[index, 0] = invalid
+                self.assertIsNone(photo_lip_colour(image, points, pose))
+            data = points.copy()
+            data[13, 1] = invalid
+            self.assertIsNone(photo_lip_colour(image, data, self.anchors))
+        for value in ((9, 14, 25), (121, 121, 121), (225, 227, 248)):
+            self.assertIsNone(photo_lip_colour(self.photo(lower=value), points, self.anchors))
+        image[:, :48] = 16
+        self.assertIsNone(photo_lip_colour(image, points, self.anchors))
+
+    def test_failed_photo_switch_clears_previous_lip_colour(self):
+        engine = SwapEngine.__new__(SwapEngine)
+        engine._lip_colour = photo_lip_colour(self.photo(), self.points, self.anchors)
+        self.assertIsNotNone(engine._lip_colour)
+        engine._locate = Mock(side_effect=ValueError("invalid reference"))
+        with self.assertRaises(ValueError):
+            engine.set_source(self.photo())
+        self.assertIsNone(engine._lip_colour)
+
+    def test_local_reduction_retains_natural_cool_lipstick_and_light(self):
+        warm = photo_lip_colour(self.photo(), self.points, self.anchors)
+        cool = photo_lip_colour(self.photo((92, 80, 128), (112, 96, 152)), self.points, self.anchors)
+        self.assertLess(warm[0], 0)
+        self.assertGreater(cool[0], 0)
+        for z in (1, 4):
+            results = []
+            for mirror in (False, True):
+                with self.subTest(scale=z, mirror=mirror):
+                    a, live, face = self.purple(z, mirror)
+                    before = face.copy()
+                    base, fixed, natural = [self.render(a, live, face, c) for c in (None, warm, cool)]
+                    np.testing.assert_array_equal(face, before)
+                    if mirror:
+                        base, fixed, natural, face = [cv2.flip(f, 1) for f in (base, fixed, natural, face)]
+                    patch = np.s_[94*z:97*z, 64*z:69*z]
+                    def blue(f):
+                        b, g, _, _ = cv2.mean(f[patch])
+                        return b - g
+                    self.assertGreater(blue(base), 7)
+                    self.assertLess(blue(fixed), blue(base) - 4)
+                    self.assertAlmostEqual(blue(natural), blue(base), delta=1)
+                    lum, adjusted = [cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in (base, fixed)]
+                    self.assertLessEqual(cv2.norm(lum, adjusted, cv2.NORM_INF), 1)
+                    self.assertTrue((lum > 210).any())
+                    np.testing.assert_array_equal(fixed[lum > 210], base[lum > 210])
+                    np.testing.assert_array_equal(fixed[:, 74*z:], face[:, 74*z:])
+                    change = cv2.absdiff(base, fixed)
+                    change[81*z:104*z, 53*z:74*z] = 0
+                    self.assertFalse(change.any())
+                    results.append(fixed)
+            np.testing.assert_allclose(*results, atol=1)
+
+    def test_actual_speech_and_visible_teeth_override_colour(self):
+        warm = photo_lip_colour(self.photo(), self.points, self.anchors)
+        for mirror in (False, True):
+            a, live, face = self.purple(mirror=mirror)
+            np.testing.assert_array_equal(self.render(a, live, face, warm, gap=5.), face)
+            live[91:94, 60:68] = (229, 233, 234)
+            np.testing.assert_array_equal(self.render(a, live, face, warm), face)
+
+    def test_exposure_flash_protects_clipped_lips_then_recovers(self):
+        warm = photo_lip_colour(self.photo(), self.points, self.anchors)
+        a, live, face = self.purple()
+        normal = self.render(a, live, face, warm)
+        previous = None
+        for gain in (1., .1, .5, 2.15, 2.3, 1.):
+            with self.subTest(gain=gain):
+                x, y = [np.clip(f.astype(np.float32)*gain, 0, 255).astype(np.uint8) for f in (live, face)]
+                state = ProfileSeam(previous)
+                base = self.render(a, x, y, None, history=ProfileSeam(previous))
+                fixed = self.render(a, x, y, warm, history=state)
+                previous = SimpleNamespace(rigid=1., seam=state.sample)
+                lum, adjusted = [cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in (base, fixed)]
+                self.assertLessEqual(cv2.norm(lum, adjusted, cv2.NORM_INF), 1)
+                if gain > 2:
+                    clipped = (lum >= 220) & (base.max(axis=2) == 255)
+                    self.assertTrue(clipped.any())
+                    np.testing.assert_array_equal(fixed[clipped], base[clipped])
+                elif gain < .2:
+                    self.assertIsNone(state.sample)
+                    np.testing.assert_array_equal(fixed, base)
+                elif gain == 1:
+                    self.assertIsNotNone(state.sample)
+                    np.testing.assert_array_equal(fixed, normal)

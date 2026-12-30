@@ -1205,6 +1205,7 @@ class SwapEngine:
         self._latent = self._profile_latent = None
         self._turn_views = {}
         self._lip_tone = None
+        self._lip_colour = None
         self._corner_colour = None
         self._beard_limit = 0.
         self._chin_level = 0.
@@ -1352,6 +1353,7 @@ class SwapEngine:
         self._latent = self._profile_latent = None
         self._turn_views = {}
         self._lip_tone = None
+        self._lip_colour = None
         self._corner_colour = None
         self._beard_limit = 0.
         self._chin_level = 0.
@@ -1385,6 +1387,7 @@ class SwapEngine:
                 mesh = expression.measure(self._mesh, sample)
                 self.photo_advice = expression.photo_advice(mesh, anchors)
                 self._lip_tone = expression.photo_tone(sample, mesh, anchors)
+                self._lip_colour = expression.photo_lip_colour(sample, mesh, anchors)
                 self._irises = expression.photo_irises(sample, mesh)
                 self._beard_limit, self._chin_level = expression.photo_beard_limits(sample, mesh, anchors)
                 if self._beard_limit:
@@ -1396,7 +1399,7 @@ class SwapEngine:
     def reset_tracking(self):
         self._registration = None
 
-    def _live_alignment(self, frame, *, view=None):
+    def _live_alignment(self, frame, *, view=None, checks=None):
         if view is None:
             view = _apply_gain(frame, _cast_gain(frame))
         points, crop, matrix = self._locate_live(view)
@@ -1419,7 +1422,7 @@ class SwapEngine:
             if clipped(anchors[2]) or (clipped(anchors[0]) and clipped(anchors[1])):
                 if int(crop.max()) - int(crop.min()) > 60:
                     raise ObscuredFace("面部遮挡过多，请移开遮挡物")
-        elif (height * 448 >= 32 * max(frame.shape[:2])
+        elif (height * 512 >= 32 * max(frame.shape[:2])
               and np.linalg.norm(points[1] - points[0]) < .4 * height):
             # In a deep profile only one eye and lip corner are visible.
             # Check the original pixels even after colour-corrected detection.
@@ -1432,11 +1435,28 @@ class SwapEngine:
                 # Require local contrast outside the core so dark scenes
                 # and underexposed faces do not count as obstructions.
                 flat = (patch == patch[0, 0]).all()
-                if not flat and np.ptp(patch[1:-1, 1:-1], axis=(0, 1)).max() <= 3:
+                # Interpolation can push one edge of a solid block
+                # into the centre window. Count the same 7x7 area of
+                # exact matches only when the entire core is constant.
+                if not flat and ((patch[2:-2, 2:-2] == patch[4, 4]).all()
+                                 and np.count_nonzero((patch == patch[4, 4]).all(axis=2)) >= 49
+                                 or np.ptp(patch[1:-1, 1:-1], axis=(0, 1)).max() <= 3):
                     surround = cv2.getRectSubPix(crop, (21, 21), tuple(anchors[index]))
                     flat = cv2.meanStdDev(surround)[1].max() >= 16
                 if flat:
                     raise ObscuredFace("面部遮挡过多，请移开遮挡物")
+            # A small background face can be missed when the auxiliary
+            # views are scaled for the foreground profile. Check the
+            # full field, using this pass only to reject multiple faces.
+            profile = getattr(self, "_profile", None)
+            if profile is not None:
+                workers = getattr(self, "_workers", None)
+                if workers is None or checks is None:
+                    profile.reject_multiple(view, workers=workers)
+                else:
+                    # The auxiliary detector is idle during inference. Do
+                    # not recursively submit resize work to the same pool.
+                    checks.append(workers.submit(profile.reject_multiple, view))
         return points, crop, matrix
 
     def _locate_live(self, frame):
@@ -1552,8 +1572,14 @@ class SwapEngine:
         from .profile import _profile, agree
 
         h, w = frame.shape[:2]
+        # Keep 32 eye-to-mouth samples for each full-field profile check.
+        # If 448 px cannot deliver them, require a valid profile from at
+        # least one live pass and direct agreement at the denser scale.
+        dense = height * 448 < 32 * max(w, h)
+        if dense and fused is None and _profile(primary) is None:
+            return None
         if ((fused is None and _profile(secondary) is not None)
-                or height * 448 < 32 * max(w, h)
+                or height * 512 < 32 * max(w, h)
                 or np.minimum(primary, [w - 1, h - 1] - primary).min() < 1.5 * height):
             return None
 
@@ -1563,6 +1589,9 @@ class SwapEngine:
             eyes = p[:2].mean(0)
             axis = p[3:].mean(0) - eyes
             size = np.linalg.norm(axis)
+            if dense and (size * 512 < 32 * max(w, h)
+                          or np.minimum(p, [w - 1, h - 1] - p).min() < 1.5 * size):
+                return None
             down = axis / size
             across = np.array([down[1], -down[0]])
             eye, mouth, nose = (p[1] - p[0]) / size, (p[4] - p[3]) / size, (p[2] - eyes) / size
@@ -1577,12 +1606,10 @@ class SwapEngine:
         # original geometry was usable, require its agreement as well.
         # Only an invalid hint makes agree(hint, observation) undefined
         # by construction. In that case test the observations themselves.
-        def sample(detail, span=None):
-            # Detail normally places the eyes and lips 36 samples apart.
-            # Override only the sampling density, never the error limits.
-            gate = (height if span is None else height * 36 / span), visible
+        def sample(detail, midscale=False):
             result, pair = self._profile._sample_pair(
-                frame, secondary, gate, getattr(self, "_workers", None), detail=detail)
+                frame, secondary, (height, visible), getattr(self, "_workers", None),
+                detail=detail, midscale=midscale)
             if pair is None or (fused is not None and result is None):
                 return None
             first, second = pair
@@ -1590,14 +1617,14 @@ class SwapEngine:
                 return None
             return agree(first, second)
 
-        fine = sample(True)
+        fine = sample(True, midscale=dense)
         if fine is None:
             return None
         coarse = fused if fused is not None else sample(False)
         if coarse is None:
             return None
         confirmed = agree(coarse, fine)
-        if confirmed is None and fused is None:
+        if confirmed is None and fused is None and not dense:
             # Both eyes can shift together between pyramid scales on a
             # near-edge-on face. An isolated eye jump or unstable mouth
             # is not that case. Require one more full-field pair at the
@@ -1606,7 +1633,7 @@ class SwapEngine:
             if (np.linalg.norm(shift[0] - shift[1]) > .06
                     or np.linalg.norm(shift[2:], axis=1).max() > .12):
                 return None
-            middle = sample(True, 32)
+            middle = sample(True, midscale=True)
             if middle is None:
                 return None
             low, high = agree(coarse, middle), agree(middle, fine)
@@ -1618,6 +1645,11 @@ class SwapEngine:
                 return None
         if confirmed is None or np.linalg.norm(confirmed[1] - confirmed[0]) < 10:
             return None
+        if dense:
+            size = np.linalg.norm(confirmed[3:].mean(0) - confirmed[:2].mean(0))
+            if (size * 512 < 32 * max(w, h)
+                    or np.minimum(confirmed, [w - 1, h - 1] - confirmed).min() < 1.5 * size):
+                return None
         for p in (primary, secondary):
             error = np.linalg.norm(confirmed - p, axis=1)
             if error.max() > .16 * height or error[visible] > .12 * height:
@@ -1713,9 +1745,11 @@ class SwapEngine:
         if self._latent is None:
             self.status = "请先选择有效的单人照片"
             return None
+        checks = []
         try:
             balance = _cast_gain(frame_bgr)
-            points, crop, matrix = self._live_alignment(frame_bgr, view=_apply_gain(frame_bgr, balance))
+            points, crop, matrix = self._live_alignment(
+                frame_bgr, view=_apply_gain(frame_bgr, balance), checks=checks)
             # Inference can cross the history timeout. Use one observation
             # time for pose, motion and expression, then stamp the new result
             # only after a successful render.
@@ -1783,6 +1817,11 @@ class SwapEngine:
             zoom = _profile_zoom(anchors) if obstruction is None else None
             try:
                 face = self._predict_face(model_input, reference, crop, balance, zoom)
+                # A second face or detector failure must stop this frame
+                # before restoration, blending or saving tracking history.
+                for check in checks:
+                    check.result()
+                checks.clear()
             finally:
                 # Even a failed swap cannot leave a mesh call running into
                 # the next frame. Optional errors stay with profile_blink.
@@ -1875,7 +1914,9 @@ class SwapEngine:
                 face = _profile_cheek(face, crop, anchors)
                 if getattr(self, "_mesh", None) is not None:
                     try:
-                        face = expression.profile_close(self._mesh, crop, face, anchors, history=seam)
+                        face = expression.profile_close(
+                            self._mesh, crop, face, anchors, history=seam,
+                            colour=getattr(self, "_lip_colour", None))
                     except Exception:
                         _LOG.warning("侧脸唇线复核失败，保留本帧合成结果", exc_info=True)
                 if eye is not None and getattr(self, "_irises", None) and self._mesh is not None:
@@ -1901,11 +1942,16 @@ class SwapEngine:
                 self._registration.dim_position = dim.position
                 self._registration.seam = seam.sample
         except ValueError as error:
-            self.tracking_miss = isinstance(error, DetectionMiss)
+            self.tracking_miss = not checks and isinstance(error, DetectionMiss)
             self.status = _visibility_message(error, frame_bgr)
             return None
         except Exception as error:
             self.status = f"视频推理失败（{type(error).__name__}）"
             return None
+        finally:
+            # An early return must not let the next frame reset the same
+            # detector's input dimensions while it is still processing.
+            if checks:
+                wait(checks)
         self.status = "人脸已替换"
         return result

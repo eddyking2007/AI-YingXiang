@@ -174,6 +174,51 @@ def profile_eye(engine, mesh, original, output):
     return values
 
 
+def profile_gap(engine, mesh, original, output):
+    """Compare openings only at positions measurable in both images."""
+    aligned = _alignment(engine, original)
+    if aligned is None:
+        return None
+    anchors, crop, matrix = aligned
+    shift = anchors[2, 0] - anchors[:2, 0].mean()
+    span = anchors[1, 0] - anchors[0, 0]
+    if not (9 < span < 23 and abs(shift) > 11):
+        return None
+    direction = 1 if shift > 0 else -1
+    x, y = anchors[4 if direction > 0 else 3]
+    if not (40 < x < 90 and 81 < y < 103):
+        return None
+    rendered = _sample(output, matrix, 128)
+    pairs = []
+    for offset in (-1.4, -.5, 1., 3.):
+        a, b = (expression._side_lip(mesh, image, float(x), direction, offset)
+                for image in (crop, rendered))
+        if a is not None and b is not None and np.isfinite([a[3], b[3]]).all():
+            pairs.append((a[3], b[3]))
+    if not pairs:
+        return None
+    before, after = np.median(pairs, axis=0)
+    return float(before), float(after), len(pairs)
+
+
+def _report_profile_gap(states, measurements, start):
+    frames = (i for i, state in enumerate(states, start) if state == "new")
+    valid = [(i, v) for i, v in zip(frames, measurements, strict=True) if v is not None]
+    print(f"侧脸唇缝可比 {len(valid)}/{len(states)} 帧，"
+          f"新画面中不可比 {len(measurements) - len(valid)} 帧，"
+          f"没有新画面 {len(states) - len(measurements)} 帧")
+    if not valid:
+        return 1
+    errors = [abs(a - b) for _, (a, b, _) in valid]
+    peak = int(np.argmax(errors))
+    frame, (before, after, count) = valid[peak]
+    print(f"每帧仅用共同有效位置，只有一个位置 {sum(v[2] == 1 for _, v in valid)} 帧。"
+          f"128 × 128 对齐图中开合误差均值 {np.mean(errors):.3f} 像素，"
+          f"最大 {errors[peak]:.3f}，第 {frame} 帧，原片 {before:.3f}，"
+          f"成片 {after:.3f}，共同位置 {count}/4。")
+    return 0
+
+
 def _lip_band(patch):
     """Light below the darkest two adjacent rows, minus their mean."""
     gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
@@ -881,6 +926,8 @@ def main(argv=None):
                          help="compare mouth width and corner lift from each run's first three frames")
     metrics.add_argument("--measure-profile-lip", action="store_true",
                          help="measure lower-lip contrast on eligible input profiles")
+    metrics.add_argument("--measure-profile-gap", action="store_true",
+                         help="比较大侧脸上下唇间距，报告最大误差的帧号和可测位置数")
     metrics.add_argument("--measure-profile-colour", action="store_true",
                          help="compare nose and cheek red-green contrast on the input and output")
     metrics.add_argument("--measure-cheeks", action="store_true",
@@ -933,7 +980,8 @@ def main(argv=None):
     engine = SwapEngine(args.models, provider="CPU" if args.cpu else "auto", enhance=True)
     mesh = engine._mesh
     corners = args.measure_corners or args.measure_corner_cores or args.measure_corner_area
-    measuring = args.measure_expression or args.measure_smile or args.measure_profile_eye or args.measure_chin or corners
+    measuring = (args.measure_expression or args.measure_smile or args.measure_profile_eye
+                 or args.measure_profile_gap or args.measure_chin or corners)
     if measuring and mesh is None:
         parser.error("未加载表情检测模型，请先运行 python -m studio.mesh_model")
     if args.without_expression:
@@ -983,6 +1031,8 @@ def main(argv=None):
     measure = profile_eye if args.measure_profile_eye else apertures
     if args.measure_smile:
         measure = smile
+    elif args.measure_profile_gap:
+        measure = profile_gap
     elif args.measure_chin:
         measure = chin_edges
     elif args.measure_corners:
@@ -1044,6 +1094,8 @@ def main(argv=None):
         return 0 if success else 1
     if skin:
         return _report_cheeks(states, measurements, args.start, nose_wing=args.measure_nose_wing)
+    if args.measure_profile_gap:
+        return _report_profile_gap(states, measurements, args.start)
     if args.measure_chin or corners:
         region = "唇下区域" if args.measure_chin else "闭嘴嘴角（至少一侧）"
         labels = ("暗带", "亮边") if args.measure_chin else ("画面左嘴角", "画面右嘴角")
