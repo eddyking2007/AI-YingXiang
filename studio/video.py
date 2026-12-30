@@ -474,15 +474,13 @@ class VideoSession(QThread):
                 pass
 
     def _write(self, device, frame):
-        """Return a deadline for deferring duplicate writes of a slow safety card."""
+        """Return the completion time of a slow but successful safety card."""
         started = time.monotonic()
         device.send(frame)
         if frame is self.waiting:
             done = time.monotonic()
             if done >= started + _HOLD_PERIOD:
-                # Another blocked card would discard the very captures needed
-                # for recovery. Allow one in-flight job and two fresh frames.
-                return done + 3 * _RENDER_GAP
+                return done
         return 0.0
 
     def run(self):
@@ -510,7 +508,7 @@ class VideoSession(QThread):
             last_resume = last_processed = 0.0
             pending_since = None
             retry_until = 0.0
-            accept_after = defer_card_until = 0.0
+            accept_after = slow_card_at = 0.0
             route_ready = True
             slow = False
             out, text = self.waiting, ""
@@ -520,7 +518,7 @@ class VideoSession(QThread):
                     try:
                         device = self._virtual(self.size)
                         self._preview = (self.waiting, None)
-                        defer_card_until = self._write(device, self.waiting)
+                        slow_card_at = self._write(device, self.waiting)
                         clock.sent(self.waiting, time.monotonic(), restart=True)
                         self.output.emit(True, "OBS Virtual Camera")
                     except Exception as e:
@@ -671,14 +669,16 @@ class VideoSession(QThread):
                     try:
                         muted = held or self.hold.is_set() or released != self.hold.released_at
                         frame = self.waiting if not route_ready or muted else out
-                        # A camera repeating a frozen buffer is still reading.
-                        # Keep the slow-card backoff during a freeze or slow
-                        # render so a duplicate cannot block both fresh frames.
-                        if (not calibration and frame is self.waiting and defer_card_until
-                                and now < max(defer_card_until, guard.confirm_until)
-                                and now - timing.seen < _CAMERA_GAP):
-                            continue
-                        defer_card_until = self._write(device, frame)
+                        if not calibration and frame is self.waiting and slow_card_at:
+                            # Retry when reads first stop, but not if the cover
+                            # already succeeded during this outage. Otherwise
+                            # another blocking write can consume both returning
+                            # frames. Allow one in-flight job and two new ones.
+                            new_outage = slow_card_at < timing.seen + _CAMERA_GAP <= now
+                            retry_at = max(slow_card_at + 3 * _RENDER_GAP, guard.confirm_until)
+                            if not new_outage and now < retry_at:
+                                continue
+                        slow_card_at = self._write(device, frame)
                     except Exception as e:
                         self._close_device(device)
                         device = None

@@ -1203,7 +1203,7 @@ class SwapEngine:
             anchors = points @ matrix[:, :2].T + matrix[:, 2]
             if obstruction is None and previous is not None:
                 anchors = previous.render_anchors(anchors)
-            live = generated = residual = None
+            live = generated = residual = smile = None
             model_input = crop
             beard = 0.
             if (getattr(self, "_mesh", None) is not None and obstruction is None
@@ -1289,6 +1289,9 @@ class SwapEngine:
                     )
                     if beard and residual is not None:
                         expression.relieve_chin_line(face, landmarks, self._chin_level, beard)
+                    if residual is not None:
+                        smile = expression.smile_corners(
+                            face, live, landmarks, anchors, previous.smile if previous is not None else None)
                 except Exception:
                     _LOG.warning("表情校正已停用，继续使用基础融合", exc_info=True)
                     self._mesh = None
@@ -1320,6 +1323,7 @@ class SwapEngine:
                 self._registration = Registration.remember(crop, points, matrix, frame_bgr.shape)
                 self._registration.rendered = anchors
                 self._registration.residual = residual
+                self._registration.smile = smile
                 self._registration.gain = gain
                 self._registration.turn_lead = direction - gain
                 self._registration.lid_gaps = lid_gaps

@@ -456,7 +456,21 @@ def speech_input(crop, live, anchors, tone):
     geometry = _geometry(live, anchors) if live is not None else None
     if geometry is None:
         return crop
-    strength = _speech_strength(geometry[0][2], tone) * visibility(anchors) * _eye_support(live)
+    gap = geometry[0][2]
+    strength = _speech_strength(gap, tone)
+    # A softly lit, partly open mouth can collapse into a closed line in
+    # the generator as a grin relaxes. A moderately light upper AND lower
+    # band are usable if there is already a gap across the middle.
+    if .05 < gap < .24 and .52 < min(tone) and max(tone) < .88:
+        eyes = geometry[1][:2]
+        width = np.linalg.norm(live[291] - live[61]) / max(1., np.linalg.norm(eyes[1] - eyes[0]))
+        shift = abs(anchors[2, 0] - anchors[:2, 0].mean())
+        separation = (live[_BOTTOM[2], 1] - live[_TOP[2], 1]).min()
+        support = ease((gap - .05) / .065) * ease((.24 - gap) / .078)
+        support *= ease((min(tone) - .52) / .10) * ease((.88 - max(tone)) / .11)
+        support *= ease((separation - 1) / 1.6) * ease((7 - shift) / 3)
+        strength = max(strength, 1.40 * support * ease((1. - width) / .18))
+    strength = float(strength) * visibility(anchors) * _eye_support(live)
     if not strength:
         return crop
     center = (live[13] + live[14]) * 0.5
@@ -505,8 +519,14 @@ def _ratio(live, generated, mouth, weight, tone):
         medium = ease((live - 0.13) / 0.10) * ease((0.42 - live) / 0.14)
         medium *= ease((0.78 - min(tone)) / 0.21)
         ratio = min(4.2, ratio + need * (small * ratio + 0.19 * medium))
+        # A low-contrast opening can include dark lip tissue. Compressing
+        # it by the entire measured excess can hide the teeth again.
+        if ratio < 1 and .58 < min(tone) and max(tone) < .86:
+            soft = ease((min(tone) - .58) / .09) * ease((.86 - max(tone)) / .10)
+            soft *= ease((live - .07) / .045) * ease((.20 - live) / .05)
+            ratio += .42 * soft * (1 - ratio)
     else:
-        # Eye shape belongs to the reference. Only restore lost closure.
+        # A single gap can establish a blink, never a wide-eyed expression.
         gain = ease((0.33 - live) / 0.14) * ease((generated - live - 0.017) / 0.056)
         ratio = np.clip(1 + (live - generated - 0.053) * gain / generated, 0.008, 1)
     return float(1 + weight * (ratio - 1))
@@ -726,9 +746,10 @@ def _reshape(result, points, index, ratio, weight, tone, *, far_blink=False):
         patch[:] = _lip_light(patch, across / width, pos, upper, lower, scale, weight, tone)
     if abs(ratio - 1) < 0.005:
         return
-    # Piecewise inverse map. The upper eyelid does most of the moving.
+    # Piecewise inverse map. When blinking the upper lid does most of the
+    # moving. On a brow raise the lower lid may need to move down as well.
     # Displacement is zero at the corners and falls off into nearby skin.
-    center = upper + gap * (0.42 if mouth else 0.87)
+    center = upper + gap * (0.42 if mouth else .36 if ratio > 1 else .87)
     top_new = center + (upper - center) * ratio
     bottom_new = center + (lower - center) * ratio
     above = (upper - top_new) * ease(1 - (top_new - pos) / (width * (0.31 if mouth else 0.68)))
@@ -826,6 +847,126 @@ def _far_lid(ratio, index, live, generated, source, target, anchors):
     return float(ratio + confidence * min(0., desired - ratio))
 
 
+def _smile_shape(points):
+    """Mouth width, rise above the seam, and drop below the nose in eye spans."""
+    ends = points[[61, 291]]
+    eyes = points[_ENDS[:2]].mean(axis=1)
+    axis = eyes[1] - eyes[0]
+    span = np.linalg.norm(axis)
+    if not 29 < span < 42:
+        return None
+    down = np.array([-axis[1], axis[0]], np.float32) / span
+    seam = (points[_TOP[2]] + points[_BOTTOM[2]]).mean(axis=0) / 2
+    drops = (ends - points[1]) @ down / span
+    if abs(drops[0] - drops[1]) > .16:
+        return None
+    width = np.linalg.norm(ends[1] - ends[0])
+    rise = (seam - ends.mean(axis=0)) @ down
+    return float(width / span), float(rise / span), float(drops.max())
+
+
+def smile_corners(face, live, generated, anchors, previous):
+    """Recover lost movement of the generated lips without copying camera pixels."""
+    shift = abs(anchors[2, 0] - anchors[:2, 0].mean())
+    if shift >= 7:
+        return None
+    pose, rendered = _smile_shape(live), _smile_shape(generated)
+    if pose is None or rendered is None:
+        return None
+    width, rise, drop = pose
+    # A person's resting mouth can curve down even during a smile. For
+    # small closed smiles require both a pull and a lift on this track.
+    # Store three scalars only. Never carry them across a detection miss.
+    gap = max(np.linalg.norm(p[13] - p[14]) for p in (live, generated))
+    if gap > 4:
+        previous = None
+    elif (previous is None or width < previous[0]) and gap < 2.5:
+        previous = pose
+    subtle = 0.
+    if previous is not None:
+        # Once the mouth is clearly wider, rely on the two vertical cues.
+        # Blinking can move the fitted eye centres and hence the denominator
+        # of the relative width, even with completely stationary lips.
+        subtle = ease((width - previous[0] - .028) / .067)
+        subtle *= ease((rise - previous[1] - .009) / .028)
+        subtle *= ease((previous[2] - drop - .019) / .05)
+        subtle *= ease((4 - gap) / 2) * ease((width - .76) / .083)
+    # A wide grin can already be in progress when tracking starts.
+    broad = ease((width - .88) / .18) * ease((rise + .01) / .05) * ease((.71 - drop) / .11)
+    strength = max(subtle, broad) * ease((7 - shift) / 4)
+    if strength < .04:
+        return previous
+    lift = np.clip(.92 + 6 * (rise - rendered[1]), .55, 1.35)
+    pull = np.clip(.86 + 4 * (width - rendered[0]), .60, 1.25)
+    _pull_corners(face, generated, float(strength * lift), float(strength * pull))
+    return previous
+
+
+def _pull_corners(face, points, lift, pull):
+    left, right = points[[61, 291]]
+    if (not 33 < left[0] < right[0] < 95 or right[0] - left[0] < 20
+            or not 79 < min(left[1], right[1]) <= max(left[1], right[1]) < 106):
+        return
+    scale = len(face) // 128
+    x, y = _grid(40, 80, scale)
+    patch = face[72*scale:112*scale, 24*scale:104*scale]
+    # Use one continuous displacement field. Feather each corner into
+    # the cheek, leaving the centre of the seam and the nose pinned.
+    t = (x + 24 - left[0]) / (right[0] - left[0])
+    across = 2 * t - 1
+    depth = y + 72 - (left[1] + t * (right[1] - left[1]))
+    weight = ease((.79 - abs(abs(across) - 1)) / .68) * ease((11 - abs(depth)) / 9)
+    weight *= ease(np.minimum(x, 79 - x) / 6) * ease(np.minimum(y, 39 - y) / 5)
+    tx = (x - np.sign(across) * weight * pull + .5) * scale - .5
+    dy = weight * lift
+    opening = points[14, 1] - points[13, 1]
+    if opening > 4:
+        # Preserve aperture relative to the wider smile. Taper before
+        # reaching the nose or chin and leave a sealed seam untouched.
+        offset = y + 72 - .5 * (points[13, 1] + points[14, 1])
+        inside = ease((.93 - abs(across)) / .43) * ease((14 - abs(offset)) / 7)
+        inside *= ease(np.minimum(y, 39 - y) / 5)
+        widen = min(.085, 2.8 * pull / (right[0] - left[0]))
+        dy -= offset * inside * np.float32(widen * ease((opening - 4) / 4))
+    ty = (y + dy + .5) * scale - .5
+    patch[:] = cv2.remap(patch, tx, ty, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+
+
+def _wide_eyes(live, generated, source, target, anchors):
+    """Only expand real, visible eyelids during a bilateral brow raise."""
+    no_change = (1., 1.)
+    shift = abs(anchors[2, 0] - anchors[:2, 0].mean())
+    span = anchors[1, 0] - anchors[0, 0]
+    a, b = source[:2], target[:2]
+    if (shift >= 6 or span <= 30 or min(a) <= .31 or max(a) > .58
+            or min(b) <= .205 or min(a - b) <= .012):
+        return no_change
+    corners = live[_ENDS[:2]]
+    axes = corners[:, 1] - corners[:, 0]
+    width = np.linalg.norm(axes, axis=1)
+    other = np.linalg.norm(generated[_ENDS[:2, 1]] - generated[_ENDS[:2, 0]], axis=1)
+    iris = np.linalg.norm(live[[469, 474]] - live[[471, 476]], axis=1)
+    if (min(width) < 11 or min(other) < 11 or min(iris) < 4 or max(iris) > 10
+            or min(width) < .78 * max(width) or min(other) < .78 * max(other)):
+        return no_change
+    normal = np.column_stack((-axes[:, 1], axes[:, 0])) / width[:, None]
+    brows = live[[[63, 105, 66], [296, 334, 293]]].mean(axis=1)
+    rise = ((corners.mean(axis=1) - brows) * normal).sum(axis=1) / width
+    if min(rise) < .68 or max(rise) > 1.5:
+        return no_change
+    # Require a deficit in both actual height and the aspect ratio. Short
+    # eye corners under yaw alone must never enlarge an eye.
+    height = a * width
+    missing = np.minimum(height - b * other, (a - b) * other)
+    strength = ease((6 - shift) / 3) * ease((span - 30) / 4)
+    strength *= ease((rise.mean() - .90) / .12) * ease(((height / iris).mean() - .72) / .11)
+    strength *= ease((min(a) - .31) / .045) * ease((min(b) - .205) / .045)
+    strength *= ease((min(width) / max(width) - .78) / .12)
+    strength *= ease((min(missing) - .16) / .36)
+    extra = np.minimum(.95, missing) * ease((missing - .35) / .5)
+    return 1 + strength * np.minimum(.22, extra / (b * other))
+
+
 def retarget(face, live, generated, anchors, tone, previous=None, photo=None):
     weight = visibility(anchors)
     if not weight or live is None or generated is None:
@@ -839,6 +980,7 @@ def retarget(face, live, generated, anchors, tone, previous=None, photo=None):
     result = face.copy()
     closed = ease((.069 - max(source[0][2], target[0][2])) / .045)
     _light_lips(result, generated, photo, weight, closed)
+    widen = _wide_eyes(live, generated, source[0], target[0], anchors)
     for index, (a, b) in enumerate(zip(source[0], target[0])):
         ratio = _ratio(a, b, index == 2, weight, tone)
         if index == 2:
@@ -847,5 +989,7 @@ def retarget(face, live, generated, anchors, tone, previous=None, photo=None):
             blink = _far_lid(ratio, index, live, generated, source[0], target[0], anchors)
             if blink < .995:
                 _reshape(result, generated, index, blink, weight, tone, far_blink=blink < ratio)
+            elif widen[index] > 1.005:
+                _reshape(result, generated, index, float(1 + weight * (widen[index] - 1)), weight, tone)
     _closed_ends(result, generated, anchors, photo, closed * weight)
     return result, _stabilize(result, target[1] - source[1], weight, previous)

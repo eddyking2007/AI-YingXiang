@@ -80,6 +80,60 @@ def apertures(engine, mesh, original, output):
     return values
 
 
+def smile(engine, mesh, original, output):
+    """Measure each mouth on its own mesh, in the same input-defined view."""
+    aligned = _alignment(engine, original)
+    if aligned is None:
+        return None
+    anchors, crop, matrix = aligned
+    span = anchors[1, 0] - anchors[0, 0]
+    if span < 31 or abs(anchors[2, 0] - anchors[:2, 0].mean()) > .18 * span:
+        return None
+    values = []
+    for sample in (crop, _sample(output, matrix, 128)):
+        p = expression.measure(mesh, sample)
+        geometry = expression._geometry(p, anchors) if p is not None else None
+        if geometry is None:
+            return None
+        eyes = geometry[1][:2]
+        distance = np.linalg.norm(eyes[1] - eyes[0])
+        if distance < 24:
+            return None
+        left, right = p[[61, 291]]
+        width = np.linalg.norm(right - left)
+        dx, dy = (right - left) / width
+        center = p[[13, 14, 82, 87, 312, 317]].mean(axis=0)
+        # Down is positive. A seam below its corners means lifted corners.
+        lift = (center - (left + right) * .5) @ [-dy, dx]
+        values.append((width / distance, lift / width))
+    return values
+
+
+def smile_stats(states, observations):
+    """Compare motion, not resting shape. Never join two separate tracks."""
+    if states.count("new") != len(observations):
+        raise ValueError("测量条数和新画面数量不符")
+    it = iter(observations)
+    rows = (next(it) if state == "new" else None for state in states)
+    tracks = []
+    measured = 0
+    for valid, run in groupby(rows, lambda x: x is not None and np.isfinite(x).all()):
+        if valid:
+            segment = np.asarray(list(run), dtype=float)
+            measured += len(segment)
+            if len(segment) >= 3:
+                tracks.append(segment - np.median(segment[:3], axis=0))
+    stats = dict(measured=measured, segments=len(tracks), used=0, pairs=0)
+    if tracks:
+        values = np.concatenate(tracks)
+        errors = [row[:, 1] - row[:, 0] for row in tracks]
+        changes = np.abs(np.concatenate([np.diff(error, axis=0) for error in errors]))
+        stats.update(used=len(values), pairs=len(changes), low=values.min(axis=0),
+                     high=values.max(axis=0), mae=np.abs(np.concatenate(errors)).mean(axis=0),
+                     motion=changes.mean(axis=0), p90=np.percentile(changes, 90, axis=0))
+    return stats
+
+
 def profile_eye(engine, mesh, original, output):
     """Select the visible eye as in profile_blink, including clearly open eyes."""
     aligned = _alignment(engine, original)
@@ -582,6 +636,8 @@ def main(argv=None):
     parser.add_argument("--without-expression", action="store_true", help="render without expression correction")
     metrics = parser.add_mutually_exclusive_group()
     metrics.add_argument("--measure-expression", action="store_true", help="report paired eye/lip aperture errors")
+    metrics.add_argument("--measure-smile", action="store_true",
+                         help="compare mouth width and corner lift from each run's first three frames")
     metrics.add_argument("--measure-profile-lip", action="store_true",
                          help="measure lower-lip contrast on eligible input profiles")
     metrics.add_argument("--measure-profile-colour", action="store_true",
@@ -623,7 +679,7 @@ def main(argv=None):
     engine = SwapEngine(args.models, provider="CPU" if args.cpu else "auto", enhance=True)
     mesh = engine._mesh
     corners = args.measure_corners or args.measure_corner_cores
-    measuring = args.measure_expression or args.measure_profile_eye or args.measure_chin or corners
+    measuring = args.measure_expression or args.measure_smile or args.measure_profile_eye or args.measure_chin or corners
     if measuring and mesh is None:
         parser.error("未加载表情检测模型，请先运行 python -m studio.mesh_model")
     if args.without_expression:
@@ -666,7 +722,9 @@ def main(argv=None):
         return sweep_edges(engine, args.clip, args.start, args.mirror)
     measurements = []
     measure = profile_eye if args.measure_profile_eye else apertures
-    if args.measure_chin:
+    if args.measure_smile:
+        measure = smile
+    elif args.measure_chin:
         measure = chin_edges
     elif args.measure_corners:
         measure = corner_shadows
@@ -763,6 +821,20 @@ def main(argv=None):
                   f"最大变化 {peak:.2f}，原片第 {frame-1} → {frame} 帧")
         else:
             print(f"没有连续可测的{part}画面，无法判断{unit}稳定性")
+    if args.measure_smile:
+        stats = smile_stats(states, measurements)
+        print(f"近正面微笑可测 {stats['measured']}/{args.count} 帧，连续至少 3 帧的 {stats['segments']} 段"
+              f"共 {stats['used']} 帧，{stats['pairs']} 对相邻帧")
+        if not stats["used"]:
+            return 1
+        print("每段原片和输出各减去本段前 3 帧中位数，含基线帧。单位为百分点，正值表示变宽或上扬。")
+        for i, label in enumerate(("嘴宽/眼距", "嘴角上扬/嘴宽")):
+            a, b = stats["low"][:, i] * 100
+            c, d = stats["high"][:, i] * 100
+            print(f"{label}变化范围，原片 [{a:.2f}, {c:.2f}]，输出 [{b:.2f}, {d:.2f}]，"
+                  f"平均绝对误差 {100 * stats['mae'][i]:.2f}，扣除原片后的相邻变化绝对值"
+                  f"均值 {100 * stats['motion'][i]:.2f}，P90 {100 * stats['p90'][i]:.2f}")
+        return int(not args.without_expression and engine._mesh is None)
     if args.measure_expression:
         pairs = [v for v in measurements if v is not None]
         print("paired", len(pairs), "of", args.count)
