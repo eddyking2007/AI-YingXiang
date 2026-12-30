@@ -148,7 +148,9 @@ class _OutputClock:
             # it arrives. The renderer condition wakes us on any completion,
             # including a rejection, and the nominal tick never moves.
             expected = self.last_ready + self.interval
-            if abs(expected - self.tick) <= _FRAME_PERIOD / 3:
+            # A slightly overdue render can still use this slot. For one
+            # due later, leave 4 ms of slack before the 20 ms cutoff.
+            if -.5 * _FRAME_PERIOD <= expected - self.tick <= .4 * _FRAME_PERIOD:
                 target += _FRAME_PERIOD / 2
         # A delayed write may finish just before the next scheduled tick.
         # Space catch-up writes too. Protection bypasses this deadline.
@@ -158,14 +160,19 @@ class _OutputClock:
         if restart or now - self.tick >= _FRAME_PERIOD:
             self.tick = now
             self.last_ready = self.interval = None
-        # Estimate only from distinct live completions two to four ticks
-        # apart. Faster streams, protection, holds and pauses clear the hint.
+        # Learn from distinct live completions two to four ticks apart.
+        # Protection, holds and pauses clear the hint.
         if ready_at is None:
             self.last_ready = self.interval = None
         elif frame is not self.previous:
             if self.last_ready is not None:
                 gap = ready_at - self.last_ready
-                if 2 * _FRAME_PERIOD <= gap <= 4 * _FRAME_PERIOD:
+                # Allow half a tick of jitter around an established 80 ms
+                # cadence. A 77 ms render following a 93 ms one should not
+                # erase the prediction for the next slow frame.
+                near_two_ticks = self.interval is not None and self.interval <= 2.5 * _FRAME_PERIOD
+                minimum = (1.5 if near_two_ticks else 2) * _FRAME_PERIOD
+                if minimum <= gap <= 4 * _FRAME_PERIOD:
                     self.interval = gap if self.interval is None else .75 * self.interval + .25 * gap
                 else:
                     self.interval = None

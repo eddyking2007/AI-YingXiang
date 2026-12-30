@@ -211,9 +211,9 @@ def _steady_profile_gain(previous, crop, anchors, gain):
 
 
 def _turn_direction(anchors, previous, gain, views):
-    """Let a verified side follow a fast turn independently of feature strength."""
+    """Follow a fast turn in either direction without changing feature strength."""
     width = anchors[1, 0] - anchors[0, 0]
-    if width >= 26 or not views or gain >= 1.40:
+    if width >= 28 or not views or gain >= 1.40:
         return gain
     shift = anchors[2, 0] - anchors[:2, 0].mean()
     side = 1 if shift > 0 else -1
@@ -223,12 +223,24 @@ def _turn_direction(anchors, previous, gain, views):
     prior = side * (old[2, 0] - old[:2, 0].mean())
     if prior <= 3:
         return gain
+    # On the way back the far eye can reappear in one frame, before the
+    # nose has centred. Ease out of the verified view only while both
+    # measurements still indicate the same side. Never hold its strength.
+    old_width = old[1, 0] - old[0, 0]
+    last = previous.gain + previous.turn_lead
+    if width > 20 and last > 1.30 and gain < min(previous.gain, 1.33):
+        returning = _smoothstep((width - 20) / 3) * _smoothstep((width - old_width - 2) / 5)
+        returning *= _smoothstep((20 - old_width) / 4) * _smoothstep((28 - width) / 3)
+        returning *= _smoothstep((min(prior, abs(shift)) - 10) / 2.5)
+        returning *= _smoothstep((last - 1.30) / .06)
+        if returning:
+            return float(gain + returning * (1.33 - gain))
     # Only catch up when the strength ramp is limiting a real turn. Leave
     # the stationary profile filter alone, even if its nose estimate jumps.
     lag = _reference_gain(anchors, initial_view=True) - gain
     if lag <= 0:
         return gain
-    follow = _smoothstep((26 - width) / 10) * _smoothstep((abs(shift) - 8) / 5)
+    follow = _smoothstep((26 - width) / 8) * _smoothstep((abs(shift) - 8) / 5)
     follow *= _smoothstep((prior - 3) / 5)
     advance = lag * _smoothstep((gain - previous.gain - .03) / .015)
     # On settling, the stationary filter can reduce the strength increment.

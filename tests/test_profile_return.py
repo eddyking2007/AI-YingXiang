@@ -1,0 +1,110 @@
+"""Synthetic turns, detector-grid changes and profile lighting. No hardware."""
+
+from types import SimpleNamespace
+from unittest import TestCase
+
+import cv2
+import numpy as np
+
+from studio.motion import Registration, _aligned_exposure
+from studio.swap import _reference_gain, _reference_input, _turn_direction
+
+
+def pose(width, offset):
+    return np.float32([[64 - width / 2, 52], [64 + width / 2, 52], [64 + offset, 70],
+                       [59, 93], [69, 93]])
+
+
+class TurnTests(TestCase):
+    def test_rapid_return_eases_the_verified_view_but_not_its_strength(self):
+        base = np.float32([[1., 0.]])
+        view = np.float32([[.96, .28]])
+        for side in (-1, 1):
+            previous = SimpleNamespace(rendered=pose(14, side * 14), gain=1.34, turn_lead=.06)
+            angle = _turn_direction(pose(24, side * 13), previous, 1.17, {side: view})
+            self.assertGreater(angle, 1.20)
+            self.assertLess(angle, 1.40)
+            value = _reference_input(base, view, 1.17, direction=angle)
+            self.assertAlmostEqual(float(np.linalg.norm(value)), 1.17, places=5)
+            self.assertGreater(value[0, 1], 0)
+            self.assertLess(value[0, 1], view[0, 1] * 1.17)
+
+    def test_return_requires_current_side_evidence_and_a_verified_photo(self):
+        previous = SimpleNamespace(rendered=pose(14, 14), gain=1.34, turn_lead=.06)
+        for width, offset, key in ((24, -14, -1), (24, 14, -1), (24, 9, 1), (28, 13, 1),
+                                   (36, 0, 1)):
+            now = pose(width, offset)
+            gain = _reference_gain(now, previous.gain)
+            self.assertEqual(_turn_direction(now, previous, gain, {key: object()}), gain)
+
+    def test_widening_eyes_in_deep_profile_must_not_drop_the_existing_lead(self):
+        # The eyes widen as the detector switches cells, while the nose
+        # stays far to one side and the identity ramp is still increasing.
+        for side in (-1, 1):
+            previous = SimpleNamespace(rendered=pose(11, side * 14), gain=1.226, turn_lead=.167)
+            angle = _turn_direction(pose(14, side * 13.7), previous, 1.271, {side: object()})
+            self.assertGreater(angle, 1.36)
+            previous = SimpleNamespace(rendered=pose(14, side * 14), gain=1.34, turn_lead=.06)
+            gain = _reference_gain(previous.rendered, previous.gain)
+            self.assertGreater(_turn_direction(previous.rendered, previous, gain, {side: object()}), gain)
+
+    def test_no_repeated_return_when_the_head_has_stopped(self):
+        previous = SimpleNamespace(rendered=pose(24, 13), gain=1.17, turn_lead=.16)
+        for width in (23, 24, 25, 32):
+            now = pose(width, 13)
+            gain = _reference_gain(now, previous.gain)
+            self.assertEqual(_turn_direction(now, previous, gain, {1: object()}), gain)
+
+
+class ProfileMotionTests(TestCase):
+    def setUp(self):
+        rng = np.random.default_rng(77)
+        gray = cv2.GaussianBlur(rng.integers(64, 192, (128, 128), np.uint8), (7, 7), 1.3)
+        self.image = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+        self.unit = np.eye(2, 3)
+        self.shape = (720, 1280, 3)
+
+    def test_only_the_hidden_eye_may_jump_across_the_grid_during_a_pan(self):
+        for side, hidden in ((-1, 0), (1, 1)):
+            points = pose(14, side * 14)
+            matrix = self.unit.copy()
+            matrix[0, 2] = -79
+            current = cv2.warpAffine(self.image, np.float32([[1, 0, 1], [0, 1, 0]]), (128, 128))
+            for index in range(5):
+                observed = points + [79, 0]
+                observed[index, 0] -= side * 4.2
+                history = Registration.remember(self.image, points, self.unit, self.shape)
+                result = history.refine(current, observed, matrix, self.shape)
+                if index != hidden:
+                    self.assertIsNone(result)
+                    continue
+                self.assertIsNotNone(result)
+                self.assertAlmostEqual(result[0, 2], -80, delta=.15)
+                for x, y in [(45, 52), (82, 52), (64, 72), (68, 91)]:
+                    changed = current.copy()
+                    changed[y-4:y+4, x-6:x+6] = 40
+                    self.assertIsNone(history.refine(changed, observed, matrix, self.shape))
+
+    def test_abrupt_changes_are_not_reinterpreted_as_eye_jitter(self):
+        for width, distance, offset in ((36, 4.2, 1), (14, 6., 14), (14, 4.2, 4)):
+            points = pose(width, offset)
+            other = points.copy()
+            other[1, 0] -= distance
+            history = Registration.remember(self.image, points, self.unit, self.shape)
+            self.assertIsNone(history.refine(self.image, other, self.unit, self.shape))
+
+    def test_moving_bright_edge_can_cancel_a_real_exposure_change(self):
+        old = self.image[:, :, 0].copy()
+        old[:, :64] -= 35
+        old[:, 64:] += 35
+        shifted = cv2.warpAffine(old, np.float32([[1, 0, 2], [0, 1, 0]]), (128, 128))
+        region = np.s_[36:100, 32:96]
+        gain = old[region].mean() / shifted[region].mean()
+        current = cv2.convertScaleAbs(shifted, alpha=gain)
+        self.assertLess(abs(old[region].mean() - current[region].mean()), .25)
+        self.assertIsNone(_aligned_exposure(old, current, 1.5))
+        matched = _aligned_exposure(old, current, 1.5, profile=True)
+        self.assertIsNotNone(matched)
+        self.assertGreater(matched[2], .9)
+        current[85:96, 53:76] = 30
+        self.assertIsNone(_aligned_exposure(old, current, 1.5, profile=True))

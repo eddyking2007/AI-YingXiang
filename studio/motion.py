@@ -113,7 +113,7 @@ def _rigid_support(old, new, flow, scatter, lip_error, change):
     return float(t * t * (3 - 2 * t))
 
 
-def _aligned_exposure(old, new, change):
+def _aligned_exposure(old, new, change, *, profile=False):
     """Estimate a small gain *after* aligning two nearly rigid observations.
 
     A detector grid change can move a bright cheek across the boundaries
@@ -122,9 +122,13 @@ def _aligned_exposure(old, new, change):
     """
     area = np.s_[36:100, 32:96]
     before, now = cv2.mean(old[area])[0], cv2.mean(new[area])[0]
-    if min(before, now) < 50 or not .25 <= abs(before - now) <= min(9., .067 * now):
+    # A profile can move a bright background into the cheek window. This
+    # can hide a real gain change, or suggest one under steady lighting.
+    if min(before, now) < 50 or abs(before - now) > min(9., .067 * now):
         return None
-    guess = cv2.convertScaleAbs(new, alpha=before / now)
+    if abs(before - now) < .25 and not profile:
+        return None
+    guess = new if abs(before - now) < .25 else cv2.convertScaleAbs(new, alpha=before / now)
     result = _registration(old, guess)
     if result is None:
         return None
@@ -133,8 +137,13 @@ def _aligned_exposure(old, new, change):
         return None
     moved = cv2.warpAffine(new, flow, (128, 128), flags=cv2.WARP_INVERSE_MAP | cv2.INTER_LINEAR)
     level = cv2.mean(moved[area])[0]
-    if level < 50 or not .4 <= abs(before - level) <= min(7.5, .055 * level):
+    if level < 50 or abs(before - level) > min(9. if profile else 7.5, .055 * level):
         return None
+    if abs(before - level) < .4:
+        if guess is new:
+            return new, result, 0.
+        if not profile or abs(before - now) < 1.25:
+            return None
     ratio = before / level
     aligned = cv2.convertScaleAbs(moved, alpha=ratio)
     if cv2.mean(cv2.absdiff(old[area], aligned[area]))[0] > 1.22:
@@ -216,11 +225,23 @@ class Registration:
             return None
         anchors = points @ matrix[:, :2].T + matrix[:, 2]
         change = np.max(np.linalg.norm(anchors - self.anchors, axis=1))
-        if change >= 4:
+        # In a deep profile the detector can switch the hidden eye between
+        # two guesses as it crosses a grid cell. Only that eye may disagree.
+        # The other four points and the pixels still have to confirm motion.
+        check_eye = False
+        if 3.85 < change < 5.5:
+            shift = anchors[2, 0] - anchors[:2, 0].mean()
+            side = 1 if shift > 0 else -1
+            old_shift = self.anchors[2, 0] - self.anchors[:2, 0].mean()
+            span = max(p[1, 0] - p[0, 0] for p in (anchors, self.anchors))
+            visible = [0 if side > 0 else 1, 2, 3, 4]
+            check_eye = (span < 19 and min(abs(shift), side * old_shift) > 10
+                         and np.max(np.linalg.norm(anchors[visible] - self.anchors[visible], axis=1)) < 2.75)
+        if change >= 4 and not check_eye:
             return None
         gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
         try:
-            light = _aligned_exposure(self.gray, gray, change)
+            light = _aligned_exposure(self.gray, gray, change, profile=anchors[1, 0] - anchors[0, 0] < 20)
             if light is None:
                 gray, support = match_exposure(self.gray, gray), 0.
                 result = _registration(self.gray, gray)
@@ -235,6 +256,13 @@ class Registration:
         # screen positions. A fast translation therefore has no EMA lag.
         shift = self.anchors @ flow[:, :2].T + flow[:, 2] - self.anchors
         excursion = np.max(np.linalg.norm(shift, axis=1))
+        if check_eye and excursion < 2 and scatter < .35:
+            # Require agreement in both eye regions, nose and lips even
+            # when we distrust one coordinate. Ease back to fresh points
+            # for larger jumps. Never bypass detection or the pose check.
+            confidence = _rigid_support(self.gray, gray, flow, scatter, lip_error, 0.)
+            if confidence > .9:
+                change = max(0., change - 1.5)
         # A coherent displacement with unchanged geometry is often a switch
         # between detector anchors. Give it a wider stable region than a
         # changing expression or an inconsistent set of optical flow tracks.
