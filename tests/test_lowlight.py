@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Low-contrast profile eyes without a camera, models or personal images."""
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
 import numpy as np
 
 from studio import expression as ex
+from studio.motion import DimEye
 
 
 def dim_scene(index):
@@ -35,6 +37,53 @@ def shaded_reference(points, x, index):
 
 
 class LowLightTests(TestCase):
+    def test_one_dim_prediction_needs_same_open_eye_and_steady_gaze(self):
+        for i in (0, 1):
+            a, p, image, face, _ = dim_scene(i)
+            x = int(a[i, 0])
+            refs = ex.photo_irises(shaded_reference(p, x, i), p)
+
+            def render(generated, opened=.27, side=i, previous=.27, position=.5,
+                       rigid=1., confidence=1., camera=image):
+                prior = SimpleNamespace(rigid=rigid, dim_eye=(side, previous, confidence),
+                                        dim_position=position)
+                history = DimEye(prior)
+                history.observe(i, opened, 1.)
+                with patch.object(ex, "_profile_measure", return_value=(generated, p)):
+                    eye = (i, 1., .2, (opened, p))
+                    return ex.profile_iris(None, camera, face, a, eye, refs, dim=history)
+
+            # The camera remains open across an exposure change, but the
+            # synthetic lid goes from .15 to .099 for a single frame.
+            stable = render(.15)
+            weak = render(.099)
+            self.assertGreater(int(face[52, x, 1]) - int(weak[52, x, 1]), 15)
+            np.testing.assert_allclose(weak[52, x], stable[52, x], atol=2)
+            for args in (dict(side=1-i), dict(previous=.14), dict(position=.75),
+                         dict(position=None), dict(rigid=.4), dict(confidence=.4)):
+                changed = render(.099, **args)
+                self.assertLessEqual(np.abs(changed.astype(int) - face).max(), 4)
+            self.assertIs(render(.07), face)
+            self.assertIs(render(.099, opened=.10), face)
+            self.assertIs(render(.099, camera=np.full_like(image, 95)), face)
+
+    def test_clipped_photo_keeps_more_of_generated_contour(self):
+        a, p, image, face, _ = dim_scene(0)
+        x = int(a[0, 0])
+        results = []
+        for value in (.24, .241):
+            shading = np.ones((33, 65), np.float32)
+            shading[:, 18:47] = value
+            with patch.object(ex, "_profile_measure", return_value=(.24, p)):
+                refs = {0: ex._EyeShading(None, shading)}
+                result = ex.profile_iris(None, image, face, a, (0, 1., .2, (.27, p)), refs)
+            results.append(result)
+        clipped, detailed = results
+        self.assertGreater(clipped[52, x, 1], detailed[52, x, 1])
+        self.assertLess(clipped[52, x, 1], face[52, x, 1])
+        self.assertLess(np.abs(clipped.astype(int) - face).sum(),
+                        np.abs(detailed.astype(int) - face).sum())
+
     def test_dark_photo_follows_live_gaze_and_reduces_pink_cast(self):
         for i in (0, 1):
             a, p, image, face, _ = dim_scene(i)

@@ -223,6 +223,26 @@ def _refine_similarity(old, new, flow):
     return trial, np.clip((1.25 - worst) / .38, 0., 1.)
 
 
+class ProfileSeam:
+    """Smooth uncertain subpixel lip estimates only on a rigid, still closed mouth."""
+
+    def __init__(self, previous):
+        self.prior = previous.seam if previous is not None and previous.rigid > .75 else None
+        self.sample = None
+
+    def smooth(self, direction, live, rendered, strength):
+        if self.prior is not None:
+            side, before, synthetic, weight = self.prior
+            if (side == direction and abs(before[2] - live[2]) < 2.7
+                    and abs(synthetic[2] - rendered[2]) < 2.7 and abs(before[3] - live[3]) < 1.5):
+                # Open lips, a tooth or a broken line have already stopped
+                # the current correction and cannot be filled from history.
+                live = tuple(.86 * a + .14 * b for a, b in zip(before, live))
+                rendered = tuple(.86 * a + .14 * b for a, b in zip(synthetic, rendered))
+                strength = .87 * weight + .13 * strength
+        return live, rendered, strength
+
+
 class DimEye:
     """Keep only contrast and gaze scalars for one verified open eye."""
 
@@ -269,6 +289,7 @@ class Registration:
     rigid: float = 0.
     dim_eye: tuple[int, float, float] | None = None
     dim_position: float | None = None
+    seam: tuple[int, tuple, tuple, float] | None = None
     turn_lead: float = 0.
     smile: tuple[float, float, float] | None = None
     stubble_edges: np.ndarray | None = None

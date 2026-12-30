@@ -26,7 +26,7 @@ import onnxruntime as ort
 
 from . import expression, mesh_model, stubble
 from .glints import remove_glints
-from .motion import DimEye, Registration, match_exposure, side_view
+from .motion import DimEye, ProfileSeam, Registration, match_exposure, side_view
 from .occlusion import ObscuredFace, draw_foreground, foreground
 from .profile import ProfileCheck, _RESIZE_STRIPS, _reduce
 from .profile_render import (
@@ -1427,7 +1427,15 @@ class SwapEngine:
             near = int(anchors[2, 0] < anchors[:2, 0].mean())
             for index in (near, 2, 3 + near):
                 patch = cv2.getRectSubPix(crop, (9, 9), tuple(anchors[index]))
-                if (patch == patch[0, 0]).all():
+                # Resampling or compression can put a faint texture on
+                # a flat obstruction. Ignore the interpolated outer row.
+                # Require local contrast outside the core so dark scenes
+                # and underexposed faces do not count as obstructions.
+                flat = (patch == patch[0, 0]).all()
+                if not flat and np.ptp(patch[1:-1, 1:-1], axis=(0, 1)).max() <= 3:
+                    surround = cv2.getRectSubPix(crop, (21, 21), tuple(anchors[index]))
+                    flat = cv2.meanStdDev(surround)[1].max() >= 16
+                if flat:
                     raise ObscuredFace("面部遮挡过多，请移开遮挡物")
         return points, crop, matrix
 
@@ -1564,14 +1572,15 @@ class SwapEngine:
                     and (nose @ across < 0) == visible):
                 return None
 
-        gate = height, visible
-
         # Each pair covers the whole image at two grid phases. Both
         # detections must be confident, single and consistent. If the
         # original geometry was usable, require its agreement as well.
         # Only an invalid hint makes agree(hint, observation) undefined
         # by construction. In that case test the observations themselves.
-        def sample(detail):
+        def sample(detail, span=None):
+            # Detail normally places the eyes and lips 36 samples apart.
+            # Override only the sampling density, never the error limits.
+            gate = (height if span is None else height * 36 / span), visible
             result, pair = self._profile._sample_pair(
                 frame, secondary, gate, getattr(self, "_workers", None), detail=detail)
             if pair is None or (fused is not None and result is None):
@@ -1588,6 +1597,25 @@ class SwapEngine:
         if coarse is None:
             return None
         confirmed = agree(coarse, fine)
+        if confirmed is None and fused is None:
+            # Both eyes can shift together between pyramid scales on a
+            # near-edge-on face. An isolated eye jump or unstable mouth
+            # is not that case. Require one more full-field pair at the
+            # intermediate 32 px scale, with agreement on both sides.
+            shift = (coarse - fine) / height
+            if (np.linalg.norm(shift[0] - shift[1]) > .06
+                    or np.linalg.norm(shift[2:], axis=1).max() > .12):
+                return None
+            middle = sample(True, 32)
+            if middle is None:
+                return None
+            low, high = agree(coarse, middle), agree(middle, fine)
+            if low is None or high is None:
+                return None
+            confirmed = agree(low, high)
+            if (confirmed is None or agree(coarse, confirmed) is None
+                    or agree(fine, confirmed) is None):
+                return None
         if confirmed is None or np.linalg.norm(confirmed[1] - confirmed[0]) < 10:
             return None
         for p in (primary, secondary):
@@ -1707,6 +1735,7 @@ class SwapEngine:
                 anchors = previous.render_anchors(anchors)
             live = generated = residual = smile = stubble_edges = None
             dim = DimEye(previous)
+            seam = ProfileSeam(previous)
             model_input = crop
             beard = 0.
             if (getattr(self, "_mesh", None) is not None and obstruction is None
@@ -1844,6 +1873,11 @@ class SwapEngine:
                 face = _profile_tone(face, crop, anchors, getattr(self, "_nose_tone", None), balance=balance)
                 face = _profile_eye_colour(face, crop, anchors, getattr(self, "_eye_colour", None))
                 face = _profile_cheek(face, crop, anchors)
+                if getattr(self, "_mesh", None) is not None:
+                    try:
+                        face = expression.profile_close(self._mesh, crop, face, anchors, history=seam)
+                    except Exception:
+                        _LOG.warning("侧脸唇线复核失败，保留本帧合成结果", exc_info=True)
                 if eye is not None and getattr(self, "_irises", None) and self._mesh is not None:
                     try:
                         face = expression.profile_iris(
@@ -1865,6 +1899,7 @@ class SwapEngine:
                 self._registration.lid_gaps = lid_gaps
                 self._registration.dim_eye = dim.sample
                 self._registration.dim_position = dim.position
+                self._registration.seam = seam.sample
         except ValueError as error:
             self.tracking_miss = isinstance(error, DetectionMiss)
             self.status = _visibility_message(error, frame_bgr)

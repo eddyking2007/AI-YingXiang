@@ -52,6 +52,41 @@ class ProfileSamplingTests(TestCase):
         self.assertIsNone(check(self.frame, self.good, self.good, 100, 1, self.good))
         self.sample.assert_called_once()
 
+    def test_translating_eye_pair_needs_intermediate_support_at_both_scales(self):
+        fine, coarse = self.good.copy(), self.good.copy()
+        fine[:2, 0] += 7
+        coarse[:2, 0] -= 7
+        samples = [(None, (p, p)) for p in (fine, coarse)]
+        points, _, _ = self.run_pair(*samples, self.pair)
+        np.testing.assert_allclose(points, self.good)
+        self.assertEqual(self.sample.call_count, 3)
+        self.assertTrue(self.sample.call_args.kwargs["detail"])
+        for invalid in [(None, None), (None, (self.good, self.good + 6)),
+                        (None, (fine, fine)), (None, (coarse, coarse))]:
+            self.assertIsNone(self.run_pair(*samples, invalid))
+        with self.assertRaisesRegex(ValueError, "多张"):
+            self.run_pair(*samples, ValueError("多张"))
+
+    def test_one_displaced_eye_or_unstable_mouth_never_triggers_a_retry(self):
+        for indices in ([1], [0, 1, 3, 4]):
+            other = self.good.copy()
+            other[indices, 0] += 14
+            self.sample.reset_mock()
+            self.assertIsNone(self.run_pair(self.pair, (None, (other, other))))
+            self.assertEqual(self.sample.call_count, 2)
+
+    def test_compressed_obstruction_has_a_flat_core_inside_a_contrasting_patch(self):
+        matrix = swap._align(self.frame, self.good, 128)[1]
+        anchors = self.good @ matrix[:, :2].T + matrix[:, 2]
+        for i in (1, 2, 4):
+            crop = self.frame[:128, :128].copy()
+            x, y = np.rint(anchors[i]).astype(int)
+            core = crop[y - 4:y + 5, x - 4:x + 5]
+            core[:] = 96 + core % 3
+            self.engine._locate_live = Mock(return_value=(self.good, crop, matrix))
+            with self.assertRaises(swap.ObscuredFace):
+                self.engine._live_alignment(self.frame, view=self.frame)
+
     def test_the_final_alignment_still_rejects_an_implausibly_short_eye_pair(self):
         compressed = self.good.copy()
         compressed[:2, 0] = (634, 646)

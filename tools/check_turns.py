@@ -20,13 +20,35 @@ _CLOSED = 0.12
 _OPEN = 0.22
 
 
+def longest_interruption(states, *, include_hold=False):
+    """Return a half-open interval. A pending confirmation still shows the card."""
+    start = 0
+    best = (0, 0)
+    for index, status in enumerate(states):
+        if status == "new" or (status == "hold" and not include_hold):
+            start = index + 1
+        elif index + 1 - start > best[1] - best[0]:
+            best = (start, index + 1)
+    return best
+
+
+def report_interruptions(states, fps):
+    for label, include_hold in (("连续保护（含等待确认）", False), ("连续没有新画面（含沿用）", True)):
+        start, stop = longest_interruption(states, include_hold=include_hold)
+        if stop > start:
+            print(f"{label}最长 {stop-start} 帧，位置 {start}–{stop-1}（从 0 开始），"
+                  f"按模拟时钟约 {(stop-start)/fps:.3f} 秒")
+        else:
+            print(label, "0 帧")
+
+
 def summarize(states):
     """Report both model misses and visible card transitions. Holds are not new frames."""
-    runs = [len(list(group)) for missing, group in groupby(states, lambda x: x != "new") if missing]
+    start, stop = longest_interruption(states, include_hold=True)
     counts = Counter(states)
     changes = sum((a in {"cover", "confirm"}) != (b in {"cover", "confirm"}) for a, b in zip(states, states[1:]))
     return dict(frames=len(states), new=counts["new"], held=counts["hold"], covered=counts["cover"],
-                confirming=counts["confirm"], longest_gap=max(runs, default=0), switches=changes)
+                confirming=counts["confirm"], longest_gap=stop-start, switches=changes)
 
 
 def motion_errors(states, observations):
@@ -716,7 +738,7 @@ def _motion_steps(wide, exposure_seed):
     return 41 if wide else 17 if exposure_seed is not None else 29
 
 
-def motion_cycle(engine, frame, *, positions=None, exposure_seed=None, wide=False):
+def motion_cycle(engine, frame, *, positions=None, exposure_seed=None, wide=False, states=None, fps=12):
     """Exercise detector grid crossings with known translation, roll and zoom."""
     engine.reset_tracking()
     frame = fit(frame, (1280, 720))
@@ -727,6 +749,7 @@ def motion_cycle(engine, frame, *, positions=None, exposure_seed=None, wide=Fals
     center = tuple(landmarks.mean(0).astype(float))
     previous = None
     missed, changes = [], []
+    guard = FrameGuard(object()) if states is not None else None
     rng = np.random.default_rng(exposure_seed) if exposure_seed is not None else None
     for k in range(_motion_steps(wide, exposure_seed)):
         if wide:
@@ -745,6 +768,12 @@ def motion_cycle(engine, frame, *, positions=None, exposure_seed=None, wide=Fals
         if rng is not None:
             image = _vary_exposure(image, k, rng)
         result = engine.process(image)
+        if guard is not None:
+            shown, _ = guard.select(result, engine.tracking_miss, engine.status, k / fps, "motion")
+            if shown is guard.waiting:
+                states.append("cover" if result is None else "confirm")
+            else:
+                states.append("new" if shown is result else "hold")
         if result is None:
             missed.append((k, engine.status))
             previous = None
@@ -924,17 +953,22 @@ def main(argv=None):
                 parser.error("无法读取指定帧")
         finally:
             video.release()
-        positions = []
+        positions, states = [], []
         seed = args.exposure_seed
         if seed is None and args.motion_exposure:
             seed = 19431 + args.start + int(args.mirror)
         steps = _motion_steps(args.motion_wide, seed)
         try:
             missed, changes = motion_cycle(engine, cv2.flip(frame, 1) if args.mirror else frame,
-                                            positions=positions, exposure_seed=seed, wide=args.motion_wide)
+                                            positions=positions, exposure_seed=seed, wide=args.motion_wide,
+                                            states=states, fps=args.fps)
         except (ValueError, RuntimeError) as error:
             parser.error(f"原片第 {args.start} 帧，{error}")
         print(f"受控运动生成 {steps-len(missed)}/{steps}，失败位置及原因", missed)
+        counts = Counter(states)
+        print(f"显示新画面 {counts['new']}，沿用 {counts['hold']}，遮挡 {counts['cover']}，"
+              f"等待确认 {counts['confirm']}")
+        report_interruptions(states, args.fps)
         if args.motion_exposure:
             print(f"模拟曝光与噪声，随机种子 {seed}。逐帧扣除输入亮度后统计，不能与普通运动测试直接比较。")
         if changes:
@@ -981,6 +1015,7 @@ def main(argv=None):
     print(engine.provider, "profile", engine._profile is not None, "expression", engine._mesh is not None,
           "render ms p50/p95", ms)
     print(summarize(states), "reasons", dict(failures))
+    report_interruptions(states, args.fps)
     print("new +, hold =, confirming ?, cover -")
     print("".join(dict(new="+", hold="=", confirm="?", cover="-")[x] for x in states))
     if flicker is not None:

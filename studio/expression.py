@@ -219,7 +219,19 @@ def _dim_iris(net, crop, face, anchors, eye, shading, dim):
     # end of the strip. Check the central third before adding contrast.
     trough = np.minimum(band[5:18], band[23:36]) - band[14:27]
     present = float(trough.max())
-    strength *= ease((gap - .09) / .045) * ease((.43 - gap) / .09)
+    # As exposure changes the generated mesh can briefly underestimate
+    # the lid gap. Relax only that check when both live readings are open,
+    # the previous frame used this same eye and gaze is steady. No saved
+    # image or previous aperture is substituted for the current one.
+    visible = ease((gap - .09) / .045)
+    if visible < 1 and dim is not None and dim.previous_position is not None:
+        side, prior_gap, prior_confidence = dim.prior
+        if side == i:
+            steady = ease((.045 - abs(prior_gap - opened)) / .02)
+            steady *= ease((.13 - abs(position - dim.previous_position)) / .06)
+            steady *= ease((min(confidence, prior_confidence) - .6) / .25)
+            visible = max(visible, steady * ease((gap - .07) / .03))
+    strength *= visible * ease((.43 - gap) / .09)
     strength *= ease((level - 53) / 19) * ease((122 - level) / 21)
     strength *= ease((.32 - present / max(1., level)) / .10)
     if strength < .04:
@@ -243,11 +255,17 @@ def _dim_iris(net, crop, face, anchors, eye, shading, dim):
     xx, yy = _grid(17, 29, scale)
     u = (xx + x0 - mid) / width
     v = (yy + y0 - y - u * dy) / (width * (.31 * gap + .69 * opened))
-    mask = ease((1.16 - np.hypot(2.26 * u, 1.61 * v)) / .55)
-    tone = cv2.remap(shading, 32 + 76 * (xx + x0 - x) / width, 18 + 17 * v,
+    # A large plateau at the photo shading floor has no usable detail.
+    # Keep more of the generated contour and soften the contrast there.
+    # This weight depends only on the still, not on changing exposure.
+    clipped = np.float32(ease((np.mean(shading <= .24) - .20) / .20))
+    radius = np.hypot((2.26 + .17 * clipped) * u, (1.61 + .05 * clipped) * v)
+    mask = ease((1.16 - radius) / .55)
+    tone = cv2.remap(shading, 32 + (76 + 2 * clipped) * (xx + x0 - x) / width, 18 + 17 * v,
                      cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     light = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)[..., None]
-    change = (level * (.43 + .88 * tone))[..., None] - light - .58 * (patch - light)
+    target = level * (.43 + .88 * tone + .09 * clipped * (.82 - tone))
+    change = target[..., None] - light - .58 * (patch - light)
     result = face.copy()
     result[region] = cv2.add(face[region], (.71 * strength * mask)[..., None] * change, dtype=cv2.CV_8U)
     return result
@@ -782,6 +800,159 @@ def _eye_support(points):
     spans = points[_ENDS[:2, 1]] - points[_ENDS[:2, 0]]
     width = np.linalg.norm(spans, axis=1).min()
     return float(ease((width - 8) / 2))
+
+
+def _seam_evidence(crop, x, y, direction):
+    """A closed seam should be continuous, without a tooth or dark cavity."""
+    u, v = _grid(14, 20, 1)
+    strip = cv2.remap(crop, x + direction * (.5 * u - 10), y + (v - 6) * .55,
+                      cv2.INTER_LINEAR)
+    gray = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY)
+    trough = gray.min(axis=0)
+    level = max(1., float(trough.mean()))
+    colour = cv2.subtract(strip[..., 2], strip[..., 1], dtype=cv2.CV_32F)
+    contrast = (1.4 * trough.std() + .26 * np.ptp(gray, axis=0).max()) / level
+    confidence = ease((.156 - contrast) / .026)
+    confidence *= ease((float(colour.min()) - 5) / 8)
+    confidence *= ease((float(gray.min()) / max(1, int(gray.max())) - .56) / .15)
+    return float(confidence)
+
+
+def _side_lip(net, image, x, direction, offset):
+    # A frontal mesh can place its unseen mouth corner inside the cheek.
+    # Estimate the visible half in a reflected view, never used for rendering.
+    u, v = _grid(128, 128, 1)
+    view = cv2.remap(image, x + direction * (offset - .89 * abs(u - 63.5)),
+                     v, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    p = measure(net, view)
+    if p is None or abs(p[13, 0] - 63.5) > 5 or abs(p[14, 0] - 63.5) > 5:
+        return None
+    corner = .89 * (float(p[61, 0]) - 63.5) + offset
+    top, bottom = float(p[13, 1]), float(p[14, 1])
+    if not (-19 < corner < -6 and 79 < top <= bottom + .8 and bottom < 109):
+        return None
+    if not (4 < p[17, 1] - p[0, 1] < 24 and abs(p[61, 1] - p[291, 1]) < 4):
+        return None
+    return corner, float(p[61, 1]), (top + bottom) * .5, bottom - top
+
+
+def profile_close(net, crop, face, anchors, *, history=None):
+    """Match a spurious opening to a visibly closed profile."""
+    span = anchors[1, 0] - anchors[0, 0]
+    shift = anchors[2, 0] - anchors[:2, 0].mean()
+    if not (9 < span < 23 and abs(shift) > 11):
+        return face
+    direction = 1 if shift > 0 else -1
+    x, y = map(float, anchors[4 if direction > 0 else 3])
+    if not (40 < x < 90 and 81 < y < 103):
+        return face
+    strength = float(ease((23 - span) / 5) * ease((abs(shift) - 11) / 3))
+    strength *= _seam_evidence(crop, x, y, direction)
+    if strength < .025:
+        return face
+    # Sample inside the live lip to avoid the background at the notch.
+    # In the synthesis keep both protruding lips in the measuring window.
+    live = _side_lip(net, crop, x, direction, -1.4)
+    if live is None:
+        return face
+    _, end, seam, opened = live
+    strength *= float(ease((3.15 - opened) / 1.35) * ease((6 - abs(seam - y)) / 2))
+    if strength < .025 or abs(end - seam) > 5:
+        return face
+    small = cv2.resize(face, (128, 128), interpolation=cv2.INTER_AREA)
+    rendered = _side_lip(net, small, x, direction, 3.)
+    if rendered is None:
+        return face
+    corner, start, centre, gap = rendered
+    strength *= float(ease((gap - 2.5) / 2.3) * ease((gap - opened - 1.3) / 2.3))
+    strength *= float(ease((11 - gap) / 1.5) * ease((6 - abs(centre - seam)) / 2))
+    # A marginal synthetic gap may fluctuate on a motionless, clearly
+    # closed mouth. Allow the rigid tracker to smooth it before discarding
+    # a weak correction, but never revive a zero or an unverified seam.
+    if strength <= 0 or abs(start - centre) > 6:
+        return face
+    if history is not None:
+        # The two gap estimates can drift in opposite directions. Bound
+        # history by the live opening alone, without compounding both
+        # measurement errors. At 3 px only this frame can drive closure.
+        ceiling = max(strength, float(ease((3. - opened) / 1.2)))
+        live, rendered, strength = history.smooth(direction, live, rendered, strength)
+        strength = min(strength, ceiling)
+    if strength < .025:
+        return face
+    result = _meet_lips(face, x, y, direction, live, rendered, strength)
+    if history is not None:
+        history.sample = direction, live, rendered, strength
+    return result
+
+
+def _meet_lips(face, x, y, direction, live, rendered, strength):
+    """Resample two surfaces independently so the background is not pinched into a line."""
+    _, end, seam, _ = live
+    corner, start, centre, gap = rendered
+    z = len(face) // 128
+    y0, x0 = round(y) - 21, round(x) - 22
+    box = np.s_[y0*z:(y0+44)*z, x0*z:(x0+42)*z]
+    patch = face[box]
+    xx, yy = _grid(44, 42, z)
+    u = (xx + x0 - x) * direction
+    along = ease((u - corner + 1) / (1.5 - corner))
+    # An edge-on lip may extend past the landmark. Keep this extra
+    # reach only on a smooth field, never pull background lines inwards.
+    outside = patch[13*z:33*z, (26 if direction > 0 else 12)*z:(32 if direction > 0 else 18)*z]
+    texture = max(cv2.mean(cv2.absdiff(outside[:-z], outside[z:]))[:3])
+    # A single transition from the lip to a wall is expected across the
+    # profile. Repeated changes of direction indicate vertical stripes.
+    across = cv2.mean(cv2.absdiff(outside[:, :-z], outside[:, z:]))
+    change = cv2.mean(cv2.absdiff(outside[:, :z], outside[:, -z:]))
+    stripes = max(total - net / 5 for total, net in zip(across[:3], change[:3]))
+    reach = float(ease((17 - max(texture, stripes)) / 9))
+    edge = ease((3.5 + 8 * reach - u) / (3.5 + 1.5 * reach))
+    band = ease((u - corner + 4) / 9) * edge
+    target = centre + max(-2.7, min(2.7, seam - centre)) * .84
+    line = target + max(-2.8, min(2.8, end - seam)) * (1 - along)
+    # Follow the slight upslope from the lower lip towards its tip.
+    line += .38 * ease((u + 10) / 6) - .88 * ease((u + 4) / 7)
+    v = yy + y0 - line
+    radius = band * ease((18 - abs(v)) / 15)
+    move = start + (centre - start) * along - line
+    # Clamp the influence at the perimeter even at extreme pitch.
+    radius *= ease((21 - abs(yy - 21)) / 4)
+    scale = ease((u + 10) / 10) * edge * ease((12 - abs(v)) / 7)
+    scale *= direction * min(1., gap / 5)
+
+    def layer(side):
+        dx = strength * scale * (.54 + .25 * side)
+        dy = (move + gap * .38 * side * along) * radius * strength
+        return cv2.remap(patch, (xx + .5 + dx) * z - .5, (yy + .5 + dy) * z - .5,
+                         cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
+
+    top, bottom = layer(-1), layer(1)
+    mix = top + (bottom - top) * ease(.5 + .5 * v)[..., None]
+    # Match the local lighting and limit the contact shadow to lip tissue.
+    skin = cv2.getRectSubPix(face, (6*z, 6*z),
+                             ((x - direction * 14 + .5)*z - .5, (y - 7 + .5)*z - .5))
+    b, g, r, _ = cv2.mean(skin)
+    cheek = max(1., .114*b + .587*g + .299*r)
+    # Avoid carrying a bright slit from the former mouth interior across
+    # a closed crease. A specular highlight outside the fold is unaffected.
+    glint = cv2.cvtColor(mix - top, cv2.COLOR_BGR2GRAY)
+    gain = ease((glint - 10) / 20) * ease((3 - abs(v)) / 2)
+    gain *= ease((u - corner + 1) / 5) * ease((3.5 - u) / 3.5) * strength
+    mix += (top - mix) * (.68 * gain)[..., None]
+    light = cv2.cvtColor(mix, cv2.COLOR_BGR2GRAY)
+    area = ease((u + 16) / 6) * ease((3.5 - u) / 3.5) * ease((13 - abs(v - 1)) / 6)
+    area *= strength * ease((1.17 - light / cheek) / .28) * ease((r - g - 6) / 9)
+    tint = np.clip(light * min(.34, 1.15 * (r-g) / cheek) - (mix[..., 2] - mix[..., 1]), 0, 24) * area
+    mix[..., 2] += .79 * tint
+    mix[..., 1] -= .21 * tint
+    mix[..., 0] -= .38 * tint
+    lift = np.clip(.90 * cheek - light, 0, 29) * .64 * area
+    shadow = np.exp(-1.02 * v**2) * area * ease((u - corner + 1) / 4) * .175
+    result = face.copy()
+    adjusted = (mix + lift[..., None]) * (1 - shadow[..., None])
+    result[box] = np.clip(adjusted + .5, 0, 255).astype(np.uint8)
+    return result
 
 
 def _mouth_light(face, points):

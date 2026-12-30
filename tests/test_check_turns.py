@@ -10,6 +10,38 @@ import numpy as np
 from tools import check_turns as turns
 
 
+class InterruptionTests(TestCase):
+    def test_longer_return_gap_after_first_recovery_includes_pending_frames(self):
+        states = ["new"] * 41
+        states[3:7] = ["cover", "confirm", "cover", "confirm"]
+        states[29:38] = ["hold", "hold", "confirm", "cover", "cover",
+                         "confirm", "cover", "cover", "confirm"]
+        self.assertEqual(turns.longest_interruption(states), (31, 38))
+        self.assertEqual(turns.longest_interruption(states, include_hold=True), (29, 38))
+        output = StringIO()
+        with redirect_stdout(output):
+            turns.report_interruptions(states, 12)
+        self.assertIn("最长 7 帧，位置 31–37", output.getvalue())
+        self.assertIn("最长 9 帧，位置 29–37", output.getvalue())
+
+    def test_zero_and_trailing_interruptions(self):
+        for sequence in ([], ["new"], ["hold", "new", "hold"]):
+            self.assertEqual(turns.longest_interruption(sequence), (0, 0))
+        self.assertEqual(turns.longest_interruption(["new", "cover", "confirm"]), (1, 3))
+
+    def test_motion_records_what_the_user_sees_separately_from_generation(self):
+        engine = Mock(status="重新定位", tracking_miss=True)
+        engine._live_alignment.return_value = (np.float32([[640, 360]] * 5), None, None)
+        frame = np.full((720, 1280, 3), 110, np.uint8)
+        engine.process.side_effect = lambda image: (
+            None if engine.process.call_count in (2, 3, 4) else np.full_like(image, 40))
+        states = []
+        missed, _ = turns.motion_cycle(engine, frame, states=states, fps=12)
+        self.assertEqual([k for k, _ in missed], [1, 2, 3])
+        self.assertEqual(states[:6], ["new", "hold", "hold", "cover", "confirm", "new"])
+        self.assertEqual(len(states), 29)
+
+
 class FlickerTests(TestCase):
     def test_same_edit_cancels_input_light_but_not_extra_flash(self):
         gray = np.full((128, 128), 100, np.uint8)
