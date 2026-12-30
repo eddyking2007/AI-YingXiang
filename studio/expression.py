@@ -303,6 +303,37 @@ def photo_irises(crop, points):
     return result or None
 
 
+def _profile_gaze(crop, live, i, opened, span):
+    position, contrast = _iris_position(_eye_strip(crop, live, i))
+    # A thin eyelid can obscure the pupil on the first scan line. Cross-check
+    # just below it when both the eye opening and the first scan support it.
+    gaze_weight = ease((contrast - 10) / 8)
+    if span < 20 and 4 < contrast < 18 and opened > .245:
+        a, b = live[_ENDS[i]]
+        lower = live.copy()
+        lower[:, 1] += .065 * (b[0] - a[0])
+        gaze, dip = _iris_position(_eye_strip(crop, lower, i))
+        agreement = ease((.14 - abs(gaze - position)) / .08)
+        agreement *= ease((20 - span) / 4) * ease((opened - .245) / .04)
+        agreement *= ease((contrast - 4) / 3) * ease((dip - 10) / 4)
+        if agreement > gaze_weight:
+            position += .55 * (agreement - gaze_weight) * (gaze - position)
+            gaze_weight = agreement
+    return position, contrast, gaze_weight
+
+
+def _iris_deficit(band, level, present, span, aperture, position):
+    missing = ease((level - min(band[7], band[33]) - 14) / 17) * ease((16 - present) / 8)
+    # A dark corner can look like an iris at the end of the scan.
+    # Require a bright, open centre with no clear dip near the measured gaze.
+    local = float((np.minimum(band[5:18], band[23:36]) - band[14:27]).max())
+    core = float(band[15:26].max())
+    support = ease((core - 127) / 27) * ease((16 - span) / 3.5)
+    support *= ease((.21 * level - present) / 10) * ease((.20 * level - local) / 10)
+    support *= ease((aperture - .14) / .065) * ease((.19 - abs(position - .5)) / .06)
+    return max(missing, support)
+
+
 def profile_iris(net, crop, face, anchors, eye, irises, *, dim=None):
     """Restore missing contrast inside a washed-out, open synthetic eye."""
     if eye is None or not irises:
@@ -318,9 +349,9 @@ def profile_iris(net, crop, face, anchors, eye, irises, *, dim=None):
             return result
     if reference.iris is None:
         return face
-    position, contrast = _iris_position(_eye_strip(crop, live, i))
+    position, contrast, gaze_weight = _profile_gaze(crop, live, i, opened, span)
     strength = weight * ease((opened - .21) / .07) * ease((31 - span) / 4)
-    strength *= ease((contrast - 10) / 8)
+    strength *= gaze_weight
     if strength < .04:
         return face
     small = cv2.resize(face, (128, 128), interpolation=cv2.INTER_AREA)
@@ -344,8 +375,7 @@ def profile_iris(net, crop, face, anchors, eye, irises, *, dim=None):
         relative *= ease((level - 76) / 26) * ease((10 - present) / 7)
         bright = max(bright, relative * ease((contrast - 11) / 5))
     strength *= ease((aperture - .10) / .07) * bright
-    strength *= ease((level - min(band[7], band[33]) - 14) / 17)
-    strength *= ease((16 - present) / 8)
+    strength *= _iris_deficit(band, level, present, span, aperture, position)
     if strength < .04:
         return face
     dx, dy = right - left
@@ -362,15 +392,31 @@ def profile_iris(net, crop, face, anchors, eye, irises, *, dim=None):
     xx, yy = _grid(15, 15, scale)
     u = xx + np.float32(x - cx)
     v = yy + np.float32(y - cy) - u * (dy / dx)
-    p, q = u / (.16 * width), v / (.22 * width)
+    p, q = u / (.17 * width), v / (.19 * width)
     shading = cv2.remap(reference.iris, np.float32(15 + 15*p), np.float32(15 + 15*q),
                         cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-    mask = ease((1.25 - np.hypot(p, q)) / .66)
-    mask *= ease((1.23 - np.abs(v) / (.5 * width * aperture)) / .55)
+    radius = np.hypot(p, q)
+    mask = ease((1.20 - radius) / .88)
+    # Blend the texture with the photograph's central tone. High-frequency
+    # streaks on a compressed reference can otherwise look like split pupils.
+    centre = float(np.median(reference.iris[10:21, 10:21]))
+    shading = .35 * shading + .65 * centre
+    shading *= 1 - .23 * ease((centre - .32) / .30) * ease((.72 - radius) / .46)
+    lid = ease((1.34 - np.abs(v) / (.5 * width * aperture)) / .68)
+    mask *= lid
     light = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    mask *= ease((light - (level - 52)) / 40)
+    mask *= ease((light - (level - 62)) / 56)
     result = face.copy()
-    result[region] = np.rint(patch * (1 - .78 * strength * mask * (1 - shading))[..., None])
+    tone = patch.astype(np.float32)
+    cyan = np.minimum(tone[..., 0], tone[..., 1]) - tone[..., 2]
+    # Some bright outputs have a turquoise cast. Limit desaturation to
+    # the same opening and leave the skin and actual lash line alone.
+    tint = .78 * strength * lid * ease((cyan - 4) / 24) * ease((1.72 - radius) / .68)
+    tone += (light[..., None] - tone) * tint[..., None]
+    # Avoid an abrupt black spot when the photograph clips the pupil to
+    # the luminance floor. Use a fixed bound per photo, independent of pose.
+    amount = .84 * min(1., .48 / max(.01, 1 - centre))
+    result[region] = np.rint(tone * (1 - amount * strength * mask * (1 - shading))[..., None])
     return result
 
 

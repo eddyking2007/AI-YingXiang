@@ -29,6 +29,60 @@ def eye_scene(index=1):
 
 
 class IrisTests(TestCase):
+    def test_lower_scan_confirms_faint_gaze_only_at_the_same_position(self):
+        for i in (0, 1):
+            _, _, points, _, frame, _ = eye_scene(i)
+            initial = points.copy()
+            for position, dip, opened, span, confirmed in (
+                (.475, 18, .31, 11, True), (.725, 20, .31, 11, False),
+                (.5, 9, .31, 11, False), (.5, 24, .23, 11, False),
+                (.5, 24, .31, 24, False),
+            ):
+                with self.subTest(i=i, position=position, dip=dip, opened=opened, span=span):
+                    with patch.object(ex, "_iris_position", side_effect=[(.5, 8), (position, dip)]):
+                        gaze, contrast, confidence = ex._profile_gaze(frame, points, i, opened, span)
+                    self.assertEqual(contrast, 8)
+                    self.assertEqual(confidence, float(confirmed))
+                    self.assertTrue(.475 <= gaze <= .5)
+                    np.testing.assert_array_equal(points, initial)
+
+    def test_corner_shadow_is_not_a_second_pupil(self):
+        # Dark outer corner against a washed-out, featureless sclera.
+        scan = np.full(41, 180, dtype=np.float32)
+        scan[11] -= 24
+        for band in (scan.copy(), scan[::-1].copy()):
+            for span, gap, gaze, correct in (
+                (11, .3, .5, True), (18, .3, .5, False),
+                (11, .12, .5, False), (11, .3, .725, False),
+            ):
+                _, dip = ex._iris_position(band)
+                value = ex._iris_deficit(band, band[12:29].mean(), dip, span, gap, gaze)
+                self.assertEqual(value, float(correct))
+            band[19:22] = 72
+            _, dip = ex._iris_position(band)
+            self.assertEqual(ex._iris_deficit(band, band[12:29].mean(), dip, 11, .3, .5), 0)
+
+    def test_dark_reference_keeps_detail_and_limits_cyan_inside_lids(self):
+        for i in (0, 1):
+            a, x, p, white, live, photo = eye_scene(i)
+            ref = ex.photo_irises(photo, p)
+            ref[i].iris.fill(.32)
+            for scale in (1, 4):
+                target = white.copy()
+                target[49:56, x-4:x+5] = (202, 200, 156)
+                face = cv2.resize(target, (scale*128,)*2, interpolation=cv2.INTER_NEAREST)
+                with patch.object(ex, "_profile_measure", return_value=(.31, p)):
+                    out = ex.profile_iris(None, live, face, a, (i, 1., .17, (.34, p)), ref)
+                blue, green, red = map(int, out[52*scale, x*scale])
+                self.assertGreater(red, 85)
+                self.assertLess(green, 158)
+                # Both scales should remove at least half the original
+                # blue-red cast even when the small image is undersampled.
+                before = face[52*scale, x*scale].astype(int)
+                self.assertLess(2 * abs(blue - red), abs(before[0] - before[2]))
+                np.testing.assert_array_equal(out[:48*scale], face[:48*scale])
+                np.testing.assert_array_equal(out[57*scale:], face[57*scale:])
+
     def test_fast_closure_needs_two_drops_and_no_visible_iris(self):
         anchors, _, pts, face, live, _ = eye_scene()
         measurement = Mock()

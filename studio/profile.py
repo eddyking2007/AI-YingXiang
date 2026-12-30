@@ -220,7 +220,10 @@ class ProfileCheck:
     def refine_return(self, frame, primary, shifted, coarse, inset, *, workers=None, both_insets=False):
         """Resolve two confirmed current-frame views that failed ordinary alignment."""
         gate = _profile(primary)
-        if gate is None or agree(primary, inset) is None or agree(coarse, inset) is None:
+        if gate is None or agree(primary, inset) is None:
+            return None
+        consensus = agree(coarse, inset)
+        if consensus is None:
             return None
         height, visible = gate
         h, w = frame.shape[:2]
@@ -231,8 +234,17 @@ class ProfileCheck:
             return None
         # Two valid inset phases provide a stable scale. Check the complete
         # field at the intermediate 32-sample grid before combining them.
-        result, pair = self._sample_pair(frame, primary, gate, workers, detail=True, midscale=both_insets)
+        # If the live hints agree to the same precision as the detail
+        # pair, centre the grid on both confirmed phases. This avoids a
+        # phase-dependent shift in the visible eye during a small pan.
+        anchor = primary
+        if (both_insets and agree(primary, shifted) is not None
+                and np.linalg.norm(primary - shifted, axis=1).max() <= .06 * height):
+            anchor = consensus
+        result, pair = self._sample_pair(frame, anchor, gate, workers, detail=True, midscale=both_insets)
         if result is None or pair is None:
+            return None
+        if anchor is not primary and any(agree(primary, p) is None for p in pair):
             return None
         detail = agree(*pair)
         fine = agree(coarse, detail) if detail is not None else None
@@ -244,13 +256,25 @@ class ProfileCheck:
             # Neither inset phase should outweigh the other. Keep the
             # original agreement tests above and verify the new mean too.
             points = (coarse + inset + detail) / 3
-            if (np.linalg.norm(points[1] - points[0]) < 10
-                    or any(agree(points, p) is None for p in (coarse, inset, detail))):
+        estimates = [points]
+        if both_insets and _profile(shifted) is None:
+            # With no usable full-view profile, weight eye separation
+            # by squared sampling density (two 28 grids and one 32).
+            # Keep the midpoint, nose and lips fixed. Check both fits.
+            eyes = ((coarse[:2] + inset[:2]) * 28**2 + detail[:2] * 32**2) / (2 * 28**2 + 32**2)
+            change = ((eyes[1] - eyes[0]) - (points[1] - points[0])) * .5
+            points = points.copy()
+            points[0] -= change
+            points[1] += change
+            estimates.append(points)
+        for estimate in estimates:
+            if both_insets and (np.linalg.norm(estimate[1] - estimate[0]) < 10
+                                or any(agree(estimate, p) is None for p in (coarse, inset, detail))):
                 return None
-        for hint in (primary, shifted):
-            error = np.linalg.norm(points - hint, axis=1) / height
-            if error.max() > .16 or error[visible] > .12:
-                return None
+            for hint in (primary, shifted):
+                error = np.linalg.norm(estimate - hint, axis=1) / height
+                if error.max() > .16 or error[visible] > .12:
+                    return None
         self.reject_multiple(frame, workers=workers, returning=points[2])
         if both_insets:
             # An isolated small background face can fall between detector

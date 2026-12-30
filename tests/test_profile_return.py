@@ -62,6 +62,41 @@ class ProfileReturnTests(TestCase):
             self.locate(shifted=True)
         self.check.detector.setScoreThreshold.assert_called_with(.60)
 
+    def test_narrow_hint_preserves_eye_centre_while_using_finer_spacing(self):
+        p = self.primary
+        detail = p.copy()
+        detail[:2, 0] = [155, 179]
+        self.check._sample_pair.return_value = profile.agree(p, detail), (detail, detail)
+        mean = (2 * p + detail) / 3
+        with self.assertRaises(swap.DetectionMiss):
+            swap._align(self.frame, mean, 128)
+        points = self.check.refine_return(self.frame, p, self.narrow, p, p, both_insets=True)
+        swap._align(self.frame, points, 128)
+        np.testing.assert_allclose(points[:2].mean(0), mean[:2].mean(0))
+        np.testing.assert_array_equal(points[2:], mean[2:])
+        self.assertLess(points[1, 0] - points[0, 0], 24)
+        self.assertEqual(self.check.detector.detect.call_count, 2)
+
+    def test_only_close_live_hints_allow_sampling_from_both_insets(self):
+        p = self.primary
+        inset = p + [4, 0]
+        for distance, expected in ((2, p + [2, 0]), (7, p)):
+            self.check.refine_return(self.frame, p, p + [distance, 0], p, inset, both_insets=True)
+            np.testing.assert_array_equal(self.check._sample_pair.call_args.args[1], expected)
+        self.assertEqual(self.check._sample_pair.call_count, 2)
+
+    def test_centred_sampling_cannot_overrule_an_original_visible_eye_conflict(self):
+        p = self.primary
+        detail = p.copy()
+        detail[1, 0] += 13
+        anchor = p + [2, 0]
+        self.assertIsNone(profile.agree(p, detail))
+        result = profile.agree(anchor, detail)
+        self.assertIsNotNone(result)
+        self.check._sample_pair.return_value = result, (detail, detail)
+        self.assertIsNone(self.check.refine_return(self.frame, p, anchor, p, p + [4, 0], both_insets=True))
+        self.check.detector.detect.assert_not_called()
+
     def test_no_extra_sampling_after_success_missing_or_disputed_observations(self):
         wide = self.primary.copy()
         wide[:2, 0] = [155, 179]

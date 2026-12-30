@@ -57,7 +57,8 @@ def _photo_eye_colour(crop, anchors):
     values = []
     for i, side in enumerate((-1, 1)):
         eye, brow, dark, light = _eye_colour(crop, anchors[i], side)
-        if not (54 < dark <= light < 239 and -10 < min(eye, brow) and max(eye, brow) < 48):
+        # Cool lighting or blue brow makeup on the reference is intentional.
+        if not (54 < dark <= light < 239 and eye > -10 and brow >= -1 and max(eye, brow) < 48):
             return None
         values.append(eye - brow)
     if abs(values[0] - values[1]) > 14:
@@ -174,6 +175,20 @@ def _profile_eye_colour(face, crop, anchors, photo):
     mask = _smoothstep((light-49)/48) * _smoothstep((245-cv2.max(blue,red).astype(np.float32))/20)
     mask *= _smoothstep((red.astype(np.float32) - green + 3)/13) * _smoothstep((66 - abs(yellow))/20)
     delta = amount * mask * (lower - .20 * higher)
+    # A blue-grey streak can have almost equal red and green, so the skin
+    # mask above misses its centre. Require warm light in the live brow
+    # and a matching socket error. Taper to zero before the eyelid.
+    strength = _smoothstep((amount - .5) / 5) * _smoothstep((upper - brow - 4) / 6)
+    strength *= _smoothstep((upper - 5) / 6)
+    if strength > .01:
+        band = _smoothstep((v + 23) / 6) * _smoothstep((-v - 7) / 4)
+        band = band * _smoothstep((15 - abs(u)) / 7)
+        band *= _smoothstep((light - 55) / 38) * _smoothstep((233 - light) / 32)
+        band *= _smoothstep((red.astype(np.float32) - green + 9) / 8)
+        band *= _smoothstep((yellow + 24) / 10)
+        # Aim just above neutral and subtract only what the first pass missed.
+        repair = strength * band * np.clip(3 - yellow, 0, 16)
+        delta -= np.maximum(repair - amount * mask * .20 * higher, 0)
     diff = cv2.merge((delta, delta * .09, delta * -.55))
     fixed = face.copy()
     fixed[box] = cv2.add(patch, diff, dtype=cv2.CV_8U)
