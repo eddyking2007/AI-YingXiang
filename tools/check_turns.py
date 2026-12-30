@@ -341,29 +341,62 @@ def _core_bands(points, anchors):
     return centers[:, None] + rows[None, :, None, None] * down
 
 
+def _corner_sample(image, band, inverse, oval):
+    """Reject a truncated sampling window instead of padding with black."""
+    grid = cv2.transform(band.astype(np.float32), inverse)
+    if (not np.isfinite(grid).all() or (grid < 0).any()
+            or (grid >= np.array(image.shape[1::-1]) - 1).any()
+            or any(cv2.pointPolygonTest(oval, (float(x), float(y)), True) < 1
+                   for x, y in band[[0, -1]].reshape(-1, 2))):
+        return None
+    strip = cv2.remap(image, grid, None, cv2.INTER_LINEAR)
+    return cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+
 def _core_light(image, bands, points, matrix):
     """Sample uncompressed pixels. A lone dark dot cannot set a band's level."""
     inverse = cv2.invertAffineTransform(matrix)
     oval = points[_FACE_OVAL].astype(np.float32)
     values = []
     for band in bands:
-        grid = cv2.transform(band.astype(np.float32), inverse)
-        if (not np.isfinite(grid).all() or (grid < 0).any()
-                or (grid >= np.array(image.shape[1::-1]) - 1).any()
-                or any(cv2.pointPolygonTest(oval, (float(x), float(y)), True) < 1
-                       for x, y in band[[0, -1]].reshape(-1, 2))):
+        gray = _corner_sample(image, band, inverse, oval)
+        if gray is None:
             values.append(np.nan)
             continue
-        strip = cv2.remap(image, grid, None, cv2.INTER_LINEAR)
-        gray = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY).astype(np.float32)
         trough = (gray[:-2] + gray[1:-1] + gray[2:]).min(axis=0) / 3
         values.append(float(np.median(trough)))
     left, center, right = values
     return [center - left, center - right]
 
 
-def corner_cores(engine, mesh, original, output):
-    """Positive values mean a corner is darker than the centre of that seam."""
+def _corner_area(image, _bands, points, matrix):
+    """Percentage of the corner disk darker than the local skin by over 22 levels."""
+    inverse = cv2.invertAffineTransform(matrix)
+    oval = points[_FACE_OVAL].astype(np.float32)
+    left, right = points[[61, 291]]
+    along = right - left
+    down = np.float32([-along[1], along[0]])
+    # One grid step is 1% of this mouth's width. Tilt the skin strips with
+    # the lip axis so neither side borrows the opposite cheek's lighting.
+    v, u = np.mgrid[-27:28, -12:13]
+    disk = u * u + v * v <= 12 ** 2
+    offset = (u[..., None] * along + v[..., None] * down) / 100
+    values = []
+    for corner in (left, right):
+        gray = _corner_sample(image, corner + offset, inverse, oval)
+        if gray is None:
+            values.append(np.nan)
+            continue
+        # The two medians are centred at -23.5% and +23.5% of lip width.
+        top, bottom = [cv2.GaussianBlur(np.median(rows, axis=0)[None], (9, 1), 2)
+                       for rows in (gray[:8], gray[-8:])]
+        reference = (top + bottom) / 2 + (bottom - top) * v / 47
+        # Float blur may turn a constant strip of 95 into 95.000008.
+        values.append(float(100 * np.mean(np.round((reference - gray)[disk], 4) > 22)))
+    return values
+
+
+def _closed_corners(engine, mesh, original, output, metric):
     # The engine clears its registration on obstruction. Do not score a
     # covered frame or depend on another frame's generated landmarks.
     aligned = _alignment(engine, original)
@@ -381,10 +414,19 @@ def corner_cores(engine, mesh, original, output):
     after = _core_bands(target, anchors)
     if after is None or np.linalg.norm(before[:, 4, 4] - after[:, 4, 4], axis=1).max() > 6:
         return None
-    values = [_core_light(original, before, source, matrix),
-              _core_light(output, after, target, matrix)]
+    values = [metric(original, before, source, matrix), metric(output, after, target, matrix)]
     paired = np.isfinite(values).all(axis=0)
     return values if paired.any() else None
+
+
+def corner_cores(engine, mesh, original, output):
+    """Positive values mean a corner is darker than the centre of that seam."""
+    return _closed_corners(engine, mesh, original, output, _core_light)
+
+
+def corner_area(engine, mesh, original, output):
+    """Compare dark coverage around each image's own closed mouth corners."""
+    return _closed_corners(engine, mesh, original, output, _corner_area)
 
 
 def lip_contrast_changes(paired):
@@ -648,6 +690,8 @@ def main(argv=None):
                          help="compare each visible closed-mouth corner separately, excluding the seam")
     metrics.add_argument("--measure-corner-cores", action="store_true",
                          help="compare the ends and centre of a closed lip seam on near-frontal faces")
+    metrics.add_argument("--measure-corner-area", action="store_true",
+                         help="比较近正面闭嘴时左右嘴角暗区占比，分别按原片和成片的局部亮度测量")
     metrics.add_argument("--measure-profile-eye", action="store_true",
                          help="measure the visible eye on profiles and report zero-based clip frame numbers")
     metrics.add_argument("--return-at", type=int, action="append", default=[],
@@ -678,7 +722,7 @@ def main(argv=None):
         parser.error("请先在软件中准备并校验模型")
     engine = SwapEngine(args.models, provider="CPU" if args.cpu else "auto", enhance=True)
     mesh = engine._mesh
-    corners = args.measure_corners or args.measure_corner_cores
+    corners = args.measure_corners or args.measure_corner_cores or args.measure_corner_area
     measuring = args.measure_expression or args.measure_smile or args.measure_profile_eye or args.measure_chin or corners
     if measuring and mesh is None:
         parser.error("未加载表情检测模型，请先运行 python -m studio.mesh_model")
@@ -730,6 +774,8 @@ def main(argv=None):
         measure = corner_shadows
     elif args.measure_corner_cores:
         measure = corner_cores
+    elif args.measure_corner_area:
+        measure = corner_area
     contrast = args.measure_profile_lip or args.measure_profile_colour
 
     def observe(frame, result):
@@ -770,6 +816,10 @@ def main(argv=None):
             region = "近正面闭嘴唇缝（至少一端）"
             labels = ("画面左嘴角核心", "画面右嘴角核心")
             print("暗度为唇缝中央亮度减去该端亮度，正值表示嘴角更暗")
+        elif args.measure_corner_area:
+            region = "近正面闭嘴嘴角（至少一侧）"
+            print("各自以嘴宽的 12% 为半径，统计比同侧上下皮肤估算亮度低超过 22 级的面积占比。"
+                  "占比单位为 %，差值和变化单位为百分点。")
         frames = (i for i, state in enumerate(states, args.start) if state == "new")
         paired = [(i, v) for i, v in zip(frames, measurements) if v is not None]
         print(f"可测{region} {len(paired)}/{args.count} 帧，仅作明暗对照")
@@ -782,7 +832,7 @@ def main(argv=None):
                 continue
             peak, (_, level) = max(scores, key=lambda item: item[1][1])
             medians = np.median([v for _, v in scores], axis=0).round(2)
-            unit = "暗度" if args.measure_corner_cores else "对比度"
+            unit = "暗区占比" if args.measure_corner_area else "暗度" if args.measure_corner_cores else "对比度"
             print(f"{label}{unit}中位数，原片、输出 {medians}，输出最高 {level:.2f}，第 {peak} 帧")
             if corners:
                 excess = [(i, b - a) for i, (a, b) in scores]

@@ -19,6 +19,10 @@ _CURVES = (
 _ENDS = np.array([[33, 133], [362, 263], [61, 291]])
 _TOP = np.array([[160, 159, 158], [385, 386, 387], [82, 13, 312]])
 _BOTTOM = np.array([[144, 145, 153], [380, 374, 373], [87, 14, 317]])
+_BROWS = (
+    ([70, 63, 105, 66, 107], [46, 53, 52, 65, 55]),
+    ([336, 296, 334, 293, 300], [285, 295, 282, 283, 276]),
+)
 # Skip the short, frequently folded segments immediately next to each corner.
 _OUTER_LIPS = (
     [61, 40, 39, 37, 0, 267, 269, 270, 291],
@@ -592,8 +596,53 @@ def _light_lips(face, points, photo, weight, closed=0.):
     patch[:] = cv2.add(patch, np.dstack((lift, lift * .91, lift * 1.18)), dtype=cv2.CV_8U)
 
 
+def _taper_shadow(face, point, mid, trough, center, other, weight):
+    """Narrow a diffuse wedge without erasing a thin, closed crease."""
+    direction = mid - point
+    length = np.linalg.norm(direction)
+    if not 8 < length < 25:
+        return
+    scale = len(face) // 128
+    dx, dy = direction / length
+    # Probe across the crease, excluding its central line. Estimate light
+    # from this end alone so a side-lit face can keep its natural slope.
+    columns = np.arange(-3, 4, dtype=np.float32)[:, None]
+    rows = np.float32([-6.5, -5.5, -3, -2.5, -2, 2, 2.5, 3, 5.5, 6.5])[:, None, None]
+    grid = point + columns * (dx, dy) + rows * (-dy, dx)
+    probes = cv2.remap(face, np.float32((grid + .5) * scale - .5), None, cv2.INTER_LINEAR)
+    lum = cv2.cvtColor(probes, cv2.COLOR_BGR2GRAY)
+    a, b = cv2.mean(lum[:2])[0], cv2.mean(lum[-2:])[0]
+    skin = (a + b) * .5
+    if not 40 < skin < 230:
+        return
+    # Ordinary lip colour can span a wide area too. Require either an
+    # unusually dark trough for this skin or an isolated dip on just
+    # this side. Leave paired knots to the seam correction below.
+    deep = ease((.565 - trough / skin) / .14)
+    isolated = ease((center - trough + .5) / 4) * ease(((other - center) / skin - .125) / .06)
+    # If even the opposite crease is as bright as the skin here, side
+    # lighting can explain the asymmetry. Still allow a very deep shadow.
+    isolated *= ease((1.02 - other / skin) / .10)
+    broad = 1 - cv2.mean(lum[2:-2])[0] / skin
+    confidence = weight * max(deep, isolated) * ease((broad - .034) / .068)
+    confidence *= ease((.4 - abs(a - b) / skin) / .22)
+    if confidence < .01:
+        return
+    cx, cy = map(int, np.rint(point))
+    patch = face[(cy-8)*scale:(cy+8)*scale, (cx-8)*scale:(cx+8)*scale]
+    x, y = _grid(16, 16, scale)
+    u, v = x + cx - 8 - point[0], y + cy - 8 - point[1]
+    along, across = u * dx + v * dy, v * dx - u * dy
+    axis = ease((5.6 + along) / 3) * ease((6.4 - along) / 4.4)
+    band = ease((5.4 - abs(across)) / 2.8) * (.43 + .57 * ease((abs(across) - .18) / 1.5))
+    local = skin + across * np.float32((b - a) / 12)
+    deficit = np.maximum(0, .895 * local - cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY))
+    lift = np.minimum(18., .77 * deficit**2 / (deficit + 7)) * axis * band * np.float32(confidence)
+    cv2.add(patch, cv2.cvtColor(lift, cv2.COLOR_GRAY2BGR), dst=patch, dtype=cv2.CV_8U)
+
+
 def _closed_ends(face, points, anchors, photo, closed):
-    """Ease two dark knots relative to the centre of this generated seam."""
+    """Handle broad shadows separately from paired dark points on the seam."""
     if not closed or photo is None:
         return
     yaw = abs(anchors[2, 0] - anchors[:2, 0].mean())
@@ -615,7 +664,10 @@ def _closed_ends(face, points, anchors, photo, closed):
 
     level = trough(mid)
     inset = .04 * (right - left)
-    brighter = max(trough(left + inset), trough(right - inset))
+    low_left, low_right = trough(left + inset), trough(right - inset)
+    _taper_shadow(face, left, mid, low_left, level, low_right, confidence)
+    _taper_shadow(face, right, mid, low_right, level, low_left, confidence)
+    brighter = max(low_left, low_right)
     # A single naturally shaded side should not trigger bilateral relief.
     confidence *= ease((level - brighter + 6) / 6)
     if confidence < .01:
@@ -932,6 +984,57 @@ def _pull_corners(face, points, lift, pull):
     patch[:] = cv2.remap(patch, tx, ty, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
 
 
+def _brow_glints(result, generated, anchors):
+    """Soften a narrow reflection between the generated brow and upper lid."""
+    span = anchors[1, 0] - anchors[0, 0]
+    shift = abs(anchors[2, 0] - anchors[:2, 0].mean())
+    pose = float(ease((span - 31) / 3) * ease((9 - shift) / 3))
+    if not pose or result.shape not in ((128, 128, 3), (512, 512, 3)):
+        return
+    scale = len(result) // 128
+    grid_x, grid_y = _grid(28, 33, scale)
+    kernel = np.ones((2 * scale + 1, 1), np.uint8)
+    for index, (upper, lower) in enumerate(_BROWS):
+        curves = generated[upper], generated[lower], generated[_CURVES[index][0]]
+        top, bottom, lid = curves
+        left = 29 + 38 * index
+        if (any(np.any(np.diff(c[:, 0]) <= 0) or c[:, 1].min() < 29 or c[:, 1].max() >= 57
+                or c[0, 0] < left or c[-1, 0] >= left + 33 for c in curves)
+                or not 10 < lid[-1, 0] - lid[0, 0] < 21
+                or not 12 < top[-1, 0] - top[0, 0] < 32
+                or np.any(bottom[:, 1] <= top[:, 1])
+                or np.max(abs((lid[0] + lid[-1]) * .5 - anchors[index])) > 6):
+            continue
+        patch = result[29 * scale:57 * scale, left * scale:(left + 33) * scale]
+        gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+        # A vertical opening rejects broad illumination and isolated edges.
+        ridge = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel).astype(np.float32)
+        if ridge.max() <= 20:
+            continue
+        x, y = grid_x[0] + left, grid_y[:, :1] + 29
+        high, low, eye = (np.interp(x, *c.T).astype(np.float32) for c in curves)
+        across = ease((x - lid[0, 0] + 4) / 4) * ease((lid[-1, 0] - x + 4) / 4)
+        safe = across * ease((eye - y - .75) / 1.25)
+        skin = safe * ease((y - low + .15) / 1.5) * ease((eye - low - 3) / 2)
+        support = np.sum(ease((ridge - 12) / 24) * skin)
+        if support <= 1:  # A single bright pixel cannot establish a seam.
+            continue
+        area = support / scale**2
+        gain = pose * ease(((ridge * skin).max() - 20) / 20) * ease((area - .7) / 3)
+        if gain < .005:
+            continue
+        peak = cv2.dilate(ridge, np.ones((scale | 1, scale | 1), np.uint8))
+        strength = .66 * gain * ease((peak - 10) / 23) * skin
+        excess = cv2.morphologyEx(patch, cv2.MORPH_TOPHAT, kernel).astype(np.float32)
+        patch[:] = cv2.subtract(patch, np.clip(excess - 5, 0, 56) * strength[:, :, None], dtype=cv2.CV_8U)
+        # Only a confirmed reflection can soften the accompanying dark split.
+        brow = safe * ease((y - high + 1) / 1.6) * ease((low - y + 2) / 1.6)
+        weight = .85 * gain * brow * ease((85 - gray.astype(np.float32)) / 29)
+        smooth = cv2.GaussianBlur(patch, (0, 0), 1.35 * scale, sigmaY=.64 * scale)
+        delta = cv2.subtract(smooth, patch, dtype=cv2.CV_32F)
+        patch[:] = cv2.add(patch, np.clip(delta, -15, 17) * weight[:, :, None], dtype=cv2.CV_8U)
+
+
 def _wide_eyes(live, generated, source, target, anchors):
     """Only expand real, visible eyelids during a bilateral brow raise."""
     no_change = (1., 1.)
@@ -978,6 +1081,7 @@ def retarget(face, live, generated, anchors, tone, previous=None, photo=None):
     if not weight:
         return face, None
     result = face.copy()
+    _brow_glints(result, generated, anchors)
     closed = ease((.069 - max(source[0][2], target[0][2])) / .045)
     _light_lips(result, generated, photo, weight, closed)
     widen = _wide_eyes(live, generated, source[0], target[0], anchors)

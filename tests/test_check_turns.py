@@ -336,11 +336,69 @@ class CornerCoreTests(TestCase):
         image[91:94, 73:80] = right
         return image
 
-    def measure(self, target, image=None):
+    def measure(self, target, image=None, *, metric=turns.corner_cores):
         alignment = self.anchors, self.source, self.matrix
         with (patch.object(turns, "_alignment", return_value=alignment),
               patch.object(turns.expression, "measure", side_effect=[self.points, target])):
-            return turns.corner_cores(None, None, self.source, self.source if image is None else image)
+            return metric(None, None, self.source, self.source if image is None else image)
+
+    def test_corner_area_follows_each_grid_and_uses_local_light(self):
+        # Each corner has a different background, and the output shifts by
+        # five pixels. Compare coverage, not the single darkest pixel.
+        self.source[:] = 170
+        self.source[:, 64:] = 95
+        self.source[91:94, 48:51] = 130
+        face = self.source.copy()
+        face[89:96, 46:53] = 130
+        face[89:96, 76:83] = 73  # Exactly 22 levels below the right cheek.
+        shifted = self.points + np.float32([2, -5])
+        raw, out = self.measure(shifted, np.roll(face, (-5, 2), axis=(0, 1)), metric=turns.corner_area)
+        self.assertGreater(raw[0], 0)
+        self.assertGreater(out[0], raw[0])
+        self.assertEqual([raw[1], out[1]], [0., 0.])
+        face[88:97, 75:84] = 72
+        self.assertEqual(self.measure(self.points, face, metric=turns.corner_area)[1][1], 100.)
+        self.assertAlmostEqual(self.measure(self.points, face, metric=turns.corner_area)[1][0], out[0])
+
+    def test_corner_area_skips_open_mouth_obstruction_and_missing_skin(self):
+        with patch.object(turns.expression, "measure") as detect:
+            self.assertIsNone(turns.corner_area(Mock(_registration=None), None, self.source, self.source))
+            detect.assert_not_called()
+        bad = self.points.copy()
+        bad[14, 1] += 4
+        self.assertIsNone(self.measure(bad, metric=turns.corner_area))
+        # Keep the corners visible but move one skin strip outside the frame.
+        self.matrix[0, 2] = 47
+        values = np.asarray(self.measure(self.points, metric=turns.corner_area))
+        self.assertTrue(np.isnan(values[:, 0]).all())
+        self.assertTrue(np.isfinite(values[:, 1]).all())
+        self.matrix[1, 2] = 87
+        self.assertIsNone(self.measure(self.points, metric=turns.corner_area))
+
+    def test_corner_area_cli_reports_units_missing_sides_and_true_adjacent_frames(self):
+        def replay(*args, observe, **kwargs):
+            for _ in range(3):
+                observe(None, None)
+            return ["new", "hold", "new", "new"], {}, [0, 0]
+
+        args = [__file__, "--measure-corner-area", "--start", "30", "--count", "4"]
+        values = [[[1, np.nan], [99, np.nan]], [[2, 3], [4, 5]], [[3, np.nan], [7, np.nan]]]
+        with (patch.object(turns, "SwapEngine"), patch.object(turns, "verify", return_value=True),
+              patch.object(turns, "_portrait"), patch.object(turns, "replay", side_effect=replay),
+              patch.object(turns, "corner_area", side_effect=values + [None]*3),
+              redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO())):
+            with self.assertRaises(SystemExit):
+                turns.main(args + ["--measure-corner-cores"])
+            self.assertEqual(turns.main(args), 0)
+            self.assertEqual(turns.main(args), 1)
+        text = stdout.getvalue()
+        self.assertIn("百分点", text)
+        self.assertIn("画面左嘴角暗区占比中位数", text)
+        self.assertIn("画面右嘴角可测 1/4", text)
+        self.assertIn("画面左嘴角最大变化 2.00，第 32 → 33 帧", text)
+        self.assertIn("画面右嘴角无连续可测帧", text)
+        self.assertIn("画面左嘴角可测 0/4", text)
+        self.assertNotIn("nan", text.lower())
 
     def test_signed_darkness_follows_the_output_grid_and_ignores_a_single_dot(self):
         face = np.roll(self.image(60, 90, 110), (-5, 2), axis=(0, 1))
