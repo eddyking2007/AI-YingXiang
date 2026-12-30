@@ -34,12 +34,47 @@ class ProfileReturnTests(TestCase):
         check._sample_pair = Mock(return_value=(profile.agree(self.primary, detail), (detail, detail)))
         check.confirm = Mock(return_value=self.primary)
 
-    def locate(self):
+    def locate(self, *, shifted=False):
         engine = swap.SwapEngine.__new__(swap.SwapEngine)
         engine._profile = self.check
         engine._live_side = swap._LIVE_GPU
-        engine._locate = Mock(side_effect=[self.primary, self.primary, swap._NarrowEyes(self.narrow)])
+        last = self.primary if shifted else swap._NarrowEyes(self.narrow)
+        engine._locate = Mock(side_effect=[self.primary, self.primary, last])
         return engine._locate_live(self.frame)
+
+    def test_two_confirmed_insets_recheck_the_whole_field_before_rendering(self):
+        self.frame[:] = np.random.default_rng(45).integers(80, 160, self.frame.shape, dtype=np.uint8)
+        with patch.object(swap, 'foreground', return_value=None):
+            points, _, _ = self.locate(shifted=True)
+        np.testing.assert_allclose(points[:2, 0], [155, 179])
+        self.assertTrue(self.check._sample_pair.call_args.kwargs['midscale'])
+        sizes = self.check.detector.setInputSize.call_args_list
+        self.assertEqual([c.args[0] for c in sizes], [(768, 432), (640, 360)])
+        self.frame[203:266, 151:208] = 90
+        with self.assertRaises(swap.ObscuredFace):
+            self.locate(shifted=True)
+
+    def test_distant_face_only_visible_on_second_grid_vetoes_recovery(self):
+        other = self.main.copy()
+        other[0, [0, 2, 3, 14]] = [470, 18, 23, .08]
+        self.check.detector.detect.side_effect = [(None, self.main), (None, np.vstack((self.main, other)))]
+        with self.assertRaisesRegex(ValueError, '单人'):
+            self.locate(shifted=True)
+        self.check.detector.setScoreThreshold.assert_called_with(.60)
+
+    def test_no_extra_sampling_after_success_missing_or_disputed_observations(self):
+        wide = self.primary.copy()
+        wide[:2, 0] = [155, 179]
+        self.check.confirm.side_effect = [self.primary, wide]
+        np.testing.assert_array_equal(self.locate(shifted=True)[0], wide)
+        for gap in range(3):
+            observations = [self.primary] * 3
+            observations[gap] = None
+            self.check.confirm.side_effect = observations
+            with self.assertRaises(swap.DetectionMiss):
+                self.locate(shifted=True)
+        self.check._sample_pair.assert_not_called()
+        self.check.detector.detect.assert_not_called()
 
     def test_reconfirmed_view_passes_ordinary_geometry_and_foreground_checks(self):
         with patch.object(swap, 'foreground', return_value=None):

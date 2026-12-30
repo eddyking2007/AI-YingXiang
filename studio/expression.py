@@ -1393,7 +1393,22 @@ def _rendered_gap(net, image, anchors):
     gaps = (points[_BOTTOM[2]] - points[_TOP[2]]) @ np.float32([-dy, dx]) / (dx*dx + dy*dy)
     if gaps.min() < -.04 or gaps.max() > .8:
         return None
-    return float(abs(gaps).mean()), points
+    return float(abs(gaps).mean()), points, gaps
+
+
+def _opening_support(first, trial):
+    """Confidence in a retry, using the signed gap at each of three lip pairs."""
+    before = np.abs(first)
+    gain = trial - before
+    if gain.min() <= 0:
+        return 0.
+    # A single displaced landmark must not turn a closed seam into a mouth.
+    # For a nearly sealed first render even a doubling can be a small absolute
+    # gain. Require all three pairs to agree and floor the denominator at the
+    # smallest gap that the subsequent mouth reshape can use.
+    absolute = ease((np.median(gain) - .008) / .004)
+    growth = (trial / np.maximum(before, .005)).min()
+    return float(max(absolute, ease((growth - 1.5) * 2)))
 
 
 def recover_speech(net, crop, face, live, anchors, tone, render):
@@ -1426,7 +1441,10 @@ def recover_speech(net, crop, face, live, anchors, tone, render):
     else:
         second = render(patch)
     trial = _rendered_gap(net, second, anchors)
-    if trial is None or not first[0] + .008 < trial[0] <= gap * 1.4:
+    if trial is None or trial[0] > gap * 1.4:
+        return face
+    support = _opening_support(first[2], trial[2])
+    if not support:
         return face
     points = trial[1]
     if np.linalg.norm((points - first[1])[[61, 291]], axis=1).max() > 6:
@@ -1435,6 +1453,7 @@ def recover_speech(net, crop, face, live, anchors, tone, render):
     width = np.linalg.norm(points[291] - points[61])
     x, y = _grid(128, 128, 1)
     mask = ease((.52 * width - abs(x - center[0])) / 5) * ease((7 - abs(y - center[1])) / 3.8)
+    mask *= support
     return np.rint(face + (second.astype(np.float32) - face) * mask[:, :, None]).astype(np.uint8)
 
 

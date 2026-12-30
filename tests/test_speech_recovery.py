@@ -144,6 +144,48 @@ class SpeechRecoveryTests(TestCase):
             self.render.assert_called_once()
             self.assertIs(out, self.face)
 
+    def test_consistent_growth_from_a_sealed_mouth_survives_small_measurement_changes(self):
+        # At a mouth width of 32 px, both retries more than double the
+        # aperture but only the second exceeds a fixed .008 gain.
+        results = []
+        for width in (.38, .44):
+            self.render.reset_mock()
+            out = self.recover(mesh(mouth=.16), mesh(mouth=width))
+            self.render.assert_called_once()
+            self.assertIsNot(out, self.face)
+            results.append(out)
+        np.testing.assert_array_equal(*results)
+
+    def test_retry_rejects_noise_crossed_lips_and_single_point_growth(self):
+        for openings in ((.02, .02, .02), (.2, .21, .2), (.17, 2., .17),
+                         (.15, .45, .15), (.6, -.4, .6)):
+            with self.subTest(openings=openings):
+                trial = mesh(mouth=.16)
+                trial[expr._BOTTOM[2], 1] = trial[expr._TOP[2], 1] + openings
+                self.render.reset_mock()
+                result = self.recover(mesh(mouth=.16), trial)
+                self.assertIs(result, self.face)
+
+    def test_multiplying_a_near_zero_seam_does_not_recover_speech(self):
+        self.assertIs(self.recover(mesh(mouth=.01), mesh(mouth=.2)), self.face)
+
+    def test_absolute_support_is_continuous_at_the_old_gain_threshold(self):
+        initial = np.full(3, .017, dtype=np.float32)
+        weights = [expr._opening_support(initial, initial + gain)
+                   for gain in (.0079, .0081, .009, .010, .011, .013)]
+        self.assertEqual(weights[0], 0.)
+        self.assertLess(weights[1], .01)
+        self.assertEqual(weights[-1], 1.)
+        self.assertTrue(all(a < b for a, b in zip(weights, weights[1:])))
+
+    def test_support_ramps_up_for_consistent_small_gains(self):
+        initial = np.full(3, .006, dtype=np.float32)
+        weights = [expr._opening_support(initial, initial * factor)
+                   for factor in (1.4, 1.6, 1.75, 1.9, 2.1)]
+        self.assertEqual(weights[0], 0.)
+        self.assertEqual(weights[-1], 1.)
+        self.assertTrue(all(a < b for a, b in zip(weights, weights[1:])))
+
 
 class SpeechPipelineTests(TestCase):
     def setUp(self):

@@ -217,8 +217,8 @@ class ProfileCheck:
             if second is not None:
                 inspect_window(second)
 
-    def refine_return(self, frame, primary, shifted, coarse, inset, *, workers=None):
-        """Resolve a narrow shifted hint from two confirmed current-frame views."""
+    def refine_return(self, frame, primary, shifted, coarse, inset, *, workers=None, both_insets=False):
+        """Resolve two confirmed current-frame views that failed ordinary alignment."""
         gate = _profile(primary)
         if gate is None or agree(primary, inset) is None or agree(coarse, inset) is None:
             return None
@@ -229,7 +229,9 @@ class ProfileCheck:
         # checks already ran, so never retry a rejection from that path.
         if not height <= gap < 1.5 * height or height * 448 < 32 * max(w, h):
             return None
-        result, pair = self._sample_pair(frame, primary, gate, workers, detail=True)
+        # Two valid inset phases provide a stable scale. Check the complete
+        # field at the intermediate 32-sample grid before combining them.
+        result, pair = self._sample_pair(frame, primary, gate, workers, detail=True, midscale=both_insets)
         if result is None or pair is None:
             return None
         detail = agree(*pair)
@@ -238,17 +240,28 @@ class ProfileCheck:
         if (points is None or np.linalg.norm(points[1] - points[0]) < 10
                 or agree(points, detail) is None or agree(points, coarse) is None):
             return None
+        if both_insets:
+            # Neither inset phase should outweigh the other. Keep the
+            # original agreement tests above and verify the new mean too.
+            points = (coarse + inset + detail) / 3
+            if (np.linalg.norm(points[1] - points[0]) < 10
+                    or any(agree(points, p) is None for p in (coarse, inset, detail))):
+                return None
         for hint in (primary, shifted):
             error = np.linalg.norm(points - hint, axis=1) / height
             if error.max() > .16 or error[visible] > .12:
                 return None
         self.reject_multiple(frame, workers=workers, returning=points[2])
+        if both_insets:
+            # An isolated small background face can fall between detector
+            # cells at 768. Require a single face at a second scale too.
+            self.reject_multiple(frame, workers=workers, returning=points[2], max_side=640)
         return points
 
-    def reject_multiple(self, frame, *, workers=None, returning=None):
+    def reject_multiple(self, frame, *, workers=None, returning=None, max_side=768):
         """Veto a distant second face without accepting any new location."""
         h, w = frame.shape[:2]
-        ratio = min(1., 768 / max(h, w))
+        ratio = min(1., max_side / max(h, w))
         size = (max(1, round(w * ratio)), max(1, round(h * ratio)))
         image = _reduce(frame, *size, workers)
         # As in _sample_pair, each pass sets its own input size. This is

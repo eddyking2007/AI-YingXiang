@@ -1338,6 +1338,46 @@ class SwapEngine:
                 views[side] = combined
         return views
 
+    def _calibrate_turns(self, sample, views):
+        """Probe the two full-turn inputs on the selected still, never on live frames."""
+        # A reliable embedding of a shifted crop can still be exaggerated
+        # by the generator at the end of the turn. Re-encode its output at
+        # the same 112px alignment as the original photograph.
+        if not views or np.ptp(sample) < 32:
+            return views
+        base = self._latent.astype(np.float32, copy=False)
+
+        def probe(vector):
+            prediction = self._predict_face(sample, vector.astype(self._latent.dtype), sample)
+            return self._encode_photo(prediction[:112, 8:120])
+
+        result = views.copy()
+        neutral = None
+        for side, view in views.items():
+            # Probe the normal full-profile range (gain up to 1.42 + .10).
+            projected = probe(1.5 * view)
+            score = float((projected * base).sum())
+            if not .50 < score < .82:
+                continue
+            weight = .35 * _smoothstep((.82 - score) / .12)
+            weight *= _smoothstep((score - .50) / .10)
+            # Near either limit, leave the original vector bit-exact.
+            # Even a tiny change can toggle pixels after quantization.
+            if weight < .01:
+                continue
+            if neutral is None:
+                neutral = probe(base)
+                confidence = float((neutral * base).sum())
+                if not .85 <= confidence <= 1.001:
+                    return views
+            # Transfer only a bounded part of the change observed when
+            # generating the original pose. Keep the direction-specific
+            # descriptor unit length so the live gain ramp is unchanged.
+            candidate = _normalized(view + np.float32(weight) * (neutral - base))
+            if (candidate * base).sum() >= .86 and (candidate * view).sum() >= .98:
+                result[side] = candidate
+        return result
+
     def _turn_reference(self, anchors, gain):
         profile = getattr(self, "_profile_latent", None)
         if profile is None or gain <= 1.24:
@@ -1388,6 +1428,10 @@ class SwapEngine:
         try:
             sample, matrix = _align(photo_bgr, points, 128)
             anchors = points @ matrix[:, :2].T + matrix[:, 2]
+            try:
+                self._turn_views = self._calibrate_turns(sample, self._turn_views)
+            except Exception:
+                _LOG.warning("转头校准失败，继续使用原照片特征", exc_info=True)
             self._nose_tone = _photo_nose(sample, anchors)
             self._corner_colour = _corner_colour(sample, anchors)
             self._eye_colour = _photo_eye_colour(sample, anchors)
@@ -1497,7 +1541,7 @@ class SwapEngine:
         return points, crop, matrix
 
     def _inset_alignment(self, frame, primary, *, can_confirm=True, confirmed=None):
-        from .profile import _profile
+        from .profile import _profile, agree
 
         # At large yaw even a large face can project the eyes <10px apart.
         # These landmarks are a consistency check ONLY. Require two other
@@ -1577,14 +1621,36 @@ class SwapEngine:
             try:
                 crop, matrix = _align(frame, fused, 128)
             except DetectionMiss:
-                if phase or not can_shift:
-                    if can_confirm:
-                        result = self._edge_on_alignment(frame, primary, secondary, height, int(nose < 0), fused)
-                        if result is not None:
-                            return result
+                if not phase and can_shift:
+                    first_inset = fused
+                    continue
+                if not can_confirm:
                     raise
-                first_inset = fused
-                continue
+                result = self._edge_on_alignment(frame, primary, secondary, height, int(nose < 0), fused)
+                if result is not None:
+                    return result
+                # On a return, both inset phases can agree but still project
+                # the eyes too close together. Use the confirmed second grid
+                # as the sampling anchor. The full-frame hint only vetoes.
+                gap = np.minimum(primary, np.array(frame.shape[1::-1]) - 1 - primary).min()
+                if first_inset is None or not height <= gap < 1.5 * height:
+                    raise
+                points = self._profile.refine_return(
+                    frame, secondary, primary, fused, first_inset,
+                    workers=getattr(self, "_workers", None), both_insets=True)
+                if points is None or (confirmed is not None and agree(confirmed, points) is None):
+                    raise
+                crop, matrix = _align(frame, points, 128)
+                _check_frame_margin(frame.shape, points, matrix, False)
+                landmarks = points @ matrix[:, :2].T + matrix[:, 2]
+                visible = int(nose < 0)
+                for i in (visible, 2, 3 + visible):
+                    patch = cv2.getRectSubPix(crop, (7, 7), tuple(landmarks[i]))
+                    if np.ptp(patch, axis=(0, 1)).max() <= 3:
+                        raise ObscuredFace("面部遮挡过多，请移开遮挡物")
+                if foreground(crop, _soft_alpha()) is not None:
+                    raise ObscuredFace("面部遮挡过多，请移开遮挡物")
+                return points, crop, matrix
             return fused, crop, matrix
 
     def _edge_on_alignment(self, frame, primary, secondary, height, visible, fused=None):
