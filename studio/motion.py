@@ -179,6 +179,7 @@ class Registration:
     rigid: float = 0.
     turn_lead: float = 0.
     smile: tuple[float, float, float] | None = None
+    stubble_edges: np.ndarray | None = None
 
     @classmethod
     def remember(cls, crop, points, matrix, shape):

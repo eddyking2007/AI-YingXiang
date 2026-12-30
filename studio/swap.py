@@ -24,7 +24,7 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 
-from . import expression, mesh_model
+from . import expression, mesh_model, stubble
 from .glints import remove_glints
 from .motion import Registration, match_exposure, side_view
 from .occlusion import ObscuredFace, draw_foreground, foreground
@@ -714,15 +714,21 @@ def _grain_gain():
     return _smoothstep((50 - span) / 25) * (0.86 / 255)
 
 
-def _grain_detail(original, transform, size):
-    gray = cv2.cvtColor(original, cv2.COLOR_BGR2GRAY)
+def _grain_detail(original, transform, size, *, offset=(0, 0)):
+    # The 7x7 blur needs three pixels on every side of the visible mask.
+    # Clip the halo at the same frame edges as the full-size filter.
+    left, top = offset
+    right, bottom = size
+    x, y = max(0, left - 3), max(0, top - 3)
+    gray = cv2.cvtColor(original[y:bottom + 3, x:right + 3], cv2.COLOR_BGR2GRAY)
+    active = np.s_[top - y:bottom - y, left - x:right - x]
     low = cv2.GaussianBlur(gray, (7, 7), 1.35)
     # Preserve texture, not contours. Keep strong edges out of the band,
     # e.g. if an occluder or a raised eyebrow crosses the sample area.
     span = cv2.dilate(gray, None, iterations=2) - cv2.erode(gray, None, iterations=2)
-    gain = cv2.warpAffine(_skin_zones(), transform, size).astype(np.float32)
-    gain *= cv2.LUT(span, _grain_gain())
-    detail = np.clip(cv2.subtract(gray, low, dtype=cv2.CV_32F), -8, 8) * gain
+    gain = cv2.warpAffine(_skin_zones(), transform, size)[top:, left:].astype(np.float32)
+    gain *= cv2.LUT(span[active], _grain_gain())
+    detail = np.clip(cv2.subtract(gray[active], low[active], dtype=cv2.CV_32F), -8, 8) * gain
     return _bgr_field(detail)
 
 
@@ -734,6 +740,7 @@ class _Background(NamedTuple):
     outside: np.ndarray
     detail: np.ndarray | None
     interior: bool
+    offset: tuple[int, int]
 
 
 def _background(frame, transform, alpha):
@@ -749,30 +756,32 @@ def _background(frame, transform, alpha):
     size = (int(right - x), int(bottom - y))
     alpha = _soft_alpha() if alpha is None else alpha
     mask = cv2.warpAffine(alpha, inv, size)
-    # Avoid resampling empty corners of a rotated face. Keep the same
-    # origin for subpixel interpolation and the radius of the grain filter.
+    # Blend only the matte's bounding box. Keep the original warp origin
+    # for both the texture and the face to preserve subpixel interpolation.
     left, top, width, height = cv2.boundingRect(mask)
     if not width:
         raise ValueError("人脸未成功替换，已暂停输出")
-    mask = mask[:top + height + 3, :left + width + 3]
+    area = np.s_[top:top + height, left:left + width]
+    weight = _bgr_field(mask[area])
     original = frame[y:y + mask.shape[0], x:x + mask.shape[1]]
-    detail = _grain_detail(original, inv, mask.shape[::-1]) if min(size) >= 190 else None
-    weight = _bgr_field(mask)
-    outside = cv2.multiply(original, 255 - weight, scale=1 / 255)
+    outside = cv2.multiply(original[area], 255 - weight, scale=1 / 255)
+    detail = None
+    if min(size) >= 190:
+        detail = _grain_detail(original, inv, (left + width, top + height), offset=(left, top))
     # One pixel for linear mask interpolation plus two for the cubic
     # face kernel guarantees zero weight wherever a border tap is needed.
     ax, ay, aw, ah = cv2.boundingRect(alpha)
     interior = alpha.shape == (128, 128) and min(ax, ay, 128 - ax - aw, 128 - ay - ah) >= 3
-    return _Background(x, y, inv, weight, outside, detail, interior)
+    return _Background(x + left, y + top, inv, weight, outside, detail, interior, (left, top))
 
 
 def _composite(frame: np.ndarray, face: np.ndarray, transform: np.ndarray, alpha=None,
                *, prepared=None) -> np.ndarray:
-    x, y, inv, weight, outside, detail, interior = (
+    x, y, inv, weight, outside, detail, interior, (left, top) = (
         prepared.result() if prepared is not None else _background(frame, transform, alpha)
     )
     height, width = weight.shape[:2]
-    size = (width, height)
+    size = (width + left, height + top)
     bottom, right = y + height, x + width
     if face.shape[0] != 128:
         # Pixel-centre convention for a 4x enlarged face, same 128-space mask.
@@ -784,7 +793,7 @@ def _composite(frame: np.ndarray, face: np.ndarray, transform: np.ndarray, alpha
     # Keep IPP's original path as its cubic kernel can depend on border mode.
     safe = interior and face.shape[:2] in ((128, 128), (512, 512)) and not cv2.ipp.useIPP()
     border = cv2.BORDER_CONSTANT if safe else cv2.BORDER_REPLICATE
-    patch = cv2.warpAffine(face, inv, size, flags=cv2.INTER_CUBIC, borderMode=border)
+    patch = cv2.warpAffine(face, inv, size, flags=cv2.INTER_CUBIC, borderMode=border)[top:, left:]
     original = frame[y:bottom, x:right]
     if detail is not None:
         patch = cv2.add(patch, detail, dtype=cv2.CV_8U)
@@ -901,6 +910,7 @@ class SwapEngine:
         self._lip_tone = None
         self._beard_limit = 0.
         self._chin_level = 0.
+        self._stubble = None
         self._eye_colour = None
         self._nose_tone = None
         self.status = "请选择一张单人正面照"
@@ -1050,6 +1060,7 @@ class SwapEngine:
         self._lip_tone = None
         self._beard_limit = 0.
         self._chin_level = 0.
+        self._stubble = None
         self._eye_colour = None
         self._nose_tone = None
         try:
@@ -1078,6 +1089,8 @@ class SwapEngine:
                 mesh = expression.measure(self._mesh, sample)
                 self._lip_tone = expression.photo_tone(sample, mesh, anchors)
                 self._beard_limit, self._chin_level = expression.photo_beard_limits(sample, mesh, anchors)
+                if self._beard_limit:
+                    self._stubble = stubble.reference(sample, mesh, photo_bgr, matrix)
         except Exception:
             _LOG.warning("无法完整测量参考照局部色调，保留未测区域原有效果", exc_info=True)
         self.status = "人脸已就绪"
@@ -1203,7 +1216,7 @@ class SwapEngine:
             anchors = points @ matrix[:, :2].T + matrix[:, 2]
             if obstruction is None and previous is not None:
                 anchors = previous.render_anchors(anchors)
-            live = generated = residual = smile = None
+            live = generated = residual = smile = stubble_edges = None
             model_input = crop
             beard = 0.
             if (getattr(self, "_mesh", None) is not None and obstruction is None
@@ -1289,6 +1302,10 @@ class SwapEngine:
                     )
                     if beard and residual is not None:
                         expression.relieve_chin_line(face, landmarks, self._chin_level, beard)
+                        if self._stubble is not None:
+                            stubble_edges = stubble.restore(
+                                face, landmarks, live, self._stubble, beard,
+                                previous.stubble_edges if previous is not None else None)
                     if residual is not None:
                         smile = expression.smile_corners(
                             face, live, landmarks, anchors, previous.smile if previous is not None else None)
@@ -1324,6 +1341,7 @@ class SwapEngine:
                 self._registration.rendered = anchors
                 self._registration.residual = residual
                 self._registration.smile = smile
+                self._registration.stubble_edges = stubble_edges
                 self._registration.gain = gain
                 self._registration.turn_lead = direction - gain
                 self._registration.lid_gaps = lid_gaps
