@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Retarget generated features using measured motion and optional photo shading."""
 
+from dataclasses import dataclass
 from functools import lru_cache
 
 import cv2
@@ -152,6 +153,106 @@ def _iris_position(band):
     return (pos + 11) / 40, float(dip[pos])
 
 
+@dataclass(frozen=True)
+class _EyeShading:
+    iris: np.ndarray | None
+    dim: np.ndarray | None
+
+
+def _photo_eye_shading(crop, points, index, band):
+    """Keep a small, exposure-independent luminance map for a dim profile."""
+    left, right = points[_ENDS[index]]
+    dx, dy = right - left
+    width = np.hypot(dx, dy)
+    x = points[468 + 5*index, 0]
+    upper = points[_TOP[index], 1].mean()
+    lower = points[_BOTTOM[index], 1].mean()
+    position, contrast = _iris_position(band)
+    if contrast < 14 or abs(position - (x - left[0]) / dx) > .12:
+        return None
+    u, v = _grid(33, 65, 1)
+    offset = (u - 32) * (width / 64)
+    y = .5 * (upper + lower) + offset * (dy / dx) + (v - 16) * ((lower - upper) / 20)
+    patch = cv2.remap(crop, x + offset, y, cv2.INTER_CUBIC)
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    white = float(np.percentile(gray[10:23, 8:57], 90))
+    if not 48 <= white <= 242:
+        return None
+    # Require a shaded centre with lighter pixels on both sides. A lash
+    # line, an overexposed glint or a uniform shadow is not enough.
+    shading = np.clip(gray / white, .24, 1.1)
+    core = shading[11:21, 28:37].mean()
+    flank = min(shading[12:22, 15:21].mean(), shading[12:22, 43:49].mean())
+    if core < .71 and flank > core + .07:
+        return shading
+    return None
+
+
+def _dim_iris(net, crop, face, anchors, eye, shading, dim):
+    """Follow the visible eye in deep shadow, reusing only photo contrast."""
+    i, weight, _, (opened, live) = eye
+    span = anchors[1, 0] - anchors[0, 0]
+    confidence = _dim_opening(crop, live, i, anchors[i], opened)
+    if confidence > 0 and dim is not None and dim.sample is not None and dim.sample[0] == i:
+        confidence = dim.sample[2]
+    strength = confidence * weight * ease((22 - span) / 5) * ease((span - 9) / 3)
+    if strength < .04:
+        return face
+    # Use the same below-lid probe as the opening check. The mesh alone
+    # tends towards the middle of a foreshortened eye.
+    a, b = live[_ENDS[i]]
+    probe = live.copy()
+    probe[:, 1] += .10 * np.linalg.norm(b - a)
+    position, _ = _iris_position(_eye_strip(crop, probe, i))
+    centre = (live[468 + 5*i, 0] - a[0]) / (b[0] - a[0])
+    strength *= ease((.36 - abs(position - centre)) / .09)
+    if strength < .04:
+        return face
+    small = cv2.resize(face, (128, 128), interpolation=cv2.INTER_AREA)
+    synthetic = _profile_measure(net, small, anchors[i], i)
+    if synthetic is None:
+        return face
+    gap, points = synthetic
+    band = _eye_strip(face, points, i)
+    level = float(band.mean())
+    # A bright lid next to a dark orbital edge can mimic a pupil at the
+    # end of the strip. Check the central third before adding contrast.
+    trough = np.minimum(band[5:18], band[23:36]) - band[14:27]
+    present = float(trough.max())
+    strength *= ease((gap - .09) / .045) * ease((.43 - gap) / .09)
+    strength *= ease((level - 53) / 19) * ease((122 - level) / 21)
+    strength *= ease((.32 - present / max(1., level)) / .10)
+    if strength < .04:
+        return face
+    left, right = points[_ENDS[i]]
+    dx, dy = right - left
+    width = np.hypot(dx, dy)
+    mid = (left[0] + right[0]) * .5
+    y = (points[_TOP[i], 1] + points[_BOTTOM[i], 1]).mean() * .5
+    if not (10 <= width <= 24 and dx > .85 * width and 16 < mid < 112 and 24 < y < 80):
+        return face
+    if dim is not None and dim.sample is not None and dim.sample[0] == i:
+        position = dim.gaze(i, opened, position)
+    x = left[0] + (.32 * centre + .68 * position) * dx
+    # Restrict shading to the measured lids. Outside the iris, gently
+    # remove excess skin colour without painting a white sclera.
+    scale = len(face) // 128
+    x0, y0 = round(mid) - 14, round(y) - 8
+    region = np.s_[y0*scale:(y0+17)*scale, x0*scale:(x0+29)*scale]
+    patch = face[region].astype(np.float32)
+    xx, yy = _grid(17, 29, scale)
+    u = (xx + x0 - mid) / width
+    v = (yy + y0 - y - u * dy) / (width * (.31 * gap + .69 * opened))
+    mask = ease((1.16 - np.hypot(2.26 * u, 1.61 * v)) / .55)
+    tone = cv2.remap(shading, 32 + 76 * (xx + x0 - x) / width, 18 + 17 * v,
+                     cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    light = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)[..., None]
+    change = (level * (.43 + .88 * tone))[..., None] - light - .58 * (patch - light)
+    result = face.copy()
+    result[region] = cv2.add(face[region], (.71 * strength * mask)[..., None] * change, dtype=cv2.CV_8U)
+    return result
+
+
 def photo_irises(crop, points):
     """Cache relative iris shading from the selected still, if clearly visible."""
     if points is None or points.shape != (478, 2) or not np.isfinite(points).all():
@@ -170,23 +271,33 @@ def photo_irises(crop, points):
             continue
         band = _eye_strip(crop, points, i)
         white = float(np.percentile(band, 86))
-        if not 85 <= white <= 242:
-            continue
-        # Trim the top and bottom of the disc to avoid picking up eyelashes.
-        patch = cv2.remap(crop, x + (u-15)*(rx/15), y + (v-15)*(.68*ry/15), cv2.INTER_CUBIC)
-        relative = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32) / white
-        if .08 < np.median(relative[10:21, 10:21]) < .84:
-            result[i] = np.clip(relative, .32, 1.)
+        dim = _photo_eye_shading(crop, points, i, band)
+        iris = None
+        if 85 <= white <= 242:
+            # Trim the top and bottom of the disc to avoid picking up eyelashes.
+            patch = cv2.remap(crop, x + (u-15)*(rx/15), y + (v-15)*(.68*ry/15), cv2.INTER_CUBIC)
+            relative = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32) / white
+            if .08 < np.median(relative[10:21, 10:21]) < .84:
+                iris = np.clip(relative, .32, 1.)
+        if dim is not None or iris is not None:
+            result[i] = _EyeShading(iris, dim)
     return result or None
 
 
-def profile_iris(net, crop, face, anchors, eye, irises):
+def profile_iris(net, crop, face, anchors, eye, irises, *, dim=None):
     """Restore missing contrast inside a washed-out, open synthetic eye."""
     if eye is None or not irises:
         return face
     i, weight, _, (opened, live) = eye
     span = anchors[1, 0] - anchors[0, 0]
     if i not in irises or not .21 < opened < .53 or not 9 < span < 31:
+        return face
+    reference = irises[i]
+    if span < 22 and reference.dim is not None:
+        result = _dim_iris(net, crop, face, anchors, eye, reference.dim, dim)
+        if result is not face:
+            return result
+    if reference.iris is None:
         return face
     position, contrast = _iris_position(_eye_strip(crop, live, i))
     strength = weight * ease((opened - .21) / .07) * ease((31 - span) / 4)
@@ -233,7 +344,7 @@ def profile_iris(net, crop, face, anchors, eye, irises):
     u = xx + np.float32(x - cx)
     v = yy + np.float32(y - cy) - u * (dy / dx)
     p, q = u / (.16 * width), v / (.22 * width)
-    shading = cv2.remap(irises[i], np.float32(15 + 15*p), np.float32(15 + 15*q),
+    shading = cv2.remap(reference.iris, np.float32(15 + 15*p), np.float32(15 + 15*q),
                         cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     mask = ease((1.25 - np.hypot(p, q)) / .66)
     mask *= ease((1.23 - np.abs(v) / (.5 * width * aperture)) / .55)

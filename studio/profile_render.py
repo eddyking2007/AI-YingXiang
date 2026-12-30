@@ -486,6 +486,83 @@ def _cheek_shadow(patch, live, projected, u, v, width, photo):
     return edge * support * np.clip(skin - projected, 0, amount)
 
 
+def _corner_colour(photo, points):
+    """Measure red-green contrast at both ends, away from the teeth."""
+    result = []
+    for side, (x, y) in zip((1, -1), points[3:]):
+        patch = cv2.getRectSubPix(photo, (6, 7), (float(x + .5 * side), float(y)))
+        b, g, r, _ = cv2.mean(patch)
+        result.append((r - g) / max(45., .114 * b + .587 * g + .299 * r))
+    return tuple(result)
+
+
+def _profile_chroma(face, crop, anchors, reference):
+    """Correct a green cast localized to the visible end of a profile lip."""
+    if reference is None:
+        return face
+    span = anchors[1, 0] - anchors[0, 0]
+    shift = anchors[2, 0] - anchors[:2, 0].mean()
+    if span >= 27 or abs(shift) <= 9:
+        return face
+    index = int(shift < 0)
+    x, y = anchors[3 + index]
+    if reference[index] <= .085 or not (38 <= x <= 90 and 80 <= y <= 103):
+        return face
+    side = 1 - 2 * index
+    z = len(face) // 128
+    # Check the reference and lighting before measuring a local departure
+    # from neighbouring generated skin. Do not 'correct' a coloured light.
+    live, _ = _skin_sample(crop, x, y)
+    if live < 6:
+        return face
+    mid, level = _skin_sample(face, x, y - 1, z)
+    if mid >= level * .19 or level < 34:
+        return face
+    skin, lum = _skin_sample(face, x - side * 8, y, z)
+    if skin < 12 or mid > skin * .58 or level >= lum * 1.10:
+        return face
+    cx, cy = round(x), round(y)
+    box = np.s_[(cy-10)*z:(cy+10)*z, (cx-10)*z:(cx+10)*z]
+    patch = face[box]
+    b, g, r = cv2.split(patch.astype(np.float32))
+    red = r - g
+    # Average over a patch to reject single-pixel upsampling fringes.
+    average = cv2.blur(red, (2 * z + 1,) * 2)
+    low = cv2.minMaxLoc(average[3*z:15*z, 5*z:15*z])[0]
+    if low >= 7:
+        return face
+    # A neutral patch can also be a grey beard. Require a green excess
+    # relative to blue as well as missing red in this same neighbourhood.
+    green = cv2.mean((g - b)[6*z:12*z, 7*z:13*z])[0]
+    if green <= 1:
+        return face
+    confidence = _smoothstep((reference[index] - .085) / .07) * _smoothstep((live - 6) / 8)
+    confidence *= _smoothstep((green - 1) / 3)
+    confidence *= _smoothstep((27 - span) / 6) * _smoothstep((abs(shift) - 9) / 4)
+    confidence *= _smoothstep((.58 - mid / skin) / .19)
+    confidence *= _smoothstep((.19 - mid / level) / .09)
+    confidence *= _smoothstep((7 - low) / 4) * _smoothstep((1.10 - level / lum) / .14)
+    u = ((np.arange(20 * z, dtype=np.float32) + .5) / z + cx - x - 10.5) * side
+    v = (np.arange(20 * z, dtype=np.float32)[:, None] + .5) / z + cy - y - 10.5
+    mask = _smoothstep((8 - abs(u)) / 3) * _smoothstep((8 - abs(v + 1)) / 3)
+    light = .114 * b + .587 * g + .299 * r
+    mask *= _smoothstep((light / lum - .35) / .23) * _smoothstep((1.06 - light / lum) / .18)
+    mask *= _smoothstep((18 - abs(b - g)) / 6)
+    # Scale warmth by local luminance. Do not tint a black seam, teeth or
+    # specular highlights. Brighten red only as much as the other channels
+    # can compensate at the same luminance.
+    target = light * min(.18, skin / lum * .74, reference[index])
+    delta = np.clip(target - red, 0, 28)
+    delta *= mask * confidence
+    if delta.max() < 1:
+        return face
+    out = face.copy()
+    # Add red-green contrast while preserving BT.601 luma and B-G.
+    darken = -.299 * delta
+    out[box] = cv2.add(patch, cv2.merge((darken, darken, .701 * delta)), dtype=cv2.CV_8U)
+    return out
+
+
 def _profile_corner(face, anchors, photo=None, *, crop=None):
     """Relieve a dark pit at the visible end after the frontal correction fades."""
     span = anchors[1, 0] - anchors[0, 0]

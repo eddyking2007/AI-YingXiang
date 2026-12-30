@@ -26,7 +26,63 @@ def dim_scene(index):
     return anchors, points, crop, face, retry
 
 
+def shaded_reference(points, x, index):
+    start = 468 + 5 * index
+    points[start+1:start+5] = [(x+3, 52), (x, 49), (x-3, 52), (x, 55)]
+    photo = np.full((128, 128, 3), 68, np.uint8)
+    photo[49:56, x-2:x+3] = 19
+    return photo
+
+
 class LowLightTests(TestCase):
+    def test_dark_photo_follows_live_gaze_and_reduces_pink_cast(self):
+        for i in (0, 1):
+            a, p, image, face, _ = dim_scene(i)
+            x = int(a[i, 0])
+            photo = shaded_reference(p, x, i)
+            refs = ex.photo_irises(photo, p)
+            self.assertIsNone(refs[i].iris)
+            self.assertEqual(refs[i].dim.shape, (33, 65))
+            self.assertFalse(np.shares_memory(refs[i].dim, photo))
+            for scale in (1, 4):
+                generated = face.repeat(scale, 0).repeat(scale, 1)
+                saved = generated.copy()
+                positions = []
+                for dx in (-2, 0, 2):
+                    camera = np.roll(image, dx, axis=1)
+                    live = (i, 1., .2, (.27, p))
+                    with patch.object(ex, "_profile_measure", return_value=(.24, p)):
+                        out = ex.profile_iris(None, camera, generated, a, live, refs)
+                    position, contrast = ex._iris_position(ex._eye_strip(out, p, i))
+                    self.assertGreater(contrast, 20)
+                    positions.append(position)
+                    _, green, red = out[52*scale, x*scale].astype(int)
+                    self.assertLess(red - green, 18)
+                    outside = np.ones(out.shape[:2], bool)
+                    outside[48*scale:57*scale, (x-8)*scale:(x+9)*scale] = False
+                    np.testing.assert_array_equal(generated, saved)
+                    np.testing.assert_array_equal(out[outside], saved[outside])
+                self.assertTrue(positions[0] < positions[1] < positions[2])
+
+    def test_no_photo_shading_on_blink_flat_light_or_existing_iris(self):
+        a, p, image, face, _ = dim_scene(0)
+        x = int(a[0, 0])
+        photo = shaded_reference(p, x, 0)
+        refs = ex.photo_irises(photo, p)
+        pupil = face.copy()
+        pupil[49:56, x-2:x+3] = 30
+        self.assertIsNone(ex.photo_irises(np.full_like(photo, 68), p))
+        for camera, target, opened, gap in (
+            (image, face, .12, .24), (image, face, .21, .24),
+            (image, face, .27, .07), (image, pupil, .27, .26),
+            (np.full_like(image, 95), face, .27, .24),
+            (image + 65, face, .27, .24),
+        ):
+            live = (0, 1., .2, (opened, p))
+            with patch.object(ex, "_profile_measure", return_value=(gap, p)):
+                out = ex.profile_iris(None, camera, target, a, live, refs)
+            self.assertIs(out, target)
+
     def test_only_generated_luminance_changes_and_both_directions_work(self):
         for i in (0, 1):
             anchors, points, crop, face, retry = dim_scene(i)

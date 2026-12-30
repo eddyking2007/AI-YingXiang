@@ -55,7 +55,7 @@ class IrisTests(TestCase):
             anchors, x, pts, white, live, photo = eye_scene(i)
             shading = ex.photo_irises(photo, pts)
             self.assertEqual(set(shading), {i})
-            self.assertFalse(np.shares_memory(shading[i], photo))
+            self.assertFalse(np.shares_memory(shading[i].iris, photo))
             for scale in (1, 4):
                 face = cv2.resize(white, (128*scale,)*2, interpolation=cv2.INTER_NEAREST)
                 before = face.copy()

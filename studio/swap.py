@@ -31,6 +31,7 @@ from .occlusion import ObscuredFace, draw_foreground, foreground
 from .profile import ProfileCheck, _RESIZE_STRIPS, _reduce
 from .profile_render import (
     _far_eye, _lash_dot, _nose_motion, _profile_corner, _profile_edge, _profile_lip,
+    _corner_colour, _profile_chroma,
     _closed_wing, _photo_eye_colour, _profile_cheek, _profile_eye_colour,
     _photo_nose, _profile_shadow, _profile_tip, _profile_tone, _smoothstep,
 )
@@ -897,6 +898,15 @@ def _correct_corners(face, corners):
     # the cavity in two. A short angular crease gets more correction.
     dark = _smoothstep((0.57 - relative) / 0.32)
     extent = cv2.blur(dark, (2 * scale + 1, 8 * scale + 1))
+    # Keep both reductions and the neighbourhood blur at their original
+    # size. Rows outside the lip band cannot change any output pixel.
+    _, top, _, count = cv2.boundingRect(cv2.compare(band, 0, cv2.CMP_GT))
+    if not count:
+        return face.copy()
+    rows = slice(top, top + count)
+    gray, band, extent, area = gray[rows], band[rows], extent[rows], area[rows]
+    # Skin and corner depend on x alone.
+    skin, corner = skin[:1], corner[:1]
     wide = _smoothstep((extent - 0.22) / 0.51)
     strength = 0.16 * closed + corner * (0.39 + 0.045 * closed)
     strength = strength * (1 - 0.35 * wide)
@@ -915,7 +925,7 @@ def _correct_corners(face, corners):
     warm = lift * (1 - _smoothstep((red - 12) / 26))
     adjustment = cv2.merge((lift - 0.02 * warm, lift - 0.20 * warm, lift + 0.40 * warm))
     result = face.copy()
-    result[box] = cv2.add(area, adjustment, dtype=cv2.CV_8U)
+    result[box][rows] = cv2.add(area, adjustment, dtype=cv2.CV_8U)
     return result
 
 
@@ -1195,6 +1205,7 @@ class SwapEngine:
         self._latent = self._profile_latent = None
         self._turn_views = {}
         self._lip_tone = None
+        self._corner_colour = None
         self._beard_limit = 0.
         self._chin_level = 0.
         self._stubble = None
@@ -1341,6 +1352,7 @@ class SwapEngine:
         self._latent = self._profile_latent = None
         self._turn_views = {}
         self._lip_tone = None
+        self._corner_colour = None
         self._beard_limit = 0.
         self._chin_level = 0.
         self._stubble = None
@@ -1367,6 +1379,7 @@ class SwapEngine:
             sample, matrix = _align(photo_bgr, points, 128)
             anchors = points @ matrix[:, :2].T + matrix[:, 2]
             self._nose_tone = _photo_nose(sample, anchors)
+            self._corner_colour = _corner_colour(sample, anchors)
             self._eye_colour = _photo_eye_colour(sample, anchors)
             if getattr(self, "_mesh", None) is not None:
                 mesh = expression.measure(self._mesh, sample)
@@ -1395,7 +1408,8 @@ class SwapEngine:
         # foreground test windows. A completely clipped patch over both
         # eyes or the nose supplies no evidence of a clear return.
         gap = np.minimum(points, np.array(frame.shape[1::-1]) - 1 - points).min()
-        if gap < 1.5 * np.linalg.norm(points[3:].mean(0) - points[:2].mean(0)):
+        height = np.linalg.norm(points[3:].mean(0) - points[:2].mean(0))
+        if gap < 1.5 * height:
             anchors = points[:3] @ matrix[:, :2].T + matrix[:, 2]
 
             def clipped(point):
@@ -1404,6 +1418,16 @@ class SwapEngine:
 
             if clipped(anchors[2]) or (clipped(anchors[0]) and clipped(anchors[1])):
                 if int(crop.max()) - int(crop.min()) > 60:
+                    raise ObscuredFace("面部遮挡过多，请移开遮挡物")
+        elif (height * 448 >= 32 * max(frame.shape[:2])
+              and np.linalg.norm(points[1] - points[0]) < .4 * height):
+            # In a deep profile only one eye and lip corner are visible.
+            # Check the original pixels even after colour-corrected detection.
+            anchors = points @ matrix[:, :2].T + matrix[:, 2]
+            near = int(anchors[2, 0] < anchors[:2, 0].mean())
+            for index in (near, 2, 3 + near):
+                patch = cv2.getRectSubPix(crop, (9, 9), tuple(anchors[index]))
+                if (patch == patch[0, 0]).all():
                     raise ObscuredFace("面部遮挡过多，请移开遮挡物")
         return points, crop, matrix
 
@@ -1431,10 +1455,14 @@ class SwapEngine:
                     pass
             if self._live_side != _LIVE_GPU:
                 raise
-            return self._inset_alignment(frame, points)
+            from .profile import _profile
+            can_confirm = confirmed is not None or _profile(points) is None
+            return self._inset_alignment(frame, points, can_confirm=can_confirm)
         return points, crop, matrix
 
-    def _inset_alignment(self, frame, primary):
+    def _inset_alignment(self, frame, primary, *, can_confirm=True):
+        from .profile import _profile
+
         # At large yaw even a large face can project the eyes <10px apart.
         # These landmarks are a consistency check ONLY. Require two other
         # valid measurements of the same face and a full geometry check.
@@ -1450,7 +1478,6 @@ class SwapEngine:
         # higher sampling density, only for a plausible single profile.
         if (40 <= height and np.rint(height) <= 48 and 512 * height >= 16 * max(frame.shape[:2])
                 and np.linalg.norm(primary[1] - primary[0]) >= 10):
-            from .profile import _profile
             clearance = np.minimum(primary, np.array(frame.shape[1::-1]) - 1 - primary).min()
             if clearance >= .30 * height and _profile(primary) is not None:
                 return self._small_profile_alignment(frame, primary, height)
@@ -1468,8 +1495,6 @@ class SwapEngine:
             try:
                 secondary = self._locate(view, self._live_side, inset=True, phase=phase)
             except _NarrowEyes as error:
-                if phase or not can_shift or np.linalg.norm(primary[1] - primary[0]) < 10:
-                    raise
                 secondary, narrow = error.points, error
             if nose > 0:
                 secondary = secondary[[1, 0, 2, 4, 3]]
@@ -1484,7 +1509,16 @@ class SwapEngine:
                 if ((secondary[1] - secondary[0]) @ across <= 0.05 * height**2
                         or (secondary[4] - secondary[3]) @ across <= 0.02 * height**2):
                     raise narrow
-                continue
+                if not phase and can_shift and np.linalg.norm(primary[1] - primary[0]) >= 10:
+                    continue
+            # If the hint itself is too narrow, confirm() has no valid
+            # geometry to sample. Never retry a weak or disputed observation.
+            if can_confirm and _profile(secondary) is None:
+                result = self._edge_on_alignment(frame, primary, secondary, height, int(nose < 0))
+                if result is not None:
+                    return result
+            if narrow is not None:
+                raise narrow
             fused = self._profile.confirm(frame, secondary, workers=getattr(self, "_workers", None), inset=True)
             if (fused is None or np.linalg.norm(fused[1] - fused[0]) < 10
                     or np.max(np.linalg.norm(fused - primary, axis=1)) > 0.16 * height):
@@ -1493,9 +1527,80 @@ class SwapEngine:
                 crop, matrix = _align(frame, fused, 128)
             except DetectionMiss:
                 if phase or not can_shift:
+                    if can_confirm:
+                        result = self._edge_on_alignment(frame, primary, secondary, height, int(nose < 0), fused)
+                        if result is not None:
+                            return result
                     raise
                 continue
             return fused, crop, matrix
+
+    def _edge_on_alignment(self, frame, primary, secondary, height, visible, fused=None):
+        """Confirm an interior profile using full-field auxiliary samples.
+
+        Narrow raw coordinates specify orientation and the sampling grid
+        only. Never render from them. Keep the ordinary alignment tests.
+        """
+        from .profile import _profile, agree
+
+        h, w = frame.shape[:2]
+        if ((fused is None and _profile(secondary) is not None)
+                or height * 448 < 32 * max(w, h)
+                or np.minimum(primary, [w - 1, h - 1] - primary).min() < 1.5 * height):
+            return None
+
+        # The hint may be foreshortened but must have the expected
+        # feature order, direction and tilt in both live detections.
+        for p in (primary, secondary):
+            eyes = p[:2].mean(0)
+            axis = p[3:].mean(0) - eyes
+            size = np.linalg.norm(axis)
+            down = axis / size
+            across = np.array([down[1], -down[0]])
+            eye, mouth, nose = (p[1] - p[0]) / size, (p[4] - p[3]) / size, (p[2] - eyes) / size
+            if not (.05 < eye @ across < .25 and .02 < mouth @ across < .20
+                    and abs(eye @ down) < .14 and abs(mouth @ down) < .14
+                    and .24 < abs(nose @ across) < .58 and .25 < nose @ down < .72
+                    and (nose @ across < 0) == visible):
+                return None
+
+        gate = height, visible
+
+        # Each pair covers the whole image at two grid phases. Both
+        # detections must be confident, single and consistent. If the
+        # original geometry was usable, require its agreement as well.
+        # Only an invalid hint makes agree(hint, observation) undefined
+        # by construction. In that case test the observations themselves.
+        def sample(detail):
+            result, pair = self._profile._sample_pair(
+                frame, secondary, gate, getattr(self, "_workers", None), detail=detail)
+            if pair is None or (fused is not None and result is None):
+                return None
+            first, second = pair
+            if np.linalg.norm(first - second, axis=1).max() > .06 * height:
+                return None
+            return agree(first, second)
+
+        fine = sample(True)
+        if fine is None:
+            return None
+        coarse = fused if fused is not None else sample(False)
+        if coarse is None:
+            return None
+        confirmed = agree(coarse, fine)
+        if confirmed is None or np.linalg.norm(confirmed[1] - confirmed[0]) < 10:
+            return None
+        for p in (primary, secondary):
+            error = np.linalg.norm(confirmed - p, axis=1)
+            if error.max() > .16 * height or error[visible] > .12 * height:
+                return None
+        try:
+            crop, matrix = _align(frame, confirmed, 128)
+        except DetectionMiss:
+            return None
+        if foreground(crop, _soft_alpha()) is not None:
+            return None
+        return confirmed, crop, matrix
 
     def _small_profile_alignment(self, frame, primary, height):
         from .profile import agree
@@ -1733,6 +1838,7 @@ class SwapEngine:
                 face = _profile_tip(face, crop, anchors)
                 face = _profile_shadow(face, crop, anchors)
                 face = _profile_corner(face, anchors, getattr(self, "_lip_tone", None), crop=crop)
+                face = _profile_chroma(face, crop, anchors, getattr(self, "_corner_colour", None))
                 face = _closed_wing(face, crop, anchors, live)
                 face = _nose_motion(face, anchors)
                 face = _profile_tone(face, crop, anchors, getattr(self, "_nose_tone", None), balance=balance)
@@ -1740,7 +1846,9 @@ class SwapEngine:
                 face = _profile_cheek(face, crop, anchors)
                 if eye is not None and getattr(self, "_irises", None) and self._mesh is not None:
                     try:
-                        face = expression.profile_iris(self._mesh, crop, face, anchors, eye.result(), self._irises)
+                        face = expression.profile_iris(
+                            self._mesh, crop, face, anchors, eye.result(), self._irises, dim=dim,
+                        )
                     except Exception:
                         _LOG.warning("眼部明暗复核失败，保留本帧合成结果", exc_info=True)
             if obstruction is not None:
@@ -1756,6 +1864,7 @@ class SwapEngine:
                 self._registration.turn_lead = direction - gain
                 self._registration.lid_gaps = lid_gaps
                 self._registration.dim_eye = dim.sample
+                self._registration.dim_position = dim.position
         except ValueError as error:
             self.tracking_miss = isinstance(error, DetectionMiss)
             self.status = _visibility_message(error, frame_bgr)

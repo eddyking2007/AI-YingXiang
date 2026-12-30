@@ -224,11 +224,23 @@ def _refine_similarity(old, new, flow):
 
 
 class DimEye:
-    """Keep a scalar contrast estimate for one verified open eye, never a patch."""
+    """Keep only contrast and gaze scalars for one verified open eye."""
 
     def __init__(self, previous):
         self.prior = previous.dim_eye if previous is not None and previous.rigid > .75 else None
+        self.previous_position = previous.dim_position if self.prior is not None else None
         self.sample = None
+        self.position = None
+
+    def gaze(self, index, opening, position):
+        # Damp subpixel noise only. A real glance must move on this frame.
+        if self.previous_position is not None:
+            side, gap, _ = self.prior
+            if side == index and abs(gap - opening) < .045:
+                delta = self.previous_position - position
+                position += delta * .82 * min(1., max(0., (.13 - abs(delta)) / .07))
+        self.position = position
+        return position
 
     def observe(self, index, opening, confidence):
         # Only called after the current iris and both lid estimates agree.
@@ -256,6 +268,7 @@ class Registration:
     rendered: np.ndarray | None = None
     rigid: float = 0.
     dim_eye: tuple[int, float, float] | None = None
+    dim_position: float | None = None
     turn_lead: float = 0.
     smile: tuple[float, float, float] | None = None
     stubble_edges: np.ndarray | None = None

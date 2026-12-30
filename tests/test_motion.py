@@ -190,6 +190,20 @@ class MotionTests(TestCase):
         self.history.rigid = .5
         self.assertEqual(DimEye(self.history).observe(0, .27, .1), .1)
 
+    def test_dim_eye_gaze_damps_noise_but_not_a_glance_or_reentry(self):
+        from studio.motion import DimEye
+
+        self.history.rigid = 1.
+        self.history.dim_eye = (0, .28, .9)
+        self.history.dim_position = .42
+        self.assertAlmostEqual(DimEye(self.history).gaze(0, .28, .47), .429)
+        for side, gap, position in [(0, .28, .7), (1, .28, .47), (0, .34, .47)]:
+            self.assertEqual(DimEye(self.history).gaze(side, gap, position), position)
+        self.assertIsNone(DimEye(self.history).position)
+        self.history.rigid = .2
+        self.assertEqual(DimEye(self.history).gaze(0, .28, .47), .47)
+        self.assertEqual(DimEye(None).gaze(0, .28, .47), .47)
+
     def test_previous_render_anchor_is_only_used_with_fresh_support(self):
         self.history.rendered = self.points + [1, 0]
         self.history.refine(self.crop, self.points, self.unit, self.shape)
