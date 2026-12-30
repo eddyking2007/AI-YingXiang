@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Retarget generated features using measured motion and optional photo shading."""
 
+from concurrent.futures import Future
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -836,26 +837,41 @@ def _side_lip(net, image, x, direction, offset):
     return corner, float(p[61, 1]), (top + bottom) * .5, bottom - top
 
 
-def profile_close(net, crop, face, anchors, *, history=None, colour=None):
-    """Match a spurious opening to a visibly closed profile."""
+def profile_samples(net, crop, anchors, history):
+    """Run camera probes serially on one mesh, preserving independent failures."""
+    def probe(fn, *args):
+        result = Future()
+        try:
+            result.set_result(fn(*args))
+        except Exception as exc:
+            result.set_exception(exc)
+        return result
+
+    eye = probe(profile_eye, net, crop, anchors)
+    lip = probe(_live_seam, net, crop, anchors, history)
+    return eye, lip
+
+
+def _live_seam(net, crop, anchors, history):
+    """Check the current camera view without changing the tracking state."""
     span = anchors[1, 0] - anchors[0, 0]
     shift = anchors[2, 0] - anchors[:2, 0].mean()
     if not (9 < span < 23 and abs(shift) > 11):
-        return face
+        return None
     direction = 1 if shift > 0 else -1
     x, y = map(float, anchors[4 if direction > 0 else 3])
     if not (40 < x < 90 and 81 < y < 103):
-        return face
+        return None
     strength = float(ease((23 - span) / 5) * ease((abs(shift) - 11) / 3))
     evidence = _seam_evidence(crop, x, y, direction)
     strength *= evidence
     if strength < .025:
-        return face
+        return None
     # Sample inside the live lip to avoid the background at the notch.
     # In the synthesis keep both protruding lips in the measuring window.
     live = _side_lip(net, crop, x, direction, -1.4)
     if live is None:
-        return face
+        return None
     _, end, seam, opened = live
     # A subpixel shift can move the reflection axis into the cheek and
     # leave a false gap in an otherwise still, closed profile. Only use
@@ -870,7 +886,17 @@ def profile_close(net, crop, face, anchors, *, history=None, colour=None):
             live = (*live[:3], opened)
     strength *= float(ease((3.15 - opened) / 1.35) * ease((6 - abs(seam - y)) / 2))
     if strength < .025 or abs(end - seam) > 5:
+        return None
+    return x, y, direction, live, strength
+
+
+def profile_close(net, crop, face, anchors, *, history=None, colour=None, measured=None):
+    """Match a spurious opening to a visibly closed profile."""
+    sample = measured.result() if measured is not None else _live_seam(net, crop, anchors, history)
+    if sample is None:
         return face
+    x, y, direction, live, strength = sample
+    _, _, seam, opened = live
     small = cv2.resize(face, (128, 128), interpolation=cv2.INTER_AREA)
     rendered = _side_lip(net, small, x, direction, 3.)
     if rendered is None:

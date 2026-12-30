@@ -292,7 +292,7 @@ class DimEye:
 
 @dataclass
 class Registration:
-    """Keep only the preceding successful 128px grey crop and geometry."""
+    """Only the last valid crop's gray values, geometry and local adjustments."""
     gray: np.ndarray
     anchors: np.ndarray
     shape: tuple
@@ -308,6 +308,7 @@ class Registration:
     turn_lead: float = 0.
     smile: tuple[float, float, float] | None = None
     stubble_edges: np.ndarray | None = None
+    tone: np.ndarray | None = None
 
     @classmethod
     def remember(cls, crop, points, matrix, shape):

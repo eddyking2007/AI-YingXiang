@@ -24,7 +24,7 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 
-from . import expression, mesh_model, stubble
+from . import expression, mesh_model, stubble, temporal
 from .glints import remove_glints
 from .motion import DimEye, ProfileSeam, Registration, match_exposure, side_view
 from .occlusion import ObscuredFace, draw_foreground, foreground
@@ -1817,12 +1817,11 @@ class SwapEngine:
                 if boost:
                     reference = reference * (1 + boost)
             workers = getattr(self, "_workers", None)
-            eye = None
+            eye = lip = probes = None
             if workers is not None and obstruction is None and getattr(self, "_mesh", None) is not None:
-                # A three-quarter view can need both eye and expression
-                # measurements. Use this idle mesh during generation, before
-                # measuring the generated face during restoration.
-                eye = workers.submit(expression.profile_eye, self._mesh, crop, anchors)
+                # Serialize both camera measurements on the idle mesh
+                # during generation. Verify the rendered lips only later.
+                probes = workers.submit(expression.profile_samples, self._mesh, crop, anchors, seam)
             zoom = _profile_zoom(anchors) if obstruction is None else None
             try:
                 face = self._predict_face(model_input, reference, crop, balance, zoom)
@@ -1833,12 +1832,14 @@ class SwapEngine:
                 checks.clear()
             finally:
                 # Even a failed swap cannot leave a mesh call running into
-                # the next frame. Optional errors stay with profile_blink.
-                if eye is not None and not eye.done():
-                    wait([eye])
+                # the next frame. Each probe has its own fallback below.
+                if probes is not None and not probes.done():
+                    wait([probes])
             if obstruction is None and getattr(self, "_mesh", None) is not None:
                 try:
-                    if eye is None:
+                    if probes is not None:
+                        eye, lip = probes.result()
+                    else:
                         eye = Future()
                         eye.set_result(expression.profile_eye(self._mesh, crop, anchors))
                     measured = eye.result()
@@ -1924,7 +1925,7 @@ class SwapEngine:
                 if getattr(self, "_mesh", None) is not None:
                     try:
                         face = expression.profile_close(
-                            self._mesh, crop, face, anchors, history=seam,
+                            self._mesh, crop, face, anchors, history=seam, measured=lip,
                             colour=getattr(self, "_lip_colour", None))
                     except Exception:
                         _LOG.warning("侧脸唇线复核失败，保留本帧合成结果", exc_info=True)
@@ -1937,9 +1938,13 @@ class SwapEngine:
                         _LOG.warning("眼部明暗复核失败，保留本帧合成结果", exc_info=True)
             if obstruction is not None:
                 face = draw_foreground(face, obstruction)
+            else:
+                gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+                face, field = temporal.stabilize(face, gray, previous)
             result = _composite(frame_bgr, face, matrix, mask, prepared=background)
             if obstruction is None:
                 self._registration = Registration.remember(crop, points, matrix, frame_bgr.shape)
+                self._registration.tone = field
                 self._registration.rendered = anchors
                 self._registration.residual = residual
                 self._registration.smile = smile

@@ -142,8 +142,15 @@ class ProfileCheck:
         # needed to retain 32 samples. Never change the measured height.
         if midscale:
             resize = min(1.0, 32 / gate[0], 512 / max(w, h))
+        elif detail:
+            # On an extreme turn the inset landmarks can measure taller
+            # than the first live estimate. Keep both at or below the
+            # 36-sample target so the near eye stays on a consistent
+            # grid. Agreement checks still use the original gate.
+            observed = np.linalg.norm(primary[3:].mean(0) - primary[:2].mean(0))
+            resize = min(1.0, 36 / max(gate[0], observed), 448 / max(w, h))
         else:
-            resize = min(1.0, (36 if detail else 28) / gate[0], 448 / max(w, h))
+            resize = min(1.0, 28 / gate[0], 448 / max(w, h))
         size = (round(w * resize), round(h * resize))
         if min(size) < 32:
             return None, None
