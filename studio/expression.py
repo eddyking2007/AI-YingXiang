@@ -1359,6 +1359,10 @@ def speech_input(crop, live, anchors, tone):
     strength = float(strength) * visibility(anchors) * _eye_support(live)
     if not strength:
         return crop
+    return _speech_patch(crop, live, strength)
+
+
+def _speech_patch(crop, live, strength):
     center = (live[13] + live[14]) * 0.5
     span = live[291] - live[61]
     width = np.linalg.norm(span)
@@ -1375,10 +1379,83 @@ def speech_input(crop, live, anchors, tone):
     gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
     fine = gray - cv2.GaussianBlur(gray, (11, 11), 2.2)
     lift = np.clip(fine * 1.4, -20, 35) + np.clip(95 - gray, 0, 45) * 0.48
-    lift *= strength * 0.9 * mask * ease((0.40 - abs(pos) / width) / 0.24)
+    lift *= min(strength, 2.75) * 0.9 * mask * ease((0.40 - abs(pos) / width) / 0.24)
     result = crop.copy()
     result[68:116, 28:100] = cv2.add(patch, cv2.cvtColor(lift, cv2.COLOR_GRAY2BGR), dtype=cv2.CV_8U)
     return result
+
+
+def _rendered_gap(net, image, anchors):
+    points = measure(net, image)
+    if points is None or _geometry(points, anchors) is None or _eye_support(points) < .8:
+        return None
+    dx, dy = points[291] - points[61]
+    gaps = (points[_BOTTOM[2]] - points[_TOP[2]]) @ np.float32([-dy, dx]) / (dx*dx + dy*dy)
+    if gaps.min() < -.04 or gaps.max() > .8:
+        return None
+    return float(abs(gaps).mean()), points
+
+
+def recover_speech(net, crop, face, live, anchors, tone, render):
+    """Retry only a collapsed opening. Both sides of the blend are generated."""
+    if (live is None or max(tone) > .62 or visibility(anchors) < .90
+            or abs(anchors[2, 0] - anchors[:2, 0].mean()) > 6):
+        return face
+    geometry = _geometry(live, anchors)
+    if geometry is None or _eye_support(live) < .9:
+        return face
+    gap = geometry[0][2]
+    eyes = geometry[1][:2]
+    if (not .078 < gap < .235
+            or np.linalg.norm(live[291] - live[61]) >= .86 * np.linalg.norm(eyes[0] - eyes[1])
+            or (live[_BOTTOM[2], 1] - live[_TOP[2], 1]).min() < 1.8):
+        return face
+    # Stretching a sealed seam cannot recover an opening. Give the same
+    # model one more view, without changing the pose or photo embedding.
+    first = _rendered_gap(net, face, anchors)
+    if first is None or first[0] > .018:
+        return face
+    strength = 2.22 + .93 * float(ease((.46 - min(tone)) / .12))
+    patch = _speech_patch(crop, live, strength)
+    # A dark opening can disappear consistently in the same orientation.
+    # Undo the reflection before measuring and blending the new prediction.
+    if max(tone) <= .4:
+        second = cv2.flip(render(cv2.flip(patch, 1)), 1)
+        if any(cv2.norm(second, src, cv2.NORM_INF) <= 1 for src in (patch, crop)):
+            return face
+    else:
+        second = render(patch)
+    trial = _rendered_gap(net, second, anchors)
+    if trial is None or not first[0] + .008 < trial[0] <= gap * 1.4:
+        return face
+    points = trial[1]
+    if np.linalg.norm((points - first[1])[[61, 291]], axis=1).max() > 6:
+        return face
+    center = (points[13] + points[14]) * .5
+    width = np.linalg.norm(points[291] - points[61])
+    x, y = _grid(128, 128, 1)
+    mask = ease((.52 * width - abs(x - center[0])) / 5) * ease((7 - abs(y - center[1])) / 3.8)
+    return np.rint(face + (second.astype(np.float32) - face) * mask[:, :, None]).astype(np.uint8)
+
+
+def soften_speech_glints(face, points, tone):
+    """Reduce thin bright spikes from restoration in a dim retried mouth."""
+    if points is None or max(tone) >= .42 or len(face) not in (128, 512):
+        return
+    center = (points[13] + points[14]) * .5
+    width = np.linalg.norm(points[291] - points[61])
+    scale = len(face) // 128
+    patch = face[72 * scale:112 * scale, 32 * scale:96 * scale]
+    x, y = _grid(40, 64, scale)
+    dx, dy = x + 32 - center[0], y + 72 - center[1]
+    mask = ease((.48 * width - abs(dx)) / 4) * ease((7 - abs(dy)) / 3)
+    gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
+    # An even kernel would shift a broad edge by one pixel at 128px.
+    kernel = np.ones((1, (3 * scale) | 1), np.uint8)
+    ridge = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel)
+    excess = np.clip(ridge.astype(np.float32) - 6, 0, 48)
+    excess *= mask * float(ease((.42 - max(tone)) / .08)) * .85
+    cv2.subtract(patch, cv2.cvtColor(excess, cv2.COLOR_GRAY2BGR), dst=patch, dtype=cv2.CV_8U)
 
 
 def _ratio(live, generated, mouth, weight, tone):
@@ -1576,7 +1653,7 @@ def _closed_ends(face, points, anchors, photo, closed):
         cv2.add(patch, cv2.cvtColor(lift, cv2.COLOR_GRAY2BGR), dst=patch, dtype=cv2.CV_8U)
 
 
-def _lip_light(patch, fraction, pos, upper, lower, scale, weight, tone):
+def _lip_light(patch, fraction, pos, upper, lower, scale, weight, tone, *, ratio=1.):
     """Soften short dark creases and narrow gaps bracketed by tooth highlights."""
     full = patch
     gray = cv2.cvtColor(full, cv2.COLOR_BGR2GRAY).astype(np.float32)
@@ -1632,6 +1709,16 @@ def _lip_light(patch, fraction, pos, upper, lower, scale, weight, tone):
     # Keep contrast between bright tooth ridges in intermediate light.
     deficit *= 1 - .55 * lower_light * ease((gray - 125) / 100)
     shade = inside * cavity * deficit * 0.90
+    # A narrow shadow that is about to be stretched can turn into a
+    # broad dark stripe. Judge the width *after* reshaping. Return only
+    # part of the light removed here, never brighten a naturally dark
+    # pixel or a sealed mouth. Keep the ordinary shading on wide gaps.
+    dim = float(ease((.50 - max(tone)) / .14))
+    if dim:
+        opening = gap * ratio
+        narrow = ease((opening - 1.) / 1.45) * ease((10 - opening) / 4)
+        limit = 12 * dim * min(1., light / 115)
+        shade -= narrow * inside * cavity * np.minimum(deficit * .72, limit)
     # A shadow over enamel needs to lose the blue/green tooth tint too.
     # Keep the channels separate until the final add so each operation
     # reads contiguous planes, including on 4x restored faces.
@@ -1699,7 +1786,7 @@ def _reshape(result, points, index, ratio, weight, tone, *, far_blink=False):
     lower = np.interp(across, u[n:], v[n:]).astype(np.float32)
     gap = np.maximum(lower - upper, 0)
     if mouth:
-        patch[:] = _lip_light(patch, across / width, pos, upper, lower, scale, weight, tone)
+        patch[:] = _lip_light(patch, across / width, pos, upper, lower, scale, weight, tone, ratio=ratio)
     if abs(ratio - 1) < 0.005:
         return
     # Piecewise inverse map. When blinking the upper lid does most of the

@@ -8,18 +8,39 @@ import numpy as np
 from studio import expression
 
 
-def lit(scale, tone, *, skin=144, tooth=180, weight=1.):
+def lit(scale, tone, *, skin=144, tooth=180, weight=1., ratio=1.):
     patch = np.full((48 * scale, 66 * scale, 3), skin, np.uint8)
     patch[20 * scale:28 * scale] = tooth
     y, x = (np.indices(patch.shape[:2], dtype=np.float32) + .5) / scale
     original = patch.copy()
     out = expression._lip_light(patch, (x - 19) / 28, y - 24, x * 0 - 4, x * 0 + 4,
-                                scale, weight, tone)
+                                scale, weight, tone, ratio=ratio)
     np.testing.assert_array_equal(original, patch)
     return cv2.cvtColor(out, cv2.COLOR_BGR2GRAY)
 
 
 class OralLightTests(TestCase):
+    def test_dim_speech_limits_shade_only_in_the_projected_opening(self):
+        for scale in (1, 4):
+            def sample(ratio):
+                return lit(scale, (.32, .31), ratio=ratio)
+
+            sealed, small, wide = (sample(r) for r in (.1, .6, 1.4))
+            np.testing.assert_array_equal(sealed, wide)
+            change = small.astype(int) - wide
+            self.assertGreater(change.max(), 7)
+            self.assertGreaterEqual(change.min(), 0)
+            self.assertLessEqual(change.max(), 13)
+            y, x = np.nonzero(change)
+            self.assertTrue(((y >= 20 * scale) & (y < 28 * scale)).all())
+            self.assertTrue(((x >= 19 * scale) & (x < 47 * scale)).all())
+
+    def test_limited_shade_preserves_dark_pixels_and_bright_teeth(self):
+        for s in (1, 4):
+            for tone, tooth in (((.33, .31), 41), ((.66, .39), 166), ((.40, .75), 185)):
+                small, wide = [lit(s, tone, tooth=tooth, ratio=r) for r in (.5, 1.4)]
+                np.testing.assert_array_equal(small, wide)
+
     def test_intermediate_shadow_does_not_jump_across_the_tooth_row(self):
         # A stable upper band and a small change in lower light used to
         # move the shadow through the centre by more than 70 grey levels.

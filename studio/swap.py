@@ -1842,6 +1842,7 @@ class SwapEngine:
                     reference = reference * (1 + boost)
             workers = getattr(self, "_workers", None)
             eye = lip = probes = None
+            speech_recovered = False
             if workers is not None and obstruction is None and getattr(self, "_mesh", None) is not None:
                 # Serialize both camera measurements on the idle mesh
                 # during generation. Verify the rendered lips only later.
@@ -1884,6 +1885,16 @@ class SwapEngine:
                         # prediction and the original blink measurement.
                         dim.sample = None
                         _LOG.warning("侧脸眼部复核失败，保留初次合成画面", exc_info=True)
+                if live is not None and not beard:
+                    try:
+                        revised = expression.recover_speech(
+                            self._mesh, crop, face, live, anchors, tone,
+                            lambda image: self._predict_face(image, reference, crop, balance, zoom),
+                        )
+                        speech_recovered = revised is not face
+                        face = revised
+                    except Exception:
+                        _LOG.warning("口型复核失败，保留首次合成画面", exc_info=True)
             face, mask = _match_light(face, crop, anchors if obstruction is None else None)
             face, geometry = _balance_lower_face(face, anchors, live, split=True)
             if live is not None:
@@ -1912,6 +1923,8 @@ class SwapEngine:
                         face, live, landmarks, anchors, tone, history,
                         photo=getattr(self, "_lip_tone", None), mesh=self._mesh,
                     )
+                    if speech_recovered:
+                        expression.soften_speech_glints(face, landmarks, tone)
                     if beard and residual is not None:
                         expression.relieve_chin_line(face, landmarks, self._chin_level, beard)
                         if self._stubble is not None:

@@ -183,7 +183,7 @@ class _OutputClock:
         elif frame is not self.previous:
             if self.last_ready is not None:
                 gap = ready_at - self.last_ready
-                if 1.5 * _FRAME_PERIOD <= gap <= 4 * _FRAME_PERIOD:
+                if 1.5 * _FRAME_PERIOD <= gap < _CAMERA_GAP:
                     self.recent = (*self.recent[-5:], gap)
                 else:
                     self.recent = ()
@@ -192,7 +192,7 @@ class _OutputClock:
                 # erase the prediction for the next slow frame.
                 near_two_ticks = self.interval is not None and self.interval <= 2.5 * _FRAME_PERIOD
                 minimum = (1.5 if near_two_ticks else 2) * _FRAME_PERIOD
-                if minimum <= gap <= 4 * _FRAME_PERIOD:
+                if minimum <= gap < _CAMERA_GAP:
                     self.interval = gap if self.interval is None else .75 * self.interval + .25 * gap
                 else:
                     self.interval = None
@@ -558,7 +558,7 @@ class VideoSession(QThread):
             last_written = None
             blocked_writes = 0
             clock = _OutputClock(then)
-            last_result = last_poll = then
+            last_result = last_completed = last_poll = then
             last_resume = last_processed = 0.0
             pending_since = None
             retry_until = 0.0
@@ -608,20 +608,22 @@ class VideoSession(QThread):
                     blocked_writes = 0
                 route = new_route
                 live = device is not None and not held and not calibration
-                wake_at = clock.deadline(out, live and out is not self.waiting, ready_at=last_result)
-                if guard.holding:
-                    wake_at = min(wake_at, guard.valid_until)
+                wake_at = clock.deadline(out, live and out is not self.waiting, ready_at=last_completed)
                 before_wait = time.monotonic()
-                if (live and blocked_writes >= 2 and out is last_written
-                        and out is not self.waiting and not guard.holding):
-                    # A driver taking longer than the longest normal tick
-                    # would immediately block again on the same image. Give
-                    # the renderer up to two ticks to replace it. A result
-                    # (including a rejection) wakes get() immediately.
+                defer_copy = (live and blocked_writes >= 2 and out is last_written
+                              and out is not self.waiting)
+                if defer_copy:
+                    # A write occupying a whole tick can block the next fresh
+                    # frame. Poll for safety every two ticks at most, but
+                    # don't treat a poll timeout as a reason to send a copy.
                     wake_at = max(wake_at, min(before_wait + 2 * _FRAME_PERIOD,
                                                last_poll + _HOLD_PERIOD - _FRAME_PERIOD / 2,
                                                camera.timing.changed + _CAMERA_GAP,
                                                last_result + _RENDER_GAP))
+                if guard.holding:
+                    # A slow repeat can block both recovery and the safety
+                    # card. Cap even a deferred poll at the pose's expiry.
+                    wake_at = min(wake_at, guard.valid_until)
                 delay = max(0.0, wake_at - before_wait)
                 previously_live = out is not self.waiting
                 if calibration:
@@ -631,7 +633,10 @@ class VideoSession(QThread):
                     batch = renderer.get(delay)
                     now = time.monotonic()
                     timing = camera.timing
-                    gap = now - timing.changed
+                    # Match the absolute wake time above. Subtracting two
+                    # timestamps can round down and keep a deferred poll
+                    # spinning on the same already reached deadline.
+                    camera_stalled = now >= timing.changed + _CAMERA_GAP
                     # Use the same absolute deadline as the local preview.
                     if now >= last_poll + _HOLD_PERIOD:
                         last_poll = now
@@ -672,6 +677,9 @@ class VideoSession(QThread):
                     for result in batch or (None,):
                         if result is not None:
                             last_result = now
+                            # The worker can finish while the device is still
+                            # writing. Only its own timestamp measures cadence.
+                            last_completed = now if result.completed is None else result.completed
                             last_processed = result.captured
                             slow = result.elapsed > _RENDER_GAP or (
                                 result.captured >= accept_after and now - result.captured > _RENDER_GAP
@@ -689,16 +697,16 @@ class VideoSession(QThread):
                                 samples += result.totals[0] - totals[0]
                                 elapsed += result.totals[1] - totals[1]
                                 totals = result.totals
-                        if gap >= _CAMERA_GAP or slow or now - last_result >= _RENDER_GAP:
-                            if gap >= _CAMERA_GAP:
-                                reason = ("正在等待摄像头恢复" if now - timing.seen >= _CAMERA_GAP
+                        if camera_stalled or slow or now >= last_result + _RENDER_GAP:
+                            if camera_stalled:
+                                reason = ("正在等待摄像头恢复" if now >= timing.seen + _CAMERA_GAP
                                           else "摄像头画面未变化，正在等待新画面")
                             elif slow:
                                 reason = "视频处理过慢，请切换到均衡画质"
                             else:
                                 reason = "正在等待视频处理恢复"
                             out, text = guard.select(None, False, reason, now, route)
-                            if gap < _CAMERA_GAP and not slow:
+                            if not camera_stalled and not slow:
                                 accept_after = max(accept_after, last_result + _RENDER_GAP)
                         elif result is not None and result.captured >= accept_after:
                             route_ready = True
@@ -724,7 +732,7 @@ class VideoSession(QThread):
                     # stopped or resumed since selection. Recheck next poll.
                     timing = camera.timing
                     stale = out is not self.waiting and (
-                        publish_at - timing.changed >= _CAMERA_GAP or timing.resumed > last_resume
+                        publish_at >= timing.changed + _CAMERA_GAP or timing.resumed > last_resume
                     )
                     if stale or publish_at >= last_poll + _HOLD_PERIOD or guard.expired(publish_at):
                         self._publish_preview(self.waiting)
@@ -741,12 +749,14 @@ class VideoSession(QThread):
                     self._publish_preview(out, preview_until)
                 now = last_poll = publish_at
                 protect = previously_live and out is self.waiting
-                deadline = clock.deadline(out, live and out is not self.waiting, ready_at=last_result)
+                if defer_copy and out is last_written:
+                    continue
+                deadline = clock.deadline(out, live and out is not self.waiting, ready_at=last_completed)
                 if not protect and now < deadline:
                     continue
                 fresh = (live and out is not self.waiting and not guard.holding
-                         and last_result - last_processed < _CAMERA_GAP / 2)
-                clock.sent(out, now, restart=protect, ready_at=last_result if fresh else None)
+                         and last_result - last_processed < _CAMERA_GAP)
+                clock.sent(out, now, restart=protect, ready_at=last_completed if fresh else None)
                 if device is not None and self.sharing.is_set():
                     try:
                         muted = held or self.hold.is_set() or released != self.hold.released_at
@@ -761,7 +771,7 @@ class VideoSession(QThread):
                             if not new_outage and now < retry_at:
                                 continue
                         slow_card_at = self._write(device, frame)
-                        if frame is not self.waiting and time.monotonic() - now >= 1.5 * _FRAME_PERIOD:
+                        if frame is not self.waiting and time.monotonic() >= now + _FRAME_PERIOD:
                             blocked_writes = min(2, blocked_writes + 1)
                         else:
                             blocked_writes = 0
