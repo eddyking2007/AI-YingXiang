@@ -1249,7 +1249,15 @@ class SwapEngine:
             img[dy:dy + rh, dx:dx + rw] = resized
             blob = cv2.dnn.blobFromImage(img, 1 / 128, mean=(127.5,) * 3, swapRB=True)
             inputs = {detector.get_inputs()[0].name: blob}
-            return (_landmarks(detector.run(None, inputs), side) - np.float32([dx, dy])) / scale
+            outputs = detector.run(None, inputs)
+            points = _landmarks(outputs, side)
+            offset = np.float32([dx, dy])
+            # Check the current frame before any face can be used. Neither
+            # the inset retry nor the 640px reference pass is a live input.
+            profile = getattr(self, "_profile", None)
+            if profile is not None and not inset and side in (self._live_side, _LIVE_GPU):
+                profile.reject_distant(frame, outputs, side, points, scale, offset)
+            return (points - offset) / scale
 
         try:
             if inset:

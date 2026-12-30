@@ -46,6 +46,10 @@ def _mean(gray):
     return cv2.resize(gray[_AREA].astype(np.float32), (_N, _N), interpolation=cv2.INTER_AREA)
 
 
+def _blur(field):
+    return cv2.GaussianBlur(field, (0, 0), 1.5)
+
+
 def stabilize(face, gray, previous):
     """Adjust the current image only. A lost match starts a new history."""
     scale = face.shape[0] // 128
@@ -53,10 +57,11 @@ def stabilize(face, gray, previous):
     if scale != 1:
         generated = cv2.resize(generated, (128, 128), interpolation=cv2.INTER_AREA)
     light = _mean(gray)
-    # Follow broad tone changes, not the original subject's fine features.
-    # Filtering just the final bias would leave a high-frequency history
-    # that can reappear on a turn as a second set of brows or lip edges.
-    field = cv2.GaussianBlur(_mean(generated) - light, (0, 0), 1.6)
+    current = _mean(generated)
+    # Remember a difference, not a second picture. Retain the full 44 px
+    # bandwidth until after motion compensation. Smoothing before the warp
+    # would give moving shadows and facial features the same history.
+    field = current - light
     if previous is None or previous.tone is None:
         return face, field
     prior = previous.gray
@@ -65,7 +70,8 @@ def stabilize(face, gray, previous):
     center = np.s_[36:100, 32:96]
     if previous.rigid > .75 and abs(cv2.mean(gray[center])[0] - cv2.mean(prior[center])[0]) >= .5:
         return face, field
-    if cv2.mean(cv2.absdiff(gray[_AREA], prior[_AREA]))[0] > 22:
+    motion = cv2.mean(cv2.absdiff(gray[_AREA], prior[_AREA]))[0]
+    if motion > 22:
         return face, field
     try:
         warp = _track(gray, prior)
@@ -74,24 +80,41 @@ def stabilize(face, gray, previous):
     if warp is None:
         return face, field
     where, confidence = warp
-    # A good track near a blinking eye is not enough. Fade out any
-    # correction wherever the original itself changes after alignment.
-    before = cv2.remap(_mean(prior), where, None, cv2.INTER_CUBIC)
+    prior_light = _mean(prior)
+    before = cv2.remap(prior_light, where, None, cv2.INTER_CUBIC)
     residual = abs(before - light)
     confidence *= np.clip((16 - residual) / 11, 0, 1)
-    predicted = cv2.remap(previous.tone, where, None, cv2.INTER_CUBIC)
-    change = predicted - field
+    past = prior_light + previous.tone
+    matched = cv2.remap(past, where, None, cv2.INTER_CUBIC)
+    drop = matched - current
+    change = drop - (before - light)
     confidence *= np.clip((32 - abs(change)) / 16, 0, 1)
-    correction = .72 * confidence * np.clip(change, -10, 10)
-    # A moving boundary needs a wider transition to avoid projecting
-    # flickering track confidence onto the current face.
-    still = np.clip(1 - cv2.blur(residual, (5, 5)) / 1.5, 0, 1)
-    smooth = cv2.GaussianBlur(correction, (0, 0), 1.55)
-    correction = smooth + still * (correction - smooth)
-    # Reject large local input changes again after spatial filtering.
-    # A static cheek next to an opening mouth must not light up the gap.
-    correction *= np.clip((24 - residual) / 8, 0, 1)
-    field += correction
+
+    # Broad illumination follows the input. Only damp the change added
+    # by synthesis. Smooth the gain as well to avoid visible grid edges.
+    coarse = _blur(change)
+    diffuse = _blur(.78 * confidence * np.clip(coarse, -10, 10))
+
+    # Fine detail is measured on the generated face itself. For nearly
+    # stationary regions, favour the aligned position over small, noisy
+    # flow vectors. A pan or a real blink removes that preference.
+    still = np.clip(1 - cv2.blur(abs(prior_light - light), (3, 3)) / 14, 0, 1)
+    delta = drop + .6 * still * (past - matched)
+    detail = delta - _blur(delta)
+    support = confidence * np.clip((18 - abs(detail)) / 10, 0, 1)
+    active = np.clip((_blur(abs(change)) - .4) / 1.25, 0, 1)
+    correction = diffuse + .4 * active * support * detail
+    # The spatial kernel can cross an opening lip or closing eyelid.
+    # Reject unreliable cells again before updating the history.
+    safe = np.clip((24 - residual) / 8, 0, 1) * np.minimum(1, 4 * confidence)
+    field += np.clip(safe * correction, -7, 7)
+
+    # Restore some current-frame contrast only on moving, corrected
+    # regions. Never feed this back or accentuate a dark lip crease.
+    move = min(1., max(0., (motion - .48) / .85))
+    contrast = current - cv2.GaussianBlur(current, (0, 0), 3.45)
+    correction += move * np.minimum(1, 3 * support) * active * np.clip(.1 * contrast, -1, 3)
+    correction *= safe
     if np.max(abs(correction)) <= .5:
         return face, field
     # Equal offsets leave colour and fine current-frame detail intact.

@@ -1,4 +1,4 @@
-"""Independent current-frame confirmation only for a rejected live yaw pose."""
+"""Check the current frame for secondary faces and verify difficult profiles."""
 
 from __future__ import annotations
 
@@ -95,7 +95,7 @@ def _far_side_conflict(shape, primary, gate, first, second):
 
 
 class ProfileCheck:
-    """One instance per video worker, used only after live alignment rejects yaw."""
+    """One auxiliary detector per video worker. Each pass sets its input size."""
 
     def __init__(self, path):
         self.detector = cv2.FaceDetectorYN.create(
@@ -119,6 +119,58 @@ class ProfileCheck:
         # found one strong face. Resolve only a far-side disagreement at
         # higher resolution. Never blend the rejected coordinates.
         return self._sample_pair(frame, primary, gate, workers, detail=True)[0]
+
+    def reject_distant(self, frame, outputs, side, points, scale, offset):
+        """Confirm a separate small face without changing primary landmarks."""
+        # Inspect one- to four-cell proposals on SCRFD's finest grid.
+        # Weak scores only nominate a window. Leave the live threshold and
+        # the landmark average unchanged, even for a weak duplicate.
+        stride = 8
+        scores = outputs[0].ravel()
+        idx = np.flatnonzero((scores >= .01) & (scores < .45))
+        if not idx.size:
+            return
+        y, x = np.divmod(idx // 2, side // stride)
+        anchors = np.column_stack((x, y)).astype(np.float32) * stride
+        bounds = outputs[3].reshape(-1, 4)[idx] * stride
+        lo, hi = anchors - bounds[:, :2], anchors + bounds[:, 2:]
+        span = (hi - lo).max(axis=1)
+        pad = max(np.linalg.norm(points[3:].mean(0) - points[:2].mean(0)),
+                  np.linalg.norm(points[1] - points[0]))
+        away = ((lo > points.max(0) + pad) | (hi < points.min(0) - pad)).any(axis=1)
+        limit = offset + np.array(frame.shape[1::-1]) * scale
+        valid = (away & (lo >= offset).all(1) & (hi <= limit).all(1)
+                 & (hi > lo).all(1) & (span >= stride) & (span <= 4 * stride))
+        if not valid.any():
+            return
+        i = np.argmax(np.where(valid, scores[idx], 0))
+        # One fixed-size crop of the original pixels, with one face width
+        # of surrounding context. Never reuse weak landmarks for alignment.
+        zoom = 64 / span[i]
+        center = (lo[i] + hi[i]) / 2 - offset
+        matrix = np.column_stack((np.eye(2) * (zoom * scale), 64 - center * zoom))
+        patch = cv2.warpAffine(frame, matrix, (128, 128), borderMode=cv2.BORDER_REPLICATE)
+        self.detector.setInputSize((128, 128))
+        _, rows = self.detector.detect(patch)
+        if rows is None:
+            return
+        # A separate detector must pass its normal confidence and overlap
+        # the proposed window at its usual duplicate-suppression threshold.
+        half = (hi[i] - lo[i]) * (.5 * zoom)
+        for row in rows:
+            if not np.isfinite(row).all():
+                raise ValueError("背景人脸检测结果无效")
+            # A large nearby face can spill into the crop and overlap the
+            # proposed box. Its eyes, nose and mouth must all fall inside
+            # the proposal, allowing half a pixel on SCRFD's input grid.
+            landmarks = row[4:14].reshape(5, 2)
+            if row[14] < .60 or (np.abs(landmarks - 64) > half + .5 * zoom).any():
+                continue
+            start, size = row[:2], row[2:4]
+            overlap = np.minimum(start + size, 64 + half) - np.maximum(start, 64 - half)
+            area = np.maximum(overlap, 0).prod()
+            if area > .30 * (size.prod() + 4 * half.prod() - area):
+                raise ValueError("检测到多张人脸，请保持单人入镜")
 
     def reject_multiple(self, frame, *, workers=None):
         """Veto a distant second face without accepting any new location."""

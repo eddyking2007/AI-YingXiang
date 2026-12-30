@@ -126,7 +126,7 @@ class FlickerStepTests(TestCase):
                                  "--fps", "12", "--frame-step", "2"])
         self.assertEqual(status, 0)
         for label in ("原片第 10–16 帧", "模拟采样 6 fps", "位置 14–16", "0.333 秒",
-                      "可测 1/3", "第 10 → 12 帧", "++=?"):
+                      "可测 1/3", "第 10 → 12 帧", "原片和合成画面的运动差异", "++=?"):
             self.assertIn(label, out.getvalue())
 
     def test_invalid_step_or_mode_is_rejected_before_engine_creation(self):

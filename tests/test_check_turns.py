@@ -131,6 +131,34 @@ class FlickerTests(TestCase):
             for i in [10, 12, 13, 14, 15, 16, 17]:
                 meter.observe(None, i, frame, None if i == 15 else frame + i)
         self.assertEqual(meter.values, [(17, 1.)])
+        self.assertEqual(meter.motion, [(17, 0.)])
+
+    def test_motion_error_cannot_realign_or_hide_a_brightness_flash(self):
+        light = np.full((128, 128), 100, np.uint8)
+        before, after = (light, light + 18), (light, light + 7)
+        still = np.zeros((128, 128, 2), np.float32)
+        synthetic = still + np.float32([3, -4])
+        with patch.object(turns.cv2, "calcOpticalFlowFarneback",
+                          side_effect=[still, still, synthetic]) as estimate:
+            self.assertEqual(turns._flow_error(before, after, compare_motion=True), (11., 5.))
+            self.assertIs(estimate.call_args.args[0], before[1])
+            self.assertIs(estimate.call_args.args[1], after[1])
+
+    def test_matching_translation_and_a_second_independent_movement(self):
+        rng = np.random.default_rng(81)
+        raw = rng.integers(40, 210, (128, 128), dtype=np.uint8)
+        moved = np.roll(raw, 2, axis=1)
+        self.assertEqual(turns._flow_error((raw, raw), (moved, moved), compare_motion=True), (0., 0.))
+        _, distance = turns._flow_error((raw, raw), (moved, np.roll(moved, 2, axis=0)), compare_motion=True)
+        self.assertAlmostEqual(distance, 2., delta=.1)
+
+    def test_unreliable_input_is_skipped_before_comparing_the_generated_flow(self):
+        pair = (np.zeros((128, 128), np.uint8),) * 2
+        drift = np.ones((128, 128, 2), np.float32)
+        with patch.object(turns.cv2, "calcOpticalFlowFarneback",
+                          side_effect=[drift, drift]) as estimate:
+            self.assertIsNone(turns._flow_error(pair, pair, compare_motion=True))
+            self.assertEqual(estimate.call_count, 2)
 
 
 class ReturnTests(TestCase):

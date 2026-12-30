@@ -50,6 +50,52 @@ class TemporalTests(TestCase):
         # A screen-fixed correction would leave bright and dark trails.
         self.assertLess(cv2.absdiff(result, current)[52:74, 46:86].mean(), .25)
 
+    def test_translation_of_a_shared_texture_does_not_invent_detail(self):
+        previous = self.prior()
+        for shift in (-7, -4, -1, 1, 4, 7):
+            gray = np.roll(self.gray, shift, axis=1)
+            frame = np.roll(self.face, shift, axis=1)
+            result, _ = temporal.stabilize(frame, gray, previous)
+            np.testing.assert_array_equal(result[36:92, 36:92], frame[36:92, 36:92])
+
+    def test_local_flash_is_reduced_without_leaving_a_trail(self):
+        y, x = np.mgrid[:128, :128].astype(np.float32)
+        spot = np.exp(-((x - 57)**2 + (y - 47)**2) / 50)
+        current = self.face + np.rint(spot * 9).astype(np.uint8)[:, :, None]
+        center = np.s_[45:50, 55:60]
+        last = self.prior(rigid=1.)
+        response = []
+        for image in [current] + [self.face] * 12:
+            output, tone = temporal.stabilize(image, self.gray, last)
+            last = SimpleNamespace(gray=self.gray, rigid=1., tone=tone)
+            response.append(cv2.absdiff(output, self.face)[center].mean())
+        self.assertLess(response[0], 4.)
+        self.assertLess(max(response[1:]), 3.)
+        self.assertEqual(response[-1], 0.)
+
+    def test_temporal_detail_and_contrast_cannot_fill_an_unmatched_patch(self):
+        prior = self.prior()
+        confidence = np.ones((44, 44), np.float32)
+        confidence[16:28, 16:28] = 0.
+        current = self.face + 8
+        expected = temporal.stabilize(current, self.gray, None)[1]
+        with patch.object(temporal, "_track", return_value=(temporal._XY, confidence)):
+            result, history = temporal.stabilize(current, self.gray, prior)
+        np.testing.assert_array_equal(result[56:72, 56:72], current[56:72, 56:72])
+        np.testing.assert_array_equal(history[16:28, 16:28], expected[16:28, 16:28])
+        self.assertLess(result[38:46, 38:46].mean(), current[38:46, 38:46].mean())
+
+    def test_not_even_an_extreme_previous_correction_can_accumulate_in_history(self):
+        prior = self.prior()
+        prior.tone[5:39, 5:39] += 16
+        gray = self.gray + 1
+        current = self.face + 2
+        expected = temporal.stabilize(current, gray, None)[1]
+        result, history = temporal.stabilize(current, gray, prior)
+        self.assertLessEqual(np.max(abs(history - expected)), 7.)
+        self.assertLessEqual(cv2.norm(result, current, cv2.NORM_INF), 7.)
+        self.assertGreater(np.max(history - expected), 3.)
+
     def test_opening_mouth_is_not_filled_from_a_static_cheek(self):
         prior = self.prior()
         gray = self.gray.copy()

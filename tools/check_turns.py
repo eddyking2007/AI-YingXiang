@@ -696,8 +696,8 @@ def _vary_cast(image, index, mode):
     return cv2.LUT(image, lut[None, ...])
 
 
-def _flow_error(before, after):
-    """Motion-compensated change of the edit, in grey levels per pixel."""
+def _flow_error(before, after, *, compare_motion=False):
+    """Measure added luminance change and optionally flow disagreement in crop pixels."""
     a, b = before
     c, d = after
     height, width = a.shape
@@ -719,7 +719,13 @@ def _flow_error(before, after):
         return None
     old = b.astype(np.float32) - a
     new = cv2.remap(d.astype(np.float32) - c, target, None, cv2.INTER_LINEAR)
-    return float(np.abs(old - new)[valid].mean())
+    luminance = float(np.abs(old - new)[valid].mean())
+    if not compare_motion:
+        return luminance
+    # Use the same raw-frame support for both metrics. In particular, an
+    # inconsistent output must never remove a pixel from the measurement.
+    extra = np.linalg.norm(flow(b, d) - forward, axis=2)
+    return luminance, float(extra[valid].mean())
 
 
 class Flicker:
@@ -727,6 +733,7 @@ class Flicker:
     def __init__(self):
         self.last = None
         self.values = []
+        self.motion = []
 
     def observe(self, engine, tick, frame, output, *, frame_step=1):
         aligned = _alignment(engine, frame) if output is not None else None
@@ -737,9 +744,10 @@ class Flicker:
         pair = (cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY),
                 cv2.cvtColor(_sample(output, matrix, 128), cv2.COLOR_BGR2GRAY))
         if self.last is not None and self.last[0] + frame_step == tick:
-            value = _flow_error(self.last[1], pair)
-            if value is not None:
-                self.values.append((tick, value))
+            errors = _flow_error(self.last[1], pair, compare_motion=True)
+            if errors is not None:
+                self.values.append((tick, errors[0]))
+                self.motion.append((tick, errors[1]))
         self.last = tick, pair
 
 
@@ -999,7 +1007,7 @@ def main(argv=None):
     metrics.add_argument("--measure-corner-area", action="store_true",
                          help="比较近正面闭嘴时左右嘴角暗区占比，分别按原片和成片的局部亮度测量")
     metrics.add_argument("--measure-flicker", action="store_true",
-                         help="按原片光流对齐相邻帧，测量合成前后额外的亮度变化")
+                         help="按原片光流对齐相邻帧，分别测量额外的亮度变化和运动差异")
     metrics.add_argument("--measure-profile-eye", action="store_true",
                          help="measure the visible eye on profiles and report zero-based clip frame numbers")
     metrics.add_argument("--return-at", type=int, action="append", default=[],
@@ -1140,10 +1148,13 @@ def main(argv=None):
         print(f"原片运动补偿后可测 {len(values)}/{args.count - 1} 对相邻帧")
         if not values:
             return 1
-        peak, maximum = max(values, key=lambda row: row[1])
-        errors = [value for _, value in values]
-        print(f"合成引入的灰度变化，平均 {np.mean(errors):.3f}，P95 {np.percentile(errors, 95):.3f}，"
-              f"最大 {maximum:.3f}，第 {peak - args.frame_step} → {peak} 帧。仅供同一片段和采样间隔对照。")
+        for title, series in (("合成引入的灰度变化", values),
+                              ("原片和合成画面的运动差异（128×128 对齐区域内的像素）", flicker.motion)):
+            peak, maximum = max(series, key=lambda row: row[1])
+            errors = [value for _, value in series]
+            print(f"{title}，平均 {np.mean(errors):.3f}，P95 {np.percentile(errors, 95):.3f}，"
+                  f"最大 {maximum:.3f}，第 {peak - args.frame_step} → {peak} 帧。")
+        print("仅供同一片段和采样间隔对照。遮挡、光照和缺少纹理都会影响运动估计。")
         return 0
     if returns:
         success = "new" in states[:returns[0] - args.start]
