@@ -325,6 +325,19 @@ def _reference_input(latent, profile, gain, *, direction=None):
     return (blended * (gain + .1 * strength)).astype(latent.dtype, copy=False)
 
 
+def _profile_zoom(anchors):
+    """Give a foreshortened face more of the generator's 128 px grid."""
+    width = anchors[1, 0] - anchors[0, 0]
+    shift = abs(anchors[2, 0] - anchors[:2, 0].mean())
+    if not 0 < width < 31 or shift <= 6:
+        return None
+    weight = _smoothstep((31 - width) / 11) * _smoothstep((shift - 6) / 6)
+    if weight < .01:
+        return None
+    z = .08 * weight
+    return np.float32([[1 + z, 0, -64 * z], [0, 1 + z, -68 * z]])
+
+
 def _align(frame: np.ndarray, points: np.ndarray, size: int):
     """Least-squares similarity transform, without an extra scikit-image install."""
     target = _ARC if size == 112 else _ARC + [8, 0]
@@ -360,20 +373,33 @@ def _clipped_features(points, matrix, gaps, lip_gap):
     if lip_gap < 13 and gaps[3:].min() < 10 and height < 38:
         return True
     span = aligned[1, 0] - aligned[0, 0]
-    profile = 9 < span < 29 and abs(nose[0] - eyes[0]) > 9
+    mouth_span = aligned[4, 0] - aligned[3, 0]
+    lateral = abs(nose[0] - eyes[0]) > 9
+    profile = 9 < span < 29 and lateral
     # The nose normally sits about 20 px below the eyes. As a profile
     # leaves the bottom edge, the lip may be predicted near the nose and
     # the remaining face magnified, hiding the loss of mouth clearance.
     depth = nose[1] - eyes[1]
-    if profile and lip_gap < np.clip(11 + 1.6 * (depth - 20), 11, 18):
-        return True
+    lower = lips[1] - nose[1]
+    if profile:
+        # Foreshortening normally narrows both pairs. If the lip pair
+        # collapses disproportionately, require more chin clearance.
+        collapsed = mouth_span < .65 * span
+        base, slope = (13, 2.) if collapsed else (11, 1.6)
+        if lip_gap < np.clip(base + slope * (depth - 20), base, 18):
+            return True
     # A severely cropped profile can even look frontal to the detector.
-    # Look for a compressed jaw or a mouth disproportionately narrow for
-    # the reported eye span. Only the bottom edge needs this extra check.
-    jaw = span >= 20 and depth > 25 and lips[1] - nose[1] < 17
-    narrow = span >= 29 and depth > 22 and aligned[4, 0] - aligned[3, 0] < .72 * span
-    if lip_gap < 21 and (jaw or narrow):
+    # The nose normally bisects the eye-to-mouth axis. If the lower
+    # segment shortens, require room for it to unfold on re-entry.
+    if span >= 20 and depth > 25 and lower < 17 and lip_gap < 24:
         return True
+    if span >= 20 and lower < .8 * depth and lip_gap < (21 if profile else 16):
+        return True
+    if span >= 29 and mouth_span < .72 * span:
+        # A lateral nose contradicts the apparent front view. The
+        # distorted landmarks can overstate clearance by half a face.
+        if lip_gap < 16 or (depth > 22 and lip_gap < (24 if lateral else 21)):
+            return True
     # Clipping one eye can widen the apparent eye pair as it moves toward
     # the nose. A narrow but consistent pair retains the normal margin.
     return (profile and depth < 20
@@ -390,7 +416,7 @@ def _check_frame_margin(shape, points, matrix, tracked):
     scale = np.hypot(matrix[0, 0], matrix[0, 1])
     clearance = distances.min() * scale
     if (not np.isfinite(clearance) or clearance < (7 if tracked else 10)
-            or (clearance < 21 and _clipped_features(
+            or (clearance < 24 and _clipped_features(
                 points, matrix, distances * scale, (h - 1 - points[3:, 1].max()) * scale))):
         raise ValueError("面部靠近画面边缘，请移到镜头中央")
 
@@ -476,6 +502,52 @@ def _bgr_field(values):
     return cv2.cvtColor(values, cv2.COLOR_GRAY2BGR)
 
 
+def _forehead_mask(toned, crop, mask, profile):
+    """Exclude a second hairline invented over a smooth profile forehead."""
+    if profile is None:
+        return mask
+    span = profile[1, 0] - profile[0, 0]
+    shift = abs(profile[2, 0] - profile[:2, 0].mean())
+    if span >= 27 or shift <= 7:
+        return mask
+    strength = _smoothstep((27 - span) / 9) * _smoothstep((shift - 7) / 5)
+    strength *= _smoothstep((profile[:2, 1].min() - 44) / 5)
+
+    # Estimate the shadow that will remain after the normal edge fade.
+    # Stop above the eyebrows, allowing six more rows for a skin sample.
+    camera = cv2.cvtColor(crop[6:34, 30:99], cv2.COLOR_BGR2GRAY)
+    generated = cv2.cvtColor(toned[6:34, 30:99], cv2.COLOR_BGR2GRAY)
+    dark = cv2.subtract(camera, generated, dtype=cv2.CV_32F)
+    opacity = mask[6:28, 30:99]
+    visible = cv2.blur(cv2.multiply(dark[:-6], opacity, scale=1 / 255, dtype=cv2.CV_32F), (5, 3))
+    if visible.max() <= 10:
+        return mask
+
+    # A broad strip of generated hair above a return to matched skin.
+    # A real fringe, flat side light or an isolated dark line is insufficient.
+    delta = cv2.blur(dark, (3, 3))
+    above, below = delta[:-6], delta[6:]
+    rise = cv2.subtract(generated[6:], generated[:-6], dtype=cv2.CV_32F)
+    evidence = _smoothstep((above - 16) / 15) * _smoothstep((above - below - 16) / 16)
+    evidence *= _smoothstep((rise - 15) / 15) * _smoothstep((26 - np.abs(below)) / 12)
+    evidence[4:] *= _smoothstep((above[:-4] - 8) / 12)
+    evidence[:4] = 0
+    support = cv2.blur(evidence, (9, 5)) * _smoothstep((cv2.dilate(visible, None) - 10) / 9)
+    if support.max() <= .24:
+        return mask
+
+    # Roll the existing edge back to the hairline, not a hole inside it.
+    band = _smoothstep((support.max(axis=0, keepdims=True) - .24) / .26)
+    band = cv2.dilate(band, np.ones((1, 21), np.uint8))
+    band = cv2.GaussianBlur(band, (13, 1), 2.25)
+    x = np.arange(69, dtype=np.float32) - 34
+    y = np.arange(22, 0, -1, dtype=np.float32)[:, None]
+    fade = band * _smoothstep((34 - np.abs(x)) / 8) * _smoothstep(y / 5)
+    result = mask.copy()
+    result[6:28, 30:99] = np.rint(opacity * (1 - .98 * strength * fade)).astype(np.uint8)
+    return result
+
+
 def _match_light(face, crop, profile=None):
     """Transfer only broad illumination and chroma, never live facial detail."""
     alpha = _soft_alpha()
@@ -511,7 +583,7 @@ def _match_light(face, crop, profile=None):
     edge = cv2.LUT(residual, edge_curve)
     fade = cv2.LUT(alpha, fade_curve)
     mask = np.rint(alpha * (1 - 0.94 * fade * edge)).astype(np.uint8)
-    return toned, mask
+    return toned, _forehead_mask(toned, crop, mask, profile)
 
 
 @lru_cache(maxsize=1)
@@ -1160,6 +1232,8 @@ class SwapEngine:
     def set_source(self, photo_bgr: np.ndarray) -> None:
         """Cache the reference. A failed change clears all descriptors."""
         self.reset_tracking()
+        self.photo_advice = ""
+        self._irises = None
         self._latent = self._profile_latent = None
         self._turn_views = {}
         self._lip_tone = None
@@ -1192,7 +1266,9 @@ class SwapEngine:
             self._eye_colour = _photo_eye_colour(sample, anchors)
             if getattr(self, "_mesh", None) is not None:
                 mesh = expression.measure(self._mesh, sample)
+                self.photo_advice = expression.photo_advice(mesh, anchors)
                 self._lip_tone = expression.photo_tone(sample, mesh, anchors)
+                self._irises = expression.photo_irises(sample, mesh)
                 self._beard_limit, self._chin_level = expression.photo_beard_limits(sample, mesh, anchors)
                 if self._beard_limit:
                     self._stubble = stubble.reference(sample, mesh, photo_bgr, matrix)
@@ -1211,6 +1287,20 @@ class SwapEngine:
             # Reuse only coordinates. Occlusion, expression and colour
             # matching must all see the actual camera pixels.
             crop = _sample(frame, matrix, 128)
+        # In a tilted profile the eyes and nose can lie outside the fixed
+        # foreground test windows. A completely clipped patch over both
+        # eyes or the nose supplies no evidence of a clear return.
+        gap = np.minimum(points, np.array(frame.shape[1::-1]) - 1 - points).min()
+        if gap < 1.5 * np.linalg.norm(points[3:].mean(0) - points[:2].mean(0)):
+            anchors = points[:3] @ matrix[:, :2].T + matrix[:, 2]
+
+            def clipped(point):
+                patch = cv2.getRectSubPix(crop, (9, 9), tuple(point))
+                return patch.max() <= 3 or patch.min() >= 252
+
+            if clipped(anchors[2]) or (clipped(anchors[0]) and clipped(anchors[1])):
+                if int(crop.max()) - int(crop.min()) > 60:
+                    raise ObscuredFace("面部遮挡过多，请移开遮挡物")
         return points, crop, matrix
 
     def _locate_live(self, frame):
@@ -1291,7 +1381,7 @@ class SwapEngine:
                         or (secondary[4] - secondary[3]) @ across <= 0.02 * height**2):
                     raise narrow
                 continue
-            fused = self._profile.confirm(frame, secondary, workers=getattr(self, "_workers", None))
+            fused = self._profile.confirm(frame, secondary, workers=getattr(self, "_workers", None), inset=True)
             if (fused is None or np.linalg.norm(fused[1] - fused[0]) < 10
                     or np.max(np.linalg.norm(fused - primary, axis=1)) > 0.16 * height):
                 raise DetectionMiss("侧脸位置不稳定，请稍微转向镜头")
@@ -1347,10 +1437,12 @@ class SwapEngine:
             done.set_exception(exc)
         return done
 
-    def _predict_face(self, model_input, reference, crop, balance=None):
+    def _predict_face(self, model_input, reference, crop, balance=None, zoom=None):
         # Give both predictions the same neutral lighting, then restore
         # the camera cast before blending. Never trust an echoed input.
-        neutral = _apply_gain(model_input, balance)
+        image = model_input if zoom is None else cv2.warpAffine(
+            model_input, zoom, (128, 128), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT101)
+        neutral = _apply_gain(image, balance)
         data = cv2.dnn.blobFromImage(neutral, 1 / 255, swapRB=True)
         inputs = {
             self._image.name: data.astype(_input_type(self._image), copy=False),
@@ -1361,10 +1453,16 @@ class SwapEngine:
             raise ValueError("换脸模型输出异常")
         rgb = np.clip(output[0].transpose(1, 2, 0) * 255, 0, 255).astype(np.uint8)
         face = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-        if balance is not None:
-            if any(cv2.norm(face, src, cv2.NORM_INF) <= 1 for src in (neutral, crop, model_input)):
+        if balance is not None or zoom is not None:
+            if any(cv2.norm(face, src, cv2.NORM_INF) <= 1 for src in (neutral, image, crop, model_input)):
                 raise ValueError("人脸未成功替换，已暂停输出")
+        if balance is not None:
             face = _apply_gain(face, 1 / balance)
+        if zoom is not None:
+            # Restore the original coordinate system before expression
+            # checks and blending. The outer border uses generated pixels.
+            face = cv2.warpAffine(face, zoom, (128, 128), flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
+                                  borderMode=cv2.BORDER_REPLICATE)
         if (cv2.norm(face, crop, cv2.NORM_INF) <= 1 or
                 (model_input is not crop and cv2.norm(face, model_input, cv2.NORM_INF) <= 1)):
             raise ValueError("人脸未成功替换，已暂停输出")
@@ -1439,8 +1537,9 @@ class SwapEngine:
                 # measurements. Use this idle mesh during generation, before
                 # measuring the generated face during restoration.
                 eye = workers.submit(expression.profile_eye, self._mesh, crop, anchors)
+            zoom = _profile_zoom(anchors) if obstruction is None else None
             try:
-                face = self._predict_face(model_input, reference, crop, balance)
+                face = self._predict_face(model_input, reference, crop, balance, zoom)
             finally:
                 # Even a failed swap cannot leave a mesh call running into
                 # the next frame. Optional errors stay with profile_blink.
@@ -1462,7 +1561,7 @@ class SwapEngine:
                     try:
                         face = expression.recover_profile_eye(
                             self._mesh, crop, face, anchors, measured,
-                            lambda image: self._predict_face(image, reference, crop, balance),
+                            lambda image: self._predict_face(image, reference, crop, balance, zoom),
                         )
                     except Exception:
                         # A failed retry must preserve the validated first
@@ -1529,6 +1628,11 @@ class SwapEngine:
                 face = _profile_tone(face, crop, anchors, getattr(self, "_nose_tone", None), balance=balance)
                 face = _profile_eye_colour(face, crop, anchors, getattr(self, "_eye_colour", None))
                 face = _profile_cheek(face, crop, anchors)
+                if eye is not None and getattr(self, "_irises", None) and self._mesh is not None:
+                    try:
+                        face = expression.profile_iris(self._mesh, crop, face, anchors, eye.result(), self._irises)
+                    except Exception:
+                        _LOG.warning("眼部明暗复核失败，保留本帧合成结果", exc_info=True)
             if obstruction is not None:
                 face = draw_foreground(face, obstruction)
             result = _composite(frame_bgr, face, matrix, mask, prepared=background)

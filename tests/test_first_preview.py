@@ -117,6 +117,25 @@ class FirstPreviewTests(TestCase):
                 self.permission.reset_mock()
                 self.camera.reset_mock()
 
+    def test_photo_tip_does_not_block_preview_or_survive_a_replacement(self):
+        self.device.photo_advice = "照片里眼睛看不清，建议换睁眼正脸照。"
+        self.w.select_mode(FACE)
+        self.prepare()
+        self.w.first_preview.click()
+        until(lambda: self.w.preview.source is not None)
+        tip = self.w.photo_tip
+        self.assertEqual(tip.text(), self.device.photo_advice)
+        self.assertEqual(tip.toolTip(), "测试.png")
+        self.assertLessEqual(tip.heightForWidth(tip.width()), tip.height())
+        self.assertFalse(self.w.video.sharing.is_set())
+        self.assertFalse(self.prefs.value("last_photo"))
+        self.w.play.click()
+        until(lambda: self.w.video is None)
+        self.w.set_photo(self.photo)
+        self.assertEqual(tip.text(), "测试.png")
+        self.w.clear_photo()
+        self.assertEqual(tip.toolTip(), "")
+
     def test_manual_picker_and_drop_still_only_select(self):
         for source in ("send", "pick", "drop"):
             with self.subTest(source=source):

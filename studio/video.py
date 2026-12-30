@@ -434,6 +434,7 @@ class FrameGuard:
 
 class VideoSession(QThread):
     status = Signal(str)
+    photo_advice = Signal(str)
     problem = Signal(str)
     output = Signal(bool, str)
     backend = Signal(str)
@@ -530,6 +531,7 @@ class VideoSession(QThread):
                 engine.set_source(read_image(self.source))
                 if self.cancel.is_set():
                     return
+                self.photo_advice.emit(getattr(engine, "photo_advice", ""))
                 self.status.emit("正在连接摄像头…")
                 camera = LatestCamera(self._camera(self.spec), cancel=self.cancel)
                 camera.thread.start()

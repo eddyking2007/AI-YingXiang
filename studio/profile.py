@@ -78,6 +78,22 @@ def agree(primary, other):
     return (primary + other) * np.float32(0.5)
 
 
+def _far_side_conflict(shape, primary, gate, first, second):
+    """Both strong observations agree on the visible side but widen the hidden one."""
+    height, visible = gate
+    h, w = shape[:2]
+    gap = np.minimum(primary, np.array([w - 1, h - 1]) - primary).min()
+    if (height * 448 < 36 * max(h, w) or not .45 * height <= gap < height
+            or np.linalg.norm(primary[1] - primary[0]) > .25 * height):
+        return False
+    near = [visible, 2, 3 + visible]
+    far = [1 - visible, 4 - visible]
+    delta = np.linalg.norm(np.stack((first, second)) - primary, axis=2) / height
+    return (delta[:, far].max() > .23
+            and (delta[:, near].max(axis=0) < [.10, .15, .12]).all()
+            and np.linalg.norm(first[near] - second[near], axis=1).max() < .08 * height)
+
+
 class ProfileCheck:
     """One instance per video worker, used only after live alignment rejects yaw."""
 
@@ -86,7 +102,7 @@ class ProfileCheck:
             str(path), "", (384, 224), score_threshold=0.60, nms_threshold=0.30, top_k=64
         )
 
-    def confirm(self, frame, primary, *, workers=None):
+    def confirm(self, frame, primary, *, workers=None, inset=False):
         if not isinstance(primary, np.ndarray):
             return None
         gate = _profile(primary)
@@ -95,12 +111,23 @@ class ProfileCheck:
         h, w = frame.shape[:2]
         if (primary < 0).any() or (primary >= [w, h]).any():
             return None
+        result, pair = self._sample_pair(frame, primary, gate, workers, detail=False)
+        if (not inset or pair is None or result is not None
+                or not _far_side_conflict(frame.shape, primary, gate, *pair)):
+            return result
+        # Both full-field live detections and both auxiliary observations
+        # found one strong face. Resolve only a far-side disagreement at
+        # higher resolution. Never blend the rejected coordinates.
+        return self._sample_pair(frame, primary, gate, workers, detail=True)[0]
+
+    def _sample_pair(self, frame, primary, gate, workers, *, detail):
+        h, w = frame.shape[:2]
         # Normalize the eye-to-mouth distance for the independent detector.
         # Keep the full camera field, including possible additional people.
-        resize = min(1.0, 28 / gate[0], 448 / max(w, h))
+        resize = min(1.0, (36 if detail else 28) / gate[0], 448 / max(w, h))
         size = (round(w * resize), round(h * resize))
         if min(size) < 32:
-            return None
+            return None, None
         small = _reduce(frame, *size, workers)
         ratio = np.float32(size) / np.float32((w, h))
         pts = (primary + 0.5) * ratio - 0.5
@@ -119,17 +146,18 @@ class ProfileCheck:
         sw, sh = size
         corners = np.float32([[0, 0], [sw - 1, 0], [sw - 1, sh - 1], [0, sh - 1]])
         rotated = (corners - anchor) @ basis.T
-        origin = np.ceil((-rotated.min(axis=0) - 23.5) / 32) * 32 + 23.5
+        phase = 15.5 if detail else 23.5
+        origin = np.ceil((-rotated.min(axis=0) - phase) / 32) * 32 + phase
         dims = tuple(map(int, np.ceil((rotated.max(axis=0) + origin + 1) / 32) * 32))
         matrix = np.column_stack((basis, origin - basis @ anchor))
         aligned = cv2.warpAffine(small, matrix, dims, flags=cv2.INTER_LINEAR)
         self.detector.setInputSize(dims)
         first = self._observe(aligned, origin, basis, anchor, size, mirror, ratio)
         if first is None:
-            return None
+            return None, None
         agreed = agree(primary, first)
-        if agreed is not None:
-            return agreed
+        if agreed is not None and not detail:
+            return agreed, None
         # Boundary case: both detectors found one strong face in this frame
         # but landmarks disagree. Check the SAME field at a second sampling
         # phase. Never retry a miss, weak confidence, or a multi-person frame.
@@ -140,9 +168,14 @@ class ProfileCheck:
         supersampled = cv2.warpAffine(frame, matrix, (dims[0] * 2, dims[1] * 2))
         alt = cv2.resize(supersampled, dims, interpolation=cv2.INTER_AREA)
         second = self._observe(alt, origin, basis, anchor, size, mirror, ratio)
-        if second is None or np.linalg.norm(first - second, axis=1).max() > 0.06 * gate[0]:
-            return None
-        return agree(primary, second)
+        if second is None:
+            return None, None
+        # Detail requires *both* independent samples to pass the original
+        # profile checks and the usual between-sample stability threshold.
+        if ((detail and agreed is None)
+                or np.linalg.norm(first - second, axis=1).max() > 0.06 * gate[0]):
+            return None, (first, second)
+        return agree(primary, second), (first, second)
 
     def _observe(self, aligned, origin, basis, anchor, size, mirror, ratio):
         _, rows = self.detector.detect(aligned)

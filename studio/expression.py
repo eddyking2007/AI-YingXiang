@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Measure this frame twice. Only generated pixels can enter the retargeter."""
+"""Retarget generated features using measured motion and optional photo shading."""
 
 from functools import lru_cache
 
@@ -65,6 +65,24 @@ def _lid_gap(points, index):
     return float(gaps.mean())
 
 
+def photo_advice(points, anchors):
+    """Offer a single, optional tip for the selected still, never live frames."""
+    if not isinstance(points, np.ndarray) or points.shape != (478, 2) or not np.isfinite(points).all():
+        return ""
+    span = anchors[1, 0] - anchors[0, 0]
+    offset = abs(anchors[2, 0] - anchors[:2, 0].mean())
+    gaps = [_lid_gap(points, i) for i in (0, 1)]
+    visible = [gap for gap in gaps if gap is not None]
+    if visible and max(visible) < .10 and (len(visible) == 2 or offset > .35 * span):
+        return "照片里眼睛看不清，建议换睁眼正脸照。"
+    if span < 31 and offset > .44 * span:
+        return "照片偏侧，换正脸照更适合左右转头。"
+    lip_width = points[291, 0] - points[61, 0]
+    if 18 <= lip_width <= 46 and points[14, 1] - points[13, 1] > .38 * lip_width:
+        return "照片里嘴张得较大，建议换自然闭嘴照。"
+    return ""
+
+
 def _profile_measure(net, crop, anchor, index):
     # A symmetric view lets the frontal estimator locate the same visible
     # lid twice. Reflected pixels never enter the generator or the output.
@@ -110,6 +128,112 @@ def _profile_slit(crop, points, index):
     return float(.35 * ease((relative - 1 / 3) * 6) * ease((signal - 8) / 4))
 
 
+def _eye_strip(image, points, index):
+    """Mean brightness along the eye, sampled in the direction of the corners."""
+    left, right = points[_ENDS[index]]
+    center = (left + right) * .5
+    lids = (points[_TOP[index]] + points[_BOTTOM[index]]).mean(0) * .5
+    dx, dy = (right - left) / 40
+    x, y = _grid(7, 41, 1)
+    x, y = x - 20, y - 3
+    scale = len(image) // 128
+    u = center[0] + dx*x - dy*y
+    v = (center[1] + lids[1]) * .5 + dy*x + dx*y
+    band = cv2.remap(image, (u + .5)*scale - .5, (v + .5)*scale - .5,
+                     cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+    return cv2.cvtColor(band, cv2.COLOR_BGR2GRAY).astype(np.float32).mean(0)
+
+
+def _iris_position(band):
+    # Look for a dark region between two lighter flanks, not an eyelash
+    # running all the way across the eye. Return only position and contrast.
+    dip = np.minimum(band[2:21], band[20:39]) - band[11:30]
+    pos = int(dip.argmax())
+    return (pos + 11) / 40, float(dip[pos])
+
+
+def photo_irises(crop, points):
+    """Cache relative iris shading from the selected still, if clearly visible."""
+    if points is None or points.shape != (478, 2) or not np.isfinite(points).all():
+        return None
+    result = {}
+    u, v = _grid(31, 31, 1)
+    for i in (0, 1):
+        if (_lid_gap(points, i) or 0) < .20:
+            continue
+        center = 468 + 5*i
+        x, y = points[center]
+        rx, ry = np.ptp(points[center+1:center+5], axis=0) * .5
+        if not (2.5 <= rx <= 5 and 2.5 <= ry <= 5 and 16 < x < 112 and 24 < y < 80):
+            continue
+        if np.linalg.norm(points[_ENDS[i]].mean(0) - points[center]) > rx:
+            continue
+        band = _eye_strip(crop, points, i)
+        white = float(np.percentile(band, 86))
+        if not 85 <= white <= 242:
+            continue
+        # Trim the top and bottom of the disc to avoid picking up eyelashes.
+        patch = cv2.remap(crop, x + (u-15)*(rx/15), y + (v-15)*(.68*ry/15), cv2.INTER_CUBIC)
+        relative = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32) / white
+        if .08 < np.median(relative[10:21, 10:21]) < .84:
+            result[i] = np.clip(relative, .32, 1.)
+    return result or None
+
+
+def profile_iris(net, crop, face, anchors, eye, irises):
+    """Restore missing contrast inside a washed-out, open synthetic eye."""
+    if eye is None or not irises:
+        return face
+    i, weight, _, (opened, live) = eye
+    span = anchors[1, 0] - anchors[0, 0]
+    if i not in irises or not .21 < opened < .53 or not 9 < span < 24:
+        return face
+    position, contrast = _iris_position(_eye_strip(crop, live, i))
+    strength = weight * ease((opened - .21) / .07) * ease((24 - span) / 5)
+    strength *= ease((contrast - 10) / 8)
+    if strength < .04:
+        return face
+    small = cv2.resize(face, (128, 128), interpolation=cv2.INTER_AREA)
+    synthetic = _profile_measure(net, small, anchors[i], i)
+    if synthetic is None or not .10 < synthetic[0] < .50:
+        return face
+    aperture, points = synthetic
+    band = _eye_strip(face, points, i)
+    _, present = _iris_position(band)
+    level = float(band[12:29].mean())
+    # A flat, bright interior with darker corners and no visible iris.
+    strength *= ease((aperture - .10) / .07) * ease((level - 117) / 20)
+    strength *= ease((level - min(band[7], band[33]) - 14) / 17)
+    strength *= ease((16 - present) / 8)
+    if strength < .04:
+        return face
+    left, right = points[_ENDS[i]]
+    dx, dy = right - left
+    width = np.hypot(dx, dy)
+    top, bottom = points[_TOP[i]], points[_BOTTOM[i]]
+    cx = left[0] + position * dx
+    cy = (top[:, 1] + bottom[:, 1]).mean() * .5
+    if not (10 <= width <= 24 and dx > .85*width and 16 < cx < 112 and 24 < cy < 80):
+        return face
+    scale = len(face) // 128
+    x, y = round(cx) - 7, round(cy) - 7
+    region = np.s_[y*scale:(y+15)*scale, x*scale:(x+15)*scale]
+    patch = face[region]
+    xx, yy = _grid(15, 15, scale)
+    u = xx + np.float32(x - cx)
+    v = yy + np.float32(y - cy) - u * (dy / dx)
+    p, q = u / (.16 * width), v / (.22 * width)
+    shading = cv2.remap(irises[i], np.float32(15 + 15*p), np.float32(15 + 15*q),
+                        cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    mask = ease((1.25 - np.hypot(p, q)) / .66)
+    mask *= ease((1.23 - np.abs(v) / (.5 * width * aperture)) / .55)
+    light = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    mask *= ease((light - (level - 52)) / 40)
+    result = face.copy()
+    result[region] = np.rint(patch * (1 - .78 * strength * mask * (1 - shading))[..., None])
+    return result
+
+
 def profile_eye(net, crop, anchors):
     """Measure only the camera eye, independently of the restoration pass."""
     shift = anchors[2, 0] - anchors[:2, 0].mean()
@@ -138,7 +262,13 @@ def recover_profile_eye(net, crop, face, anchors, eye, render):
     # A gap alone can come from foreshortening. Also require a visible iris
     # in the current frame. No history, so a real blink stops this immediately.
     strength = ease((23 - span) / 7) * ease((span - 9) / 2) * ease((opened - .17) / .06)
-    strength *= ease((_profile_slit(crop, points, index) - .10) / .15)
+    signal = _profile_slit(crop, points, index)
+    if opened > .23 and signal < .25:
+        # The strip just below the lid can miss the iris when the gaze
+        # moves slightly upwards. Recheck along the centre of an open eye.
+        _, contrast = _iris_position(_eye_strip(crop, points, index))
+        signal = max(signal, .35 * ease((opened - .23) / .08) * ease((contrast - 13) / 7))
+    strength *= ease((signal - .10) / .15)
     if strength < .03:
         return face
     anchor = anchors[index]
@@ -160,14 +290,48 @@ def recover_profile_eye(net, crop, face, anchors, eye, render):
     radius = width * .58
     window = np.exp(-((x - cx)**2 + ((y - cy - .08 * width) / .57)**2) / radius**2)
     detail = crop.astype(np.float32) - cv2.GaussianBlur(crop, (0, 0), float(radius * .66))
-    cue = np.clip(5.6 * window[..., None] * detail, -116, 116)
-    candidate = render(cv2.add(crop, cue, dtype=cv2.CV_8U))
+    # In a steep profile, the first prediction can collapse the open eye
+    # into an unusually long lash line. Expand the auxiliary input along
+    # the foreshortened axis only if there is no visible generated iris.
+    corners = original[_ENDS[index]]
+    aspect = np.linalg.norm(corners[1] - corners[0]) / width
+    unfold = ease((.06 - gap) / .018) * ease((aspect - 1.) / .05) * ease((16 - span) / 1.6)
+    if unfold:
+        unfold *= ease((.14 - _profile_slit(face, original, index)) / .10)
+    cue = 5.6 * window[..., None] * detail
+    if unfold:
+        cue += np.float32(28 * unfold) * window[..., None]
+    picture = cv2.add(crop, np.clip(cue, -116, 116), dtype=cv2.CV_8U)
+    if unfold:
+        pivot = np.float32(anchor[0])
+        factor = np.float32(1 - .31 * unfold)
+        picture = cv2.remap(picture, (x - pivot) * factor + pivot, y, cv2.INTER_CUBIC,
+                            borderMode=cv2.BORDER_REPLICATE)
+    candidate = render(picture)
+    if unfold:
+        # Return to the original grid and compensate for the inward shift
+        # towards the nose. All corner checks run on the restored geometry.
+        inward = np.float32((1 - 2 * index) * .10 * width * unfold)
+        candidate = cv2.remap(candidate, (x - pivot + inward) / factor + pivot, y, cv2.INTER_CUBIC,
+                              borderMode=cv2.BORDER_REPLICATE)
     other = _profile_measure(net, candidate, anchor, index)
     if other is None or not gap < other[0] <= .57:
         return face
     recovered, landmarks = other
+    if unfold:
+        # Judge gaze relative to the corners, independent of scale or position.
+        iris = 468 + 5 * index
+        new_ends = landmarks[_ENDS[index]]
+        new_width = np.linalg.norm(new_ends[1] - new_ends[0])
+        if not 8 <= new_width <= 24:
+            return face
+        live_axis = (points[iris] - ends.mean(0)) / width
+        new_axis = (landmarks[iris] - new_ends.mean(0)) / new_width
+        drift = np.linalg.norm(live_axis - new_axis)
+        if not np.isfinite(drift) or drift >= .13:
+            return face
+        strength *= ease((.13 - drift) / .07)
     # A displaced corner would double the lash line during the blend.
-    corners = original[_ENDS[index]]
     delta = corners - landmarks[_ENDS[index]]
     shift = np.linalg.norm(delta, axis=1).max()
     # Near the displacement limit a common offset can reject a good
@@ -199,14 +363,23 @@ def recover_profile_eye(net, crop, face, anchors, eye, render):
     patch = candidate.astype(np.float32)
     low = cv2.GaussianBlur(base, (0, 0), 3.6)
     texture = patch - cv2.GaussianBlur(patch, (0, 0), 3.6)
+    if unfold:
+        # Restrict the expanded prediction to the lids. Reduce chroma and
+        # bright detail to avoid a white patch where the iris should be.
+        gray = cv2.cvtColor(texture, cv2.COLOR_BGR2GRAY)
+        texture += np.float32(.35 * unfold) * (gray[..., None] - texture)
+        texture -= np.float32(.5 * unfold) * np.maximum(texture, 0)
     cx, cy = corners.mean(0)
-    distance = np.hypot(x - cx, (y - cy) * 1.5) / width
-    weight = ease((1.55 - distance) / .85) * np.float32(strength)
+    distance = np.hypot(x - cx, (y - cy) * np.float32(1.5 + .5 * unfold)) / width
+    radius = np.float32(1.55 - .65 * unfold)
+    fade = np.float32(.85 - .40 * unfold)
+    weight = ease((radius - distance) / fade) * np.float32(strength)
     # In a steep profile the far eye can fall inside this radius. Fade
     # across the bridge, leaving the other eye's centre untouched.
     bridge = (anchors[1 - index, 0] - x) * (1 - 2 * index)
     weight *= ease((bridge - 2) / (.35 * width))
-    return cv2.add(face, (low + .78 * texture - base) * weight[..., None], dtype=cv2.CV_8U)
+    contrast = np.float32(.78 + .12 * unfold)
+    return cv2.add(face, (low + contrast * texture - base) * weight[..., None], dtype=cv2.CV_8U)
 
 
 def _check_closure(crop, live, anchor, index, gaps, *, span=None):
@@ -314,6 +487,14 @@ def profile_blink(net, crop, face, anchors, *, measured=None, history=None):
     a = _check_closure(crop, live, anchors[index], index, history or (),
                        span=anchors[1, 0] - anchors[0, 0])
     support, partial = _partial_blink(history or (), a)
+    # A fast downward stroke can leave a thin opening in the synthesis.
+    # Distinguish it from a narrow resting eye or the start of reopening.
+    closing = 0.
+    if history and len(history) >= 2 and .05 < a < .14:
+        closing = ease((history[-2] - .24) / .06) * ease((history[-2] - history[-1] - .02) / .055)
+        closing *= ease((history[-1] - a - .02) / .07) * ease((.14 - a) / .035)
+        if closing:
+            closing *= ease((a - .05) / .03) * ease((.12 - _profile_slit(crop, live[1], index)) / .10)
     if history is not None:
         history.append(a)
         del history[:-4]
@@ -332,6 +513,8 @@ def profile_blink(net, crop, face, anchors, *, measured=None, history=None):
     ratio = 1 + strength * (np.clip((a - 0.095) / b, 0.018, 1) - 1)
     if support:
         ratio += support * (1 + excess * (partial - 1) - ratio)
+    if closing and b > a + .01:
+        ratio = min(ratio, 1 - weight * closing * min(.38, 1.5 * (b - a - .006) / b))
     slit = 0.
     if 0.05 < a < 0.12 and ratio < 0.35:
         # Soften ambiguous closure only. Never open an already closed eye

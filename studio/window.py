@@ -256,6 +256,7 @@ class Studio(QWidget):
         self.pick.setIconSize(QSize(68, 68))
         col.addWidget(self.pick)
         self.photo_tip = label("使用本人或已获同意的单人正脸照。", "small", True)
+        self.photo_tip.setTextFormat(Qt.PlainText)
         col.addWidget(self.photo_tip)
         self.remember = QCheckBox("下次记住这张照片的路径")
         self.remember.setChecked(bool(self.prefs.value("last_photo", "")))
@@ -658,6 +659,7 @@ class Studio(QWidget):
         self.pick.setIcon(QIcon())
         self.pick.setText("＋   选择照片或拖入此处")
         self.photo_tip.setText("使用本人或已获同意的单人正脸照。")
+        self.photo_tip.setToolTip("")
         self.remember_photo()
         self.output_label()
 
@@ -675,9 +677,7 @@ class Studio(QWidget):
         self.forget.show()
         self.pick.setIcon(QIcon(QPixmap.fromImage(image)))
         self.pick.setText("    更换照片")
-        self.photo_tip.setText(
-            self.photo_tip.fontMetrics().elidedText(Path(file).name, Qt.ElideMiddle, 288)
-        )
+        self.set_photo_caption("")
         self.remember_photo()
         self.output_label()
         if self.mode == VOICE:
@@ -833,6 +833,7 @@ class Studio(QWidget):
             self.root, self.photo, spec, self.quality.currentData(), self.engine.currentData()
         )
         self.video.status.connect(self.show_video_status)
+        self.video.photo_advice.connect(self.show_photo_advice)
         self.video.stats.connect(self.show_stats)
         self.video.output.connect(self.on_output)
         self.video.backend.connect(self.show_backend)
@@ -850,6 +851,16 @@ class Studio(QWidget):
         self.ticker.start()
         self.video.start()
         self.output_label()
+
+    def set_photo_caption(self, advice):
+        name = Path(self.photo).name
+        self.photo_tip.setText(advice or self.photo_tip.fontMetrics().elidedText(name, Qt.ElideMiddle, 288))
+        self.photo_tip.setToolTip(name)
+
+    def show_photo_advice(self, advice):
+        session = self.sender()
+        if self.video and session is self.video and session.source == self.photo and self.ticker.isActive():
+            self.set_photo_caption(advice)
 
     def show_video_status(self, text):
         if self.ticker.isActive():

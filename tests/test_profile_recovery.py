@@ -26,6 +26,50 @@ def scene(index=0):
 
 
 class RecoveryTests(TestCase):
+    def test_long_closed_lash_expands_the_retry_only_and_rejects_a_drifting_iris(self):
+        for index in (0, 1):
+            anchors, points, crop, face, second = scene(index)
+            ends = expr._ENDS[index]
+            iris = 468 + 5 * index
+            points[iris] = points[ends].mean(0)
+            first = points.copy()
+            first[ends, 0] += [-.75, .75]
+            saved = crop.copy()
+            eye = (index, 1, .17, (.31, points))
+            for dx, dy, accept in ((0, 0, True), (2, 0, False), (0, 2, False)):
+                other = points.copy()
+                other[iris] += [dx, dy]
+                render = Mock(return_value=second)
+                with patch.object(expr, "_profile_measure", side_effect=[(.02, first), (.30, other)]), \
+                        patch.object(cv2, "remap", wraps=cv2.remap) as remap:
+                    out = expr.recover_profile_eye(None, crop, face, anchors, eye, render)
+                render.assert_called_once()
+                maps = [a.args[1] for a in remap.call_args_list if a.args[1].shape == (128, 128)]
+                self.assertEqual(len(maps), 2)
+                self.assertLess(maps[0][52, 60] - maps[0][52, 59], .8)
+                self.assertGreater(maps[1][52, 60] - maps[1][52, 59], 1.2)
+                if accept:
+                    self.assertFalse(np.array_equal(out, face))
+                    np.testing.assert_array_equal(out[:45], face[:45])
+                    np.testing.assert_array_equal(out[60:], face[60:])
+                else:
+                    self.assertIs(out, face)
+                np.testing.assert_array_equal(crop, saved)
+
+    def test_existing_iris_and_less_oblique_pose_keep_normal_retry_grid(self):
+        anchors, points, crop, face, second = scene()
+        first = points.copy()
+        first[expr._ENDS[0], 0] += [-1, 1]
+        for span, iris in ((14, .35), (17, 0.)):
+            anchors[1, 0] = anchors[0, 0] + span
+            render = Mock(return_value=second)
+            with patch.object(expr, "_profile_measure", side_effect=[(.02, first), (.31, points)]), \
+                    patch.object(expr, "_profile_slit", side_effect=[.35, iris]), \
+                    patch.object(cv2, "remap", wraps=cv2.remap) as remap:
+                expr.recover_profile_eye(None, crop, face, anchors, (0, 1, .17, (.31, points)), render)
+            render.assert_called_once()
+            remap.assert_not_called()
+
     def test_only_generated_detail_near_the_visible_eye_changes_on_either_turn(self):
         for i in (0, 1):
             anchors, points, crop, face, second = scene(i)
@@ -203,7 +247,10 @@ class PredictionTests(TestCase):
             self.eye.assert_called_once()
             first, second = [c.args[1] for c in e._swapper.run.call_args_list]
             self.assertIs(first["person"], second["person"])
-            np.testing.assert_allclose(first["image"], blob(self.frame))
+            zoom = swap._profile_zoom(e._live_alignment.return_value[0])
+            expected = cv2.warpAffine(self.frame, zoom, (128, 128), flags=cv2.INTER_CUBIC,
+                                      borderMode=cv2.BORDER_REFLECT101)
+            np.testing.assert_allclose(first["image"], blob(expected))
             self.assertFalse(np.array_equal(first["image"], second["image"]))
             self.assertFalse(np.array_equal(light.call_args.args[0][52, 57], self.first[52, 57]))
             self.assertEqual(e._registration.lid_gaps, [.31])
