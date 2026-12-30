@@ -11,6 +11,41 @@ from tools import check_turns as turns
 
 
 class ReturnTests(TestCase):
+    def test_cast_modes_have_known_levels_and_do_not_overwrite_the_input(self):
+        image = np.full((8, 8, 3), 128, np.uint8)
+        for mode, color in (("warm", [108, 131, 151]), ("cool", [147, 124, 104])):
+            for i in (0, 2, 16, 18, 19):
+                np.testing.assert_array_equal(turns._vary_cast(image, i, mode), image)
+            for i in (6, 12, 25):
+                np.testing.assert_array_equal(turns._vary_cast(image, i, mode)[0, 0], color)
+        for i, mode in enumerate(["warm"] * 3 + ["cool"] * 3 + ["warm"]):
+            np.testing.assert_array_equal(turns._vary_cast(image, i, "alternate"),
+                                          turns._vary_cast(image, 6, mode))
+        self.assertTrue((image == 128).all())
+
+    def test_cast_replay_survives_interruption_and_uses_source_frame_clock(self):
+        camera = Mock()
+        image = np.full((12, 24, 3), 180, np.uint8)
+        camera.read.return_value = True, image
+        engine = Mock(tracking_miss=True, status="missing", _registration=None)
+        engine.process.side_effect = lambda x: x - 20 if x[5, 5, 0] else None
+        observed = []
+        with (patch.object(turns.cv2, "VideoCapture", return_value=camera),
+              patch.object(turns, "fit", side_effect=lambda frame, _: frame),
+              patch.object(turns, "marked", side_effect=lambda frame, _: frame)):
+            states, _, _ = turns.replay(engine, "clip", 15, 5, 12, False, returns=[17],
+                                        cast="alternate", observe=lambda x, _: observed.append(x))
+        self.assertEqual(states, ["new", "new", "confirm", "new", "new"])
+        np.testing.assert_array_equal(observed, [turns._vary_cast(image, i, "alternate")
+                                                  for i in (0, 1, 3, 4)])
+        camera.release.assert_called_once()
+
+    def test_cast_rejects_non_replay_modes(self):
+        for mode in ("--motion-cycle", "--motion-exposure", "--sweep-edges"):
+            with self.assertRaises(SystemExit), redirect_stderr(StringIO()) as error:
+                turns.main([__file__, "--cast", "alternate", mode])
+            self.assertIn("--cast 只适用", error.getvalue())
+
     def test_custom_exposure_applies_to_video_and_preserves_return_timing(self):
         camera = Mock()
         frames = [np.full((20, 20, 3), v, np.uint8) for v in (110, 165, 190)]
@@ -275,7 +310,7 @@ class CornerTests(TestCase):
             self.assertIsNone(turns.corner_shadows(None, None, image, image))
 
     def test_missing_side_breaks_only_its_own_sequence(self):
-        def replay(*args, observe, returns, exposure_seed):
+        def replay(*args, observe, returns, exposure_seed, cast):
             for _ in range(4):
                 observe(None, None)
             return ["new"] * 4, {}, [0, 0]
@@ -295,7 +330,7 @@ class CornerTests(TestCase):
         self.assertNotIn("nan", report.lower())
 
     def test_reports_absolute_frame_and_skips_lost_or_held_samples(self):
-        def replay(*args, observe, returns, exposure_seed):
+        def replay(*args, observe, returns, exposure_seed, cast):
             for _ in range(5):
                 observe(None, None)
             return ["new", "hold", "new", "new", "new", "new"], {}, [0, 0]
@@ -440,7 +475,7 @@ class CornerCoreTests(TestCase):
         self.assertIsNone(self.measure(self.points))
 
     def test_report_does_not_bridge_holds_or_an_unmeasurable_corner(self):
-        def replay(*args, observe, returns, exposure_seed):
+        def replay(*args, observe, returns, exposure_seed, cast):
             for _ in range(4):
                 observe(None, None)
             return ["new", "hold", "cover", "new", "new", "new"], {}, [0, 0]
@@ -472,7 +507,7 @@ class CornerCoreTests(TestCase):
         self.assertIn("未加载表情检测模型", stderr.getvalue())
 
     def test_cli_no_valid_corner_is_not_a_zero_score(self):
-        def replay(*args, observe, returns, exposure_seed):
+        def replay(*args, observe, returns, exposure_seed, cast):
             observe(None, None)
             return ["new", "hold"], {}, [0, 0]
 
@@ -508,7 +543,7 @@ class ChinTests(TestCase):
             self.assertIsNone(turns.chin_edges(None, None, image, output))
 
     def test_holds_and_lost_mesh_break_continuity(self):
-        def replay(*args, observe, returns, exposure_seed):
+        def replay(*args, observe, returns, exposure_seed, cast):
             for _ in range(5):
                 observe("input", "output")
             return ["new", "hold", "new", "new", "new", "new"], {}, [0, 0]
@@ -556,7 +591,7 @@ class ProfileColourTests(TestCase):
             self.assertIsNone(turns.profile_colour(engine, image[:, :114], image[:, :114]))
 
     def test_colour_cli_uses_new_frames_and_adjacent_pairs_only(self):
-        def replay(*args, observe, returns, exposure_seed):
+        def replay(*args, observe, returns, exposure_seed, cast):
             for _ in range(3):
                 observe("input", "output")
             return ["new", "hold", "new", "new"], {}, [0, 0]
@@ -801,7 +836,7 @@ class ProfileEyeTests(TestCase):
         engine, mesh = Mock(), Mock()
         engine._mesh = mesh
 
-        def replay(*args, observe, returns, exposure_seed):
+        def replay(*args, observe, returns, exposure_seed, cast):
             self.assertFalse(returns)
             self.assertIsNone(engine._mesh)
             observe("original", "output")

@@ -46,6 +46,20 @@ class AlarColourTests(TestCase):
         tint[70:78, 60:69, 2] += 5
         self.assertIs(_profile_tone(tint, self.live, self.pose, 0.), tint)
 
+    def test_lamp_colour_does_not_hide_redness_or_override_real_makeup(self):
+        for gains in ((.85, 1.03, 1.18), (1.15, .97, .82)):
+            balance = 1 / np.float32(gains)
+            live = np.rint(self.live * gains).astype(np.uint8)
+            face = np.rint(self.generated * gains).astype(np.uint8)
+            result = _profile_tone(face, live, self.pose, 0., balance=balance)
+            self.assertGreater(int(face[74, 64, 2]) - int(result[74, 64, 2]), 4)
+            np.testing.assert_array_equal(result[:, :60], face[:, :60])
+            self.assertIs(_profile_tone(face, face, self.pose, 0., balance=balance), face)
+            for color in ((84, 48, 186), (80, 130, 255)):
+                face[70:78, 60:69] = color
+                protected = _profile_tone(face, live, self.pose, 0., balance=balance)
+                np.testing.assert_array_equal(protected, face)
+
     def test_nostril_highlight_and_makeup_in_the_corrected_region(self):
         for colour in ((18, 33, 85), (217, 217, 217), (144, 189, 255), (20, 112, 213)):
             face = self.generated.copy()

@@ -587,7 +587,21 @@ def _vary_exposure(image, index, rng):
     return cv2.add(changed, cv2.merge((noise, noise, noise)), dtype=cv2.CV_8U)
 
 
-def replay(engine, clip, start, count, fps, mirror, *, observe=None, returns=(), exposure_seed=None):
+def _vary_cast(image, index, mode):
+    """Repeat a 19-frame light ramp or switch colour temperature every three frames."""
+    if mode == "alternate":
+        strength = (-1) ** (index // 3)
+    else:
+        k = index % 19
+        strength = min(1, max(0, min(k - 2, 16 - k) / 4))
+        if mode == "cool":
+            strength = -strength
+    gains = 1 + strength * np.array([-.15, .03, .18])
+    lut = np.clip(np.arange(256)[:, None] * gains, 0, 255).astype(np.uint8)
+    return cv2.LUT(image, lut[None, ...])
+
+
+def replay(engine, clip, start, count, fps, mirror, *, observe=None, returns=(), exposure_seed=None, cast=None):
     camera = cv2.VideoCapture(str(clip))
     waiting = object()
     guard = FrameGuard(waiting)
@@ -608,6 +622,8 @@ def replay(engine, clip, start, count, fps, mirror, *, observe=None, returns=(),
             frame = fit(frame, (1280, 720))
             if rng is not None:
                 frame = _vary_exposure(frame, index, rng)
+            if cast:
+                frame = _vary_cast(frame, index, cast)
             if start + index in returns:
                 tick = _leave(engine, frame, guard, tick, fps)
                 confirming = True
@@ -763,6 +779,8 @@ def main(argv=None):
     parser.add_argument("--count", type=int)
     parser.add_argument("--fps", type=float, default=12, help="simulated clock for the output guard")
     parser.add_argument("--mirror", action="store_true")
+    parser.add_argument("--cast", choices=["warm", "cool", "alternate"],
+                        help="模拟偏暖、偏冷或每三帧切换一次的光线，只用于视频回放")
     parser.add_argument("--exposure-seed", type=int,
                         help="add reproducible exposure changes and noise to replay, or reseed --motion-exposure")
     parser.add_argument("--cpu", action="store_true")
@@ -799,6 +817,8 @@ def main(argv=None):
     metrics.add_argument("--motion-exposure", action="store_true",
                          help="move one frame through 17 positions with exposure changes and seeded noise")
     args = parser.parse_args(argv)
+    if args.cast and (args.motion_cycle or args.motion_exposure or args.sweep_edges):
+        parser.error("--cast 只适用于视频回放")
     if args.exposure_seed is not None and (args.exposure_seed < 0 or args.motion_cycle or args.sweep_edges):
         parser.error("--exposure-seed 需要非负整数，只适用于视频回放或 --motion-exposure")
     if (args.motion_cycle or args.motion_exposure) and (args.count is not None or args.fps != 12):
@@ -886,9 +906,11 @@ def main(argv=None):
 
     if args.exposure_seed is not None:
         print(f"原视频逐帧叠加模拟曝光与噪声，随机种子 {args.exposure_seed}")
+    if args.cast:
+        print("模拟色温变化", args.cast)
     states, failures, ms = replay(engine, args.clip, args.start, args.count, args.fps, args.mirror,
                                  observe=observe if measuring or contrast or skin else None,
-                                 returns=returns, exposure_seed=args.exposure_seed)
+                                 returns=returns, exposure_seed=args.exposure_seed, cast=args.cast)
     print(engine.provider, "profile", engine._profile is not None, "expression", engine._mesh is not None,
           "render ms p50/p95", ms)
     print(summarize(states), "reasons", dict(failures))

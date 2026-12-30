@@ -168,7 +168,24 @@ def recover_profile_eye(net, crop, face, anchors, eye, render):
     recovered, landmarks = other
     # A displaced corner would double the lash line during the blend.
     corners = original[_ENDS[index]]
-    shift = np.linalg.norm(corners - landmarks[_ENDS[index]], axis=1).max()
+    delta = corners - landmarks[_ENDS[index]]
+    shift = np.linalg.norm(delta, axis=1).max()
+    # Near the displacement limit a common offset can reject a good
+    # synthetic eye. Only revisit a rejected, visibly closed prediction.
+    # A single moving corner or vertical lid motion is not a translation.
+    if (gap < .12 and recovered > .16 and .28 * width < shift < .35 * width
+            and strength * ease((.30 - shift / width) / .10) < .03):
+        offset = delta.mean(axis=0)
+        residual = np.linalg.norm(delta - offset, axis=1).max()
+        if residual < .12 * width and abs(offset[1]) < .08 * width:
+            # Move the auxiliary texture by at most 5% of the observed eye
+            # width. Reapply the same corner check to the remaining error.
+            offset *= min(1., .05 * width / np.linalg.norm(offset))
+            shift = np.linalg.norm(delta - offset, axis=1).max()
+            transform = np.eye(2, 3, dtype=np.float32)
+            transform[:, 2] = offset
+            candidate = cv2.warpAffine(candidate, transform, (128, 128), flags=cv2.INTER_CUBIC)
+            landmarks = landmarks + offset
     strength *= ease((.30 - shift / width) / .10) * ease((recovered - gap - .005) / .04)
     strength *= min(1., (opened - gap) / (recovered - gap))
     if strength < .03:

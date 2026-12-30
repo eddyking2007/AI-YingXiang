@@ -111,6 +111,30 @@ class RecoveryTests(TestCase):
             render.assert_called_once()
             self.assertIs(out, face)
 
+    def test_only_a_shared_small_lateral_residual_can_rescue_a_rejected_eye(self):
+        for i in (0, 1):
+            anchors, points, crop, face, second = scene(i)
+            direction = 1 - 2 * i
+            for dx, dy, accepted in [((4.2, 2.0), 0, True), ((4.2, 0), 0, False),
+                                     ((4.2, 4.2), 1.5, False), ((5, 5), 0, False)]:
+                moved = points.copy()
+                moved[expr._ENDS[i], 0] += direction * np.array(dx)
+                moved[expr._ENDS[i], 1] += dy
+                render = Mock(return_value=second)
+                with patch.object(expr, "_profile_measure", side_effect=[(.09, points), (.29, moved)]), \
+                        patch.object(cv2, "warpAffine", wraps=cv2.warpAffine) as warp:
+                    out = expr.recover_profile_eye(
+                        None, crop, face, anchors, (i, 1, .17, (.26, points)), render)
+                render.assert_called_once()
+                if accepted:
+                    self.assertFalse(np.array_equal(out, face))
+                    warp.assert_called_once()
+                    np.testing.assert_allclose(warp.call_args.args[1][:, 2], [-.7 * direction, 0], atol=1e-5)
+                    np.testing.assert_array_equal(out[75:], face[75:])
+                else:
+                    self.assertIs(out, face)
+                    warp.assert_not_called()
+
     def test_partial_recovery_stretches_only_the_second_prediction_with_a_limit(self):
         anchors, points, crop, face, second = scene()
         saved = face.copy()

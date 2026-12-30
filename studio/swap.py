@@ -72,6 +72,49 @@ _PROVIDERS = {
 }
 
 
+def _valid_frame(frame):
+    return (isinstance(frame, np.ndarray) and frame.ndim == 3 and frame.shape[2] == 3
+            and frame.dtype == np.uint8 and min(frame.shape[:2]) >= 16)
+
+
+def _cast_gain(frame):
+    """Estimate a common warm/cool cast, independently on each full frame."""
+    if not _valid_frame(frame):
+        return None
+    small = cv2.resize(frame, (64, 40), interpolation=cv2.INTER_LINEAR)
+    blue, green, red = cv2.mean(small)[:3]
+    gray = (blue + green + red) / 3
+    if not (40 < gray < 222 and .14 * gray < abs(red - blue) < .65 * gray):
+        return None
+    # A coloured object or mixed lighting is poor evidence of a global
+    # cast. Require support in all quadrants, tapering the correction
+    # as the camera adjusts its own white balance.
+    if not min(blue, red) < green < max(blue, red):
+        return None
+    b, g, r = cv2.split(small.astype(np.float32))
+    intensity = (b + g + r) / 3
+    if float(intensity.std()) < 15:
+        return None
+    signed = (r - b) if red > blue else (b - r)
+    same = (signed > .09 * intensity) & (intensity > 28) & (intensity < 243)
+    support = same.reshape(2, 20, 2, 32).mean(axis=(1, 3))
+    weight = _smoothstep((support.min() - .45) / .26)
+    weight *= _smoothstep((support.mean() - .63) / .19)
+    weight *= _smoothstep((abs(red - blue) / gray - .14) / .16)
+    weight *= _smoothstep((.65 - abs(red - blue) / gray) / .17)
+    if weight < .02:
+        return None
+    gain = np.clip(gray / np.float32([blue, green, red]), .80, 1.24)
+    return 1 + weight * (gain - 1)
+
+
+def _apply_gain(frame, gain):
+    if gain is None:
+        return frame
+    table = np.arange(256)[:, None] * gain
+    return cv2.LUT(frame, np.minimum(np.rint(table), 255).astype(np.uint8)[None, ...])
+
+
 def _visibility_message(error, frame):
     """Explain clipped highlights on a rejected frame without overriding the rejection."""
     if not isinstance(error, (DetectionMiss, ObscuredFace)):
@@ -999,13 +1042,7 @@ class SwapEngine:
         return getattr(self, "_restorer", None) is not None
 
     def _locate(self, frame: np.ndarray, side: int, *, inset=False, phase=0) -> np.ndarray:
-        if (
-            not isinstance(frame, np.ndarray)
-            or frame.ndim != 3
-            or frame.shape[2] != 3
-            or frame.dtype != np.uint8
-            or min(frame.shape[:2]) < 16
-        ):
+        if not _valid_frame(frame):
             raise ValueError("图像无法读取")
         h, w = frame.shape[:2]
         extent = _LIVE_CPU if inset else side
@@ -1166,7 +1203,17 @@ class SwapEngine:
     def reset_tracking(self):
         self._registration = None
 
-    def _live_alignment(self, frame):
+    def _live_alignment(self, frame, *, view=None):
+        if view is None:
+            view = _apply_gain(frame, _cast_gain(frame))
+        points, crop, matrix = self._locate_live(view)
+        if view is not frame:
+            # Reuse only coordinates. Occlusion, expression and colour
+            # matching must all see the actual camera pixels.
+            crop = _sample(frame, matrix, 128)
+        return points, crop, matrix
+
+    def _locate_live(self, frame):
         # A miss, a point off screen, multiple faces or a failed reference
         # photo never enters the profile rescue path.
         check = getattr(self, "_profile", None)
@@ -1205,8 +1252,8 @@ class SwapEngine:
         nose = (primary[2] - primary[:2].mean(0)) @ across
         # A 40–48 px eye-to-mouth span is only 10–12 samples in the
         # 320 px inset at 720p. A one-pixel pan can lose the near eye.
-        # Use the full-field photo detector with at least 16 samples
-        # instead, but only for a complete, plausible single profile.
+        # Recheck the entire field with a different grid phase or a
+        # higher sampling density, only for a plausible single profile.
         if (40 <= height and np.rint(height) <= 48 and 512 * height >= 16 * max(frame.shape[:2])
                 and np.linalg.norm(primary[1] - primary[0]) >= 10):
             from .profile import _profile
@@ -1261,7 +1308,24 @@ class SwapEngine:
 
         # Keep the entire field for both checks. Do not retry a miss,
         # disagreement or multi-person detection on another grid.
-        secondary = self._locate(frame, 512)
+        h, w = frame.shape[:2]
+        scale = (_LIVE_GPU - 32) / max(h, w)
+        if self._live_side == _LIVE_GPU and height < 48 and 13 <= height * scale <= 16:
+            # In this size band, keep the nose at a stable phase of the
+            # 16 px detector grid. The 32 px reserve fits every translation
+            # without excluding a second face or clipping a frame corner.
+            shift = (np.float64([12, 5.5]) - primary[2] * scale) % 16
+            # Supersample the translation. _locate area-averages this
+            # canvas into the existing live graph. Align pixel centres.
+            matrix = np.column_stack((np.eye(2) * (3 * scale), 3 * shift + 1))
+            padded = cv2.warpAffine(frame, matrix, (_LIVE_GPU * 3,) * 2)
+            found = self._locate(padded, _LIVE_GPU)
+            secondary = ((found / 3 - shift) / scale).astype(np.float32)
+            if (not np.isfinite(secondary).all() or (secondary < 0).any()
+                    or (secondary >= [w, h]).any() or np.linalg.norm(secondary[1] - secondary[0]) < 10):
+                raise ValueError("面部过小或不完整，请移近镜头")
+        else:
+            secondary = self._locate(frame, 512)
         if np.max(np.linalg.norm(secondary - primary, axis=1)) > .12 * height:
             raise DetectionMiss("侧脸位置不稳定，请稍微转向镜头")
         fused = self._profile.confirm(frame, secondary, workers=getattr(self, "_workers", None))
@@ -1283,8 +1347,11 @@ class SwapEngine:
             done.set_exception(exc)
         return done
 
-    def _predict_face(self, model_input, reference, crop):
-        data = cv2.dnn.blobFromImage(model_input, 1 / 255, swapRB=True)
+    def _predict_face(self, model_input, reference, crop, balance=None):
+        # Give both predictions the same neutral lighting, then restore
+        # the camera cast before blending. Never trust an echoed input.
+        neutral = _apply_gain(model_input, balance)
+        data = cv2.dnn.blobFromImage(neutral, 1 / 255, swapRB=True)
         inputs = {
             self._image.name: data.astype(_input_type(self._image), copy=False),
             self._identity.name: reference,
@@ -1294,6 +1361,10 @@ class SwapEngine:
             raise ValueError("换脸模型输出异常")
         rgb = np.clip(output[0].transpose(1, 2, 0) * 255, 0, 255).astype(np.uint8)
         face = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        if balance is not None:
+            if any(cv2.norm(face, src, cv2.NORM_INF) <= 1 for src in (neutral, crop, model_input)):
+                raise ValueError("人脸未成功替换，已暂停输出")
+            face = _apply_gain(face, 1 / balance)
         if (cv2.norm(face, crop, cv2.NORM_INF) <= 1 or
                 (model_input is not crop and cv2.norm(face, model_input, cv2.NORM_INF) <= 1)):
             raise ValueError("人脸未成功替换，已暂停输出")
@@ -1308,7 +1379,8 @@ class SwapEngine:
             self.status = "请先选择有效的单人照片"
             return None
         try:
-            points, crop, matrix = self._live_alignment(frame_bgr)
+            balance = _cast_gain(frame_bgr)
+            points, crop, matrix = self._live_alignment(frame_bgr, view=_apply_gain(frame_bgr, balance))
             # Inference can cross the history timeout. Use one observation
             # time for pose, motion and expression, then stamp the new result
             # only after a successful render.
@@ -1368,7 +1440,7 @@ class SwapEngine:
                 # measuring the generated face during restoration.
                 eye = workers.submit(expression.profile_eye, self._mesh, crop, anchors)
             try:
-                face = self._predict_face(model_input, reference, crop)
+                face = self._predict_face(model_input, reference, crop, balance)
             finally:
                 # Even a failed swap cannot leave a mesh call running into
                 # the next frame. Optional errors stay with profile_blink.
@@ -1390,7 +1462,7 @@ class SwapEngine:
                     try:
                         face = expression.recover_profile_eye(
                             self._mesh, crop, face, anchors, measured,
-                            lambda image: self._predict_face(image, reference, crop),
+                            lambda image: self._predict_face(image, reference, crop, balance),
                         )
                     except Exception:
                         # A failed retry must preserve the validated first
@@ -1454,7 +1526,7 @@ class SwapEngine:
                 face = _profile_corner(face, anchors, getattr(self, "_lip_tone", None), crop=crop)
                 face = _closed_wing(face, crop, anchors, live)
                 face = _nose_motion(face, anchors)
-                face = _profile_tone(face, crop, anchors, getattr(self, "_nose_tone", None))
+                face = _profile_tone(face, crop, anchors, getattr(self, "_nose_tone", None), balance=balance)
                 face = _profile_eye_colour(face, crop, anchors, getattr(self, "_eye_colour", None))
                 face = _profile_cheek(face, crop, anchors)
             if obstruction is not None:

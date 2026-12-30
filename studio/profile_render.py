@@ -11,11 +11,12 @@ def _smoothstep(x):
     return t * t * (3 - 2 * t)
 
 
-def _skin_sample(image, x, y, scale=1):
+def _skin_sample(image, x, y, scale=1, *, balance=None):
     point = ((float(x) + .5) * scale - .5, (float(y) + .5) * scale - .5)
     patch = cv2.getRectSubPix(image, (6 * scale + 1,) * 2, point)
     blue, green, red, _ = cv2.mean(patch)
-    return red - green, .114 * blue + .587 * green + .299 * red
+    warmth = red - green if balance is None else red * balance[2] - green * balance[1]
+    return warmth, .114 * blue + .587 * green + .299 * red
 
 
 def _eye_colour(image, anchor, side, scale=1):
@@ -254,7 +255,7 @@ def _photo_nose(crop, anchors):
     return max(0., tip - (left + right) * .5)
 
 
-def _profile_tone(face, crop, anchors, photo):
+def _profile_tone(face, crop, anchors, photo, *, balance=None):
     """Reduce excess profile redness without borrowing texture or darkening the tip."""
     if photo is None:
         return face
@@ -282,7 +283,11 @@ def _profile_tone(face, crop, anchors, photo):
         return face
     strength = _smoothstep((23 - span) / 8) * _smoothstep((abs(yaw) - 9) / 4)
     strength *= _smoothstep((anchors[3:, 1].min() - y - 13) / 3) * _smoothstep(span / 6)
-    strength *= _smoothstep((min(skin, light, a, b) - 60) / 60) * _smoothstep((cheek - 6) / 10)
+    # Assess skin and vivid makeup under neutral light. Leave local
+    # differences, brightness and highlight protection in camera space.
+    skin_tone = cheek if balance is None else _skin_sample(
+        face, x - side * 23, y + 3, scale, balance=balance)[0]
+    strength *= _smoothstep((min(skin, light, a, b) - 60) / 60) * _smoothstep((skin_tone - 6) / 10)
     strength *= _smoothstep((246 - max(light, skin, a, b)) / 24)
     amount = np.float32(strength * _smoothstep((excess - 4) / 7) * min(14, (excess - 3) * .80))
     wing_amount = strength * _smoothstep((ring - 1) / 4) * min(14., .95 * ring)
@@ -307,7 +312,9 @@ def _profile_tone(face, crop, anchors, photo):
         limit = .95 * np.maximum(warm - np.float32(cheek + natural), 0.)
         change = np.maximum(change, window * np.minimum(limit, np.float32(wing_amount)))
     # Protect neutral highlights, deep folds, clipped channels and vivid makeup.
-    change *= _smoothstep((warm - np.float32(cheek + 1)) / 9) * _smoothstep((82 - warm) / 18)
+    pigment = warm if balance is None else cv2.addWeighted(
+        red, float(balance[2]), green, -float(balance[1]), 0, dtype=cv2.CV_32F)
+    change *= _smoothstep((warm - np.float32(cheek + 1)) / 9) * _smoothstep((82 - pigment) / 18)
     change *= _smoothstep((green.astype(np.float32) - .47 * skin) / (.30 * skin))
     change *= _smoothstep((250 - cv2.max(blue, red).astype(np.float32)) / 14)
     # Approximately orthogonal to the BGR luminance vector.
