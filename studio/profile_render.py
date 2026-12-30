@@ -7,6 +7,23 @@ import numpy as np
 
 
 def _smoothstep(x):
+    # Keep NumPy's scalar precision without allocating a clipped array
+    # for every landmark threshold.
+    if type(x) is float:
+        x = np.float64(x)
+    if isinstance(x, np.floating):
+        if x <= 0:
+            return type(x)(0)
+        if x >= 1:
+            return type(x)(1)
+        return x * x * (3 - 2 * x)
+    if type(x) is np.ndarray and x.ndim and x.dtype.kind == "f":
+        # clip creates a fresh array. Reuse only that storage.
+        t = x.clip(0, 1)
+        curve = 3 - 2 * t
+        t *= t
+        t *= curve
+        return t
     t = np.clip(x, 0, 1)
     return t * t * (3 - 2 * t)
 

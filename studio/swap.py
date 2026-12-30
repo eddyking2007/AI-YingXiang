@@ -325,6 +325,31 @@ def _reference_input(latent, profile, gain, *, direction=None):
     return (blended * (gain + .1 * strength)).astype(latent.dtype, copy=False)
 
 
+def _turn_strength(previous, anchors, crop, gain):
+    """Keep photo conditioning during rapid turns through a near-frontal view."""
+    # The ordinary profile ramp is weakest just as the nose crosses centre.
+    # Use pose change in aligned coordinates, never screen velocity. Don't
+    # accumulate the correction, reuse a past direction or amplify a profile.
+    span = anchors[1, 0] - anchors[0, 0]
+    if previous is None or span <= 19 or gain >= 1.22 or previous.rigid >= .5:
+        return 0.
+    old = previous.anchors
+    shift = anchors[2, 0] - anchors[:2, 0].mean()
+    prior = old[2, 0] - old[:2, 0].mean()
+    step = max(abs(shift - prior), abs(span - (old[1, 0] - old[0, 0])))
+    if not 2.5 < step < 16:
+        return 0.
+    # A hidden eye can jump even on a still face. Require change around the
+    # nose as well, excluding blinking lids, speech and uniform exposure.
+    region = np.s_[61:81, 43:85]
+    gray = cv2.cvtColor(crop[region], cv2.COLOR_BGR2GRAY)
+    difference = cv2.subtract(gray, previous.gray[region], dtype=cv2.CV_32F)
+    contrast = cv2.meanStdDev(difference)[1][0, 0]
+    weight = _smoothstep((step - 2.5) / 2.5) * _smoothstep((16 - step) / 4)
+    weight *= _smoothstep((span - 19) / 11) * _smoothstep((1.22 - gain) / .15)
+    return float(.10 * weight * _smoothstep((contrast - 2) / 4))
+
+
 def _profile_zoom(anchors):
     """Give a foreshortened face more of the generator's 128 px grid."""
     width = anchors[1, 0] - anchors[0, 0]
@@ -360,6 +385,41 @@ def _align(frame: np.ndarray, points: np.ndarray, size: int):
     return _sample(frame, matrix, size), matrix
 
 
+def _rolled_clipping(aligned, matrix, gaps, lip_gap, height, eye_top):
+    """Look for displaced landmarks as a tilted face leaves the frame."""
+    dx, dy = matrix[0, :2]
+    left, right, nose, lip_l, lip_r = aligned
+    eyes = (left + right) / 2
+    scale = np.hypot(dx, dy)
+    # A cropped eye can flip the fit upside down. Require a second
+    # inconsistency: the nose has moved into the upper third.
+    compressed = 2 * (nose[1] - eyes[1]) < (lip_l[1] + lip_r[1]) / 2 - nose[1]
+    if dx < 0 and gaps[:2].min() < 30 and compressed:
+        return True
+    if 2 * abs(dy) < scale:
+        return False
+    # After 30 degrees of roll, compare the slopes of the two aligned
+    # pairs in the direction of the camera's lower edge. At the top,
+    # a pushed-in eye can make both pairs tilt back towards the forehead.
+    down = np.sign(dy)
+    shear = down * (right[1] - left[1] + lip_r[1] - lip_l[1])
+    top = eye_top * scale
+    if top < 42 and shear < -3 and (compressed or top < 10):
+        return True
+    # At over 60 degrees, either eye or lip can be the bottom landmark.
+    if right[0] - left[0] < 20 or 2 * abs(dx) >= scale:
+        return False
+    if shear < -.5 * height or (gaps.min() < 24 and shear < -.25 * height):
+        return True
+    # A shift of the nose towards the lower edge is ambiguous on its own.
+    # Look for the lower features being pushed back, strong yaw, or a lip
+    # already inside the return margin. Include corners at a side edge.
+    gap = gaps[3:].min()
+    bias = down * (nose[0] - eyes[0])
+    return (lip_gap < height and gap < 18 and bias > .15 * (lip_r[0] - lip_l[0])
+            and (bias > 9 or shear < 0 or gap < 10))
+
+
 def _clipped_features(points, matrix, gaps, lip_gap):
     """Check for landmarks pulled inwards by cropping, in aligned pixels."""
     aligned = points @ matrix[:, :2].T + matrix[:, 2]
@@ -374,6 +434,12 @@ def _clipped_features(points, matrix, gaps, lip_gap):
         return True
     span = aligned[1, 0] - aligned[0, 0]
     mouth_span = aligned[4, 0] - aligned[3, 0]
+    # A short face and a compressed mouth together can overstate the
+    # apparent bottom clearance even beyond the tracking allowance.
+    if span >= 29 and height < 38 and mouth_span < .75 * span and lip_gap < 11:
+        return True
+    if _rolled_clipping(aligned, matrix, gaps, lip_gap, height, points[:2, 1].min()):
+        return True
     lateral = abs(nose[0] - eyes[0]) > 9
     profile = 9 < span < 29 and lateral
     # The nose normally sits about 20 px below the eyes. As a profile
@@ -393,8 +459,12 @@ def _clipped_features(points, matrix, gaps, lip_gap):
     # segment shortens, require room for it to unfold on re-entry.
     if span >= 20 and depth > 25 and lower < 17 and lip_gap < 24:
         return True
-    if span >= 20 and lower < .8 * depth and lip_gap < (21 if profile else 16):
-        return True
+    if lower < .8 * depth and lip_gap < (21 if profile else 16):
+        # A rolled profile can have a narrow eye pair despite a large
+        # vertical separation in the original frame.
+        dx, dy = points[1] - points[0]
+        if span >= 20 or (profile and abs(dy) > abs(dx)):
+            return True
     if span >= 29 and mouth_span < .72 * span:
         # A lateral nose contradicts the apparent front view. The
         # distorted landmarks can overstate clearance by half a face.
@@ -415,8 +485,11 @@ def _check_frame_margin(shape, points, matrix, tracked):
     distances = np.minimum(points, (w - 1, h - 1) - points)
     scale = np.hypot(matrix[0, 0], matrix[0, 1])
     clearance = distances.min() * scale
+    # A steeply tilted fit can pull a missing eye in by an entire
+    # eye-to-mouth distance. Only inspect these poses further inland.
+    inspect = clearance < 24 or (clearance < 42 and 2 * matrix[0, 0] < scale)
     if (not np.isfinite(clearance) or clearance < (7 if tracked else 10)
-            or (clearance < 24 and _clipped_features(
+            or (inspect and _clipped_features(
                 points, matrix, distances * scale, (h - 1 - points[3:, 1].max()) * scale))):
         raise ValueError("面部靠近画面边缘，请移到镜头中央")
 
@@ -1530,6 +1603,10 @@ class SwapEngine:
                 # Reinforce the photo when neutralizing a strong beard.
                 # Leave the tracking ramp and the side selection unchanged.
                 reference = reference * (1 + .18 * beard)
+            elif obstruction is None and previous is not None:
+                boost = _turn_strength(previous, anchors, crop, gain)
+                if boost:
+                    reference = reference * (1 + boost)
             workers = getattr(self, "_workers", None)
             eye = None
             if workers is not None and obstruction is None and getattr(self, "_mesh", None) is not None:

@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 
 from studio.motion import Registration, _aligned_exposure
-from studio.swap import _reference_gain, _reference_input, _turn_direction
+from studio.swap import _reference_gain, _reference_input, _turn_direction, _turn_strength
 
 
 def pose(width, offset):
@@ -16,6 +16,38 @@ def pose(width, offset):
 
 
 class TurnTests(TestCase):
+    def test_conditioning_requires_both_a_turn_and_moving_facial_detail(self):
+        gray = np.full((128, 128), 110, np.uint8)
+        motion = np.repeat(gray[..., None], 3, axis=2)
+        motion[61:81, 43:64] += 28
+        for sign in (-1, 1):
+            previous = SimpleNamespace(gray=gray, anchors=pose(32, sign * 8), rigid=0.)
+            now = pose(36, 0)
+            self.assertAlmostEqual(_turn_strength(previous, now, motion, 1.), .1)
+            self.assertEqual(_turn_strength(previous, now, motion + 12, 1.23), 0.)
+            self.assertEqual(_turn_strength(previous, now, np.full_like(motion, 180), 1.), 0.)
+            self.assertEqual(_turn_strength(previous, pose(33, sign * 7), motion, 1.), 0.)
+            self.assertEqual(_turn_strength(previous, pose(18, sign * 11), motion, 1.), 0.)
+            self.assertEqual(_turn_strength(previous, pose(36, -sign * 11), motion, 1.), 0.)
+            self.assertEqual(_turn_strength(None, now, motion, 1.), 0.)
+            previous.rigid = 1.
+            self.assertEqual(_turn_strength(previous, now, motion, 1.), 0.)
+            np.testing.assert_array_equal(gray, 110)
+
+    def test_return_does_not_carry_strength_or_respond_to_lids_and_lips_alone(self):
+        gray = np.full((128, 128), 110, np.uint8)
+        crop = np.repeat(gray[..., None], 3, axis=2)
+        crop[40:60] = 40
+        crop[82:100] = 220
+        prior = SimpleNamespace(gray=gray, anchors=pose(26, 12), rigid=0.)
+        now = pose(34, 6)
+        self.assertEqual(_turn_strength(prior, now, crop, 1.), 0.)
+        crop[63:77, 50:58] += 60
+        values = [_turn_strength(prior, now, crop, gain) for gain in (1., 1.12, 1.18, 1.22)]
+        self.assertGreater(values[0], 0.)
+        self.assertTrue(all(a > b for a, b in zip(values, values[1:])))
+        self.assertEqual(_turn_strength(prior, prior.anchors, crop, 1.), 0.)
+
     def test_rapid_return_eases_the_verified_view_but_not_its_strength(self):
         base = np.float32([[1., 0.]])
         view = np.float32([[.96, .28]])

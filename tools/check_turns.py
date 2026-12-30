@@ -601,7 +601,55 @@ def _vary_cast(image, index, mode):
     return cv2.LUT(image, lut[None, ...])
 
 
-def replay(engine, clip, start, count, fps, mirror, *, observe=None, returns=(), exposure_seed=None, cast=None):
+def _flow_error(before, after):
+    """Motion-compensated change of the edit, in grey levels per pixel."""
+    a, b = before
+    c, d = after
+    height, width = a.shape
+    y, x = np.mgrid[:height, :width].astype(np.float32)
+    face = ((x - 64) / 36) ** 2 + ((y - 67) / 43) ** 2 < 1
+    # Follow the unmodified input. A second flow estimated on the generated
+    # face could explain away exactly the extra motion we want to measure.
+    def flow(first, second):
+        return cv2.calcOpticalFlowFarneback(first, second, None, .5, 3, 13, 3, 5, 1.1, 0)
+
+    forward = flow(a, c)
+    target = np.stack((x, y), axis=2) + forward
+    valid = ((target[:, :, 0] >= 0) & (target[:, :, 0] < width - 1)
+             & (target[:, :, 1] >= 0) & (target[:, :, 1] < height - 1))
+    backward = cv2.remap(flow(c, a), target, None, cv2.INTER_LINEAR)
+    valid &= np.linalg.norm(forward + backward, axis=2) < .65
+    valid &= face
+    if valid.sum() < .65 * face.sum():
+        return None
+    old = b.astype(np.float32) - a
+    new = cv2.remap(d.astype(np.float32) - c, target, None, cv2.INTER_LINEAR)
+    return float(np.abs(old - new)[valid].mean())
+
+
+class Flicker:
+    """Offline diagnostic only. Retain one pair of crops, never cross a gap."""
+    def __init__(self):
+        self.last = None
+        self.values = []
+
+    def observe(self, engine, tick, frame, output):
+        aligned = _alignment(engine, frame) if output is not None else None
+        if aligned is None:
+            self.last = None
+            return
+        _, crop, matrix = aligned
+        pair = (cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY),
+                cv2.cvtColor(_sample(output, matrix, 128), cv2.COLOR_BGR2GRAY))
+        if self.last is not None and self.last[0] + 1 == tick:
+            value = _flow_error(self.last[1], pair)
+            if value is not None:
+                self.values.append((tick, value))
+        self.last = tick, pair
+
+
+def replay(engine, clip, start, count, fps, mirror, *, observe=None, returns=(), exposure_seed=None, cast=None,
+           flicker=None):
     camera = cv2.VideoCapture(str(clip))
     waiting = object()
     guard = FrameGuard(waiting)
@@ -648,6 +696,8 @@ def replay(engine, clip, start, count, fps, mirror, *, observe=None, returns=(),
                 states.append("new" if output is shown else "hold")
             if observe is not None and states[-1] == "new":
                 observe(frame, result)
+            if flicker is not None:
+                flicker.observe(engine, start + index, frame, result if states[-1] == "new" else None)
     finally:
         camera.release()
     return states, failures, np.percentile(times, [50, 95]).round(2).tolist()
@@ -806,6 +856,8 @@ def main(argv=None):
                          help="compare the ends and centre of a closed lip seam on near-frontal faces")
     metrics.add_argument("--measure-corner-area", action="store_true",
                          help="比较近正面闭嘴时左右嘴角暗区占比，分别按原片和成片的局部亮度测量")
+    metrics.add_argument("--measure-flicker", action="store_true",
+                         help="按原片光流对齐相邻帧，测量合成前后额外的亮度变化")
     metrics.add_argument("--measure-profile-eye", action="store_true",
                          help="measure the visible eye on profiles and report zero-based clip frame numbers")
     metrics.add_argument("--return-at", type=int, action="append", default=[],
@@ -908,14 +960,26 @@ def main(argv=None):
         print(f"原视频逐帧叠加模拟曝光与噪声，随机种子 {args.exposure_seed}")
     if args.cast:
         print("模拟色温变化", args.cast)
+    flicker = Flicker() if args.measure_flicker else None
+    diagnostic = {"flicker": flicker} if flicker is not None else {}
     states, failures, ms = replay(engine, args.clip, args.start, args.count, args.fps, args.mirror,
                                  observe=observe if measuring or contrast or skin else None,
-                                 returns=returns, exposure_seed=args.exposure_seed, cast=args.cast)
+                                 returns=returns, exposure_seed=args.exposure_seed, cast=args.cast, **diagnostic)
     print(engine.provider, "profile", engine._profile is not None, "expression", engine._mesh is not None,
           "render ms p50/p95", ms)
     print(summarize(states), "reasons", dict(failures))
     print("new +, hold =, confirming ?, cover -")
     print("".join(dict(new="+", hold="=", confirm="?", cover="-")[x] for x in states))
+    if flicker is not None:
+        values = flicker.values
+        print(f"原片运动补偿后可测 {len(values)}/{args.count - 1} 对相邻帧")
+        if not values:
+            return 1
+        peak, maximum = max(values, key=lambda row: row[1])
+        errors = [value for _, value in values]
+        print(f"合成引入的灰度变化，平均 {np.mean(errors):.3f}，P95 {np.percentile(errors, 95):.3f}，"
+              f"最大 {maximum:.3f}，第 {peak - 1} → {peak} 帧。仅供同一片段对照。")
+        return 0
     if returns:
         success = "new" in states[:returns[0] - args.start]
         if not success:

@@ -26,6 +26,58 @@ def scene(index=0):
 
 
 class RecoveryTests(TestCase):
+    def test_equal_width_retry_needs_steep_pose_and_large_opening_deficit(self):
+        anchors, points, crop, face, second = scene()
+        points[468] = points[expr._ENDS[0]].mean(0)
+        for span, opening, expanded in ((11, .32, True), (11, .23, False), (14, .32, False)):
+            anchors[1, 0] = anchors[0, 0] + span
+            render = Mock(return_value=second.copy())
+            eye = (0, 1., .17, (opening, points))
+            with patch.object(expr, "_profile_measure", side_effect=[(.02, points), (.31, points)]), \
+                    patch.object(cv2, "remap", wraps=cv2.remap) as remap:
+                expr.recover_profile_eye(None, crop, face, anchors, eye, render)
+            render.assert_called_once()
+            maps = [call.args[1] for call in remap.call_args_list if call.args[1].shape == (128, 128)]
+            self.assertEqual(len(maps), 2 if expanded else 0)
+
+    def test_narrow_retry_needs_new_pupil_contrast_and_matching_gaze(self):
+        for index in (0, 1):
+            anchors, points, crop, face, retry = scene(index)
+            x = int(anchors[index, 0])
+            iris = 468 + 5 * index
+            points[iris] = [x, 52]
+            points[expr._TOP[index]] = [(x-3, 51), (x, 51), (x+3, 51)]
+            points[expr._BOTTOM[index]] = [(x-3, 53), (x, 53), (x+3, 53)]
+            retry.fill(168)
+            retry[50:55, x-1:x+2] = 57
+            shifted = points.copy()
+            shifted[iris, 0] += 2
+            plain = np.full_like(face, 168)
+            # A five-thousandth increase is below the usual geometric
+            # threshold. Neither a flat white strip nor a displaced pupil
+            # is evidence of a newly visible iris.
+            for first, other, geometry, live, accepted in (
+                (face, retry, points, .28, True),
+                (retry, retry, points, .28, False),
+                (face, plain, points, .28, False),
+                (face, retry, shifted, .28, False),
+                (face, retry, points, .18, False),
+            ):
+                render = Mock(return_value=other.copy())
+                eye = (index, 1., .17, (live, points))
+                with patch.object(expr, "_profile_measure", side_effect=[(.11, points), (.115, geometry)]), \
+                        patch.object(expr, "_reshape") as reshape:
+                    out = expr.recover_profile_eye(None, crop, first, anchors, eye, render)
+                if accepted:
+                    render.assert_called_once()
+                    reshape.assert_called_once()
+                    self.assertLessEqual(reshape.call_args.args[3], 1.60)
+                    self.assertFalse(np.array_equal(out[52, x], first[52, x]))
+                    np.testing.assert_array_equal(out[72:], first[72:])
+                else:
+                    reshape.assert_not_called()
+                    self.assertIs(out, first)
+
     def test_long_closed_lash_expands_the_retry_only_and_rejects_a_drifting_iris(self):
         for index in (0, 1):
             anchors, points, crop, face, second = scene(index)

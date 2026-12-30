@@ -10,6 +10,38 @@ import numpy as np
 from tools import check_turns as turns
 
 
+class FlickerTests(TestCase):
+    def test_same_edit_cancels_input_light_but_not_extra_flash(self):
+        gray = np.full((128, 128), 100, np.uint8)
+        first = (gray, gray + 17)
+        self.assertEqual(turns._flow_error(first, (gray + 40, gray + 57)), 0.)
+        self.assertEqual(turns._flow_error(first, (gray + 40, gray + 32)), 25.)
+
+    def test_follow_input_motion_and_reject_inconsistent_flow(self):
+        gray = np.full((128, 128), 100, np.uint8)
+        edited = gray.copy()
+        edited[53:85, 45:63] = 180
+        shifted = np.roll(edited, 5, axis=1)
+        flow = np.zeros((128, 128, 2), np.float32)
+        flow[:, :, 0] = 5
+        with patch.object(turns.cv2, "calcOpticalFlowFarneback",
+                          side_effect=[flow, -flow, flow, flow]) as calc:
+            self.assertEqual(turns._flow_error((gray, edited), (gray, shifted)), 0.)
+            self.assertIsNone(turns._flow_error((gray, edited), (gray, shifted)))
+            for call in calc.call_args_list:
+                self.assertIs(call.args[0], gray)
+                self.assertIs(call.args[1], gray)
+
+    def test_gap_or_missing_alignment_cannot_generate_a_difference(self):
+        frame = np.full((128, 128, 3), 100, np.uint8)
+        aligned = (None, frame, np.eye(2, 3, dtype=np.float32))
+        meter = turns.Flicker()
+        with patch.object(turns, "_alignment", side_effect=[aligned, aligned, None, aligned, aligned, aligned]):
+            for i in [10, 12, 13, 14, 15, 16, 17]:
+                meter.observe(None, i, frame, None if i == 15 else frame + i)
+        self.assertEqual(meter.values, [(17, 1.)])
+
+
 class ReturnTests(TestCase):
     def test_cast_modes_have_known_levels_and_do_not_overwrite_the_input(self):
         image = np.full((8, 8, 3), 128, np.uint8)

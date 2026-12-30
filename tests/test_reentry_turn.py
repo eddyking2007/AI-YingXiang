@@ -28,6 +28,75 @@ CASES = (
 
 
 class ReentryTurnTests(TestCase):
+    def test_rolled_corner_uses_the_direction_of_the_nose_shift(self):
+        tilted = [[46, 52], [82, 51], [70, 72], [50, 94], [78, 90]]
+        opposite = [*tilted[:2], [58, 72], *tilted[3:]]
+        for mirror in (False, True):
+            for zoom in (.8, 2.5):
+                opts = dict(zoom=zoom, roll=72 if mirror else -72, mirror=mirror)
+                for tracked in (False, True):
+                    for edge in (dict(bottom=15), dict(bottom=27, side=13)):
+                        with self.subTest(**opts, **edge, tracked=tracked):
+                            with self.assertRaisesRegex(ValueError, "边缘"):
+                                swap._check_frame_margin(*_project(tilted, **edge, **opts), tracked)
+                            swap._check_frame_margin(*_project(opposite, **edge, **opts), tracked)
+                    swap._check_frame_margin(*_project(tilted, bottom=21, **opts), tracked)
+                    swap._check_frame_margin(*_project(tilted, side=13, **opts), tracked)
+
+    def test_narrow_profile_needs_extra_room_only_when_the_eye_line_tilts(self):
+        profile = [[56, 50], [72, 55], [50, 77], [59, 92], [70, 94]]
+        for mirror in (False, True):
+            opts = dict(mirror=mirror, roll=35 if mirror else -35)
+            for tracked in (False, True):
+                with self.assertRaisesRegex(ValueError, "边缘"):
+                    swap._check_frame_margin(*_project(profile, bottom=19, **opts), tracked)
+                swap._check_frame_margin(*_project(profile, bottom=23, **opts), tracked)
+                swap._check_frame_margin(*_project(profile, bottom=19, mirror=mirror), tracked)
+
+    def test_short_face_requires_a_compressed_mouth_before_widening_the_margin(self):
+        short = [[44, 53], [84, 53], [68, 72], [49, 90], [78, 90]]
+        normal = [*short[:3], [48, 90], [80, 90]]
+        for tracked in (False, True):
+            with self.assertRaisesRegex(ValueError, "边缘"):
+                swap._check_frame_margin(*_project(short, bottom=10.5), tracked)
+            swap._check_frame_margin(*_project(normal, bottom=10.5), tracked)
+            swap._check_frame_margin(*_project(short, bottom=12), tracked)
+
+    def test_implausible_eye_estimate_on_a_sideways_face(self):
+        inverted = [[46, 51], [82, 52], [63, 61], [50, 92], [78, 93]]
+        sheared = [[46, 57], [82, 46], [63, 72], [50, 98], [78, 86]]
+        for pose, edge, angle in ((inverted, dict(bottom=16), 108), (sheared, dict(top=30), 79)):
+            for mirror in (True, False):
+                opts = dict(mirror=mirror, roll=angle if mirror else -angle)
+                with self.assertRaisesRegex(ValueError, "边缘"):
+                    swap._check_frame_margin(*_project(pose, **edge, **opts), True)
+                swap._check_frame_margin(*_project(swap._ARC + [8, 0], **edge, **opts), True)
+                swap._check_frame_margin(*_project(pose, **opts), False)
+
+    def test_eye_pushed_down_at_top_cannot_reconfirm_a_missing_face(self):
+        # During an exit, successive detections can put the missing eye
+        # progressively farther inside. Neither may count as a good frame.
+        compressed = [[46, 54], [82, 50], [66, 62], [50, 93], [78, 91]]
+        balanced = [*compressed[:2], [66, 72], *compressed[3:]]
+        for mirror in (False, True):
+            for zoom in (.8, 2.5):
+                opts = dict(zoom=zoom, mirror=mirror, roll=70 if mirror else -70)
+                for margin in (12, 21, 36):
+                    with self.subTest(**opts, top=margin):
+                        for tracked in (False, True):
+                            with self.assertRaisesRegex(ValueError, "边缘"):
+                                swap._check_frame_margin(*_project(compressed, top=margin, **opts), tracked)
+                            swap._check_frame_margin(*_project(balanced, top=margin, **opts), tracked)
+                swap._check_frame_margin(*_project(compressed, top=46, **opts), False)
+
+    def test_balanced_face_only_loses_tracking_allowance_on_tilted_top_exit(self):
+        pose = [[46, 54], [82, 50], [66, 72], [50, 93], [78, 91]]
+        with self.assertRaisesRegex(ValueError, "边缘"):
+            swap._check_frame_margin(*_project(pose, top=8, roll=-45), True)
+        swap._check_frame_margin(*_project(pose, top=12, roll=-45), True)
+        swap._check_frame_margin(*_project(pose, top=8, roll=-15), True)
+        swap._check_frame_margin(*_project(pose, top=8, roll=45), True)
+
     def test_feature_clipping_uses_current_positions_and_spares_small_highlights(self):
         engine = swap.SwapEngine.__new__(swap.SwapEngine)
         frame = np.full((128, 128, 3), 128, np.uint8)

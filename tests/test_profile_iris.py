@@ -68,6 +68,27 @@ class IrisTests(TestCase):
                 mask[48*scale:57*scale, (x-6)*scale:(x+6)*scale] = False
                 np.testing.assert_array_equal(out[mask], face[mask])
 
+    def test_iris_on_return_in_shadow_needs_relative_light_and_clear_gaze(self):
+        for i in (0, 1):
+            anchors, x, pts, white, live, photo = eye_scene(i)
+            iris = ex.photo_irises(photo, pts)
+            eye = (i, 1., .22, (.34, pts))
+            # The near eye is stationary as the far eye comes back into view.
+            anchors[1 - i, 0] += (1 - 2 * i) * 13
+            dim = np.rint(white * .64).astype(np.uint8)
+            dim[57:65] = 133
+            with patch.object(ex, "_profile_measure", return_value=(.21, pts)):
+                correct = ex.profile_iris(None, live, dim, anchors, eye, iris)
+                self.assertLess(int(correct[52, x, 0]), int(dim[52, x, 0]) - 10)
+                bright_cheek = dim.copy()
+                bright_cheek[57:65] = 205
+                pupil = dim.copy()
+                pupil[49:56, x-1:x+2] = 34
+                for src, result in ((white, dim), (live, bright_cheek), (live, pupil)):
+                    self.assertIs(ex.profile_iris(None, src, result, anchors, eye, iris), result)
+                anchors[1 - i, 0] += (1 - 2 * i) * 5
+                self.assertIs(ex.profile_iris(None, live, dim, anchors, eye, iris), dim)
+
     def test_blink_unreliable_gaze_existing_pupil_or_weak_photo_skips(self):
         a, x, p, white, live, photo = eye_scene()
         iris = ex.photo_irises(photo, p)

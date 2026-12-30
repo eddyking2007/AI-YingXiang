@@ -13,6 +13,35 @@ class ImageArithmeticTests(TestCase):
     def setUp(self):
         self.rng = np.random.default_rng(59)
 
+    def test_smoothstep_preserves_precision_and_does_not_mutate_views(self):
+        for dtype in (float, np.float32, np.float64):
+            values = np.array([-np.inf, -.1, 0, .11, .49, .76, 1, 1.01, np.inf, np.nan], dtype=dtype)
+            values.flags.writeable = False
+            for x in [*map(dtype, values), np.array(values[3]), values[::-2], values.reshape(2, 5)]:
+                t = np.clip(x, 0, 1)
+                expected = t * t * (3 - 2 * t)
+                actual = swap._smoothstep(x)
+                self.assertIs(type(actual), type(expected))
+                self.assertEqual(actual.dtype, expected.dtype)
+                np.testing.assert_array_equal(actual, expected)
+                self.assertFalse(np.shares_memory(actual, x))
+
+    def test_lip_lighting_matches_full_rows_near_both_edges(self):
+        source = self.rng.integers(24, 224, (512, 512, 3), dtype=np.uint8)
+        points = np.zeros((478, 2), np.float32)
+        for center in (80., 91.35, 105.):
+            for ids, offset in zip(expression._OUTER_LIPS + expression._CURVES[2], (-4, 4, -.2, .2)):
+                t = np.linspace(-1, 1, len(ids), dtype=np.float32)
+                points[ids] = np.column_stack((64 + 16 * t, center + offset * (1 - t**2)))
+            for closed in (0., .85):
+                actual, expected = source.copy(), source.copy()
+                args = points, (.78, .72), .93, closed
+                with patch.object(expression, "_lip_rows", return_value=slice(None)):
+                    expression._light_lips(expected, *args)
+                self.assertFalse(np.array_equal(source, expected))
+                expression._light_lips(actual, *args)
+                np.testing.assert_array_equal(actual, expected)
+
     def test_planar_restoration_preserves_rgb_order_and_mouth_chroma(self):
         face = self.rng.integers(0, 256, (128, 128, 3), dtype=np.uint8)
         planes = self.rng.random((1, 3, 512, 512), dtype=np.float32)

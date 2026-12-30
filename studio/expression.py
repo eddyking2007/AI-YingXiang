@@ -186,10 +186,10 @@ def profile_iris(net, crop, face, anchors, eye, irises):
         return face
     i, weight, _, (opened, live) = eye
     span = anchors[1, 0] - anchors[0, 0]
-    if i not in irises or not .21 < opened < .53 or not 9 < span < 24:
+    if i not in irises or not .21 < opened < .53 or not 9 < span < 31:
         return face
     position, contrast = _iris_position(_eye_strip(crop, live, i))
-    strength = weight * ease((opened - .21) / .07) * ease((24 - span) / 5)
+    strength = weight * ease((opened - .21) / .07) * ease((31 - span) / 4)
     strength *= ease((contrast - 10) / 8)
     if strength < .04:
         return face
@@ -201,13 +201,23 @@ def profile_iris(net, crop, face, anchors, eye, irises):
     band = _eye_strip(face, points, i)
     _, present = _iris_position(band)
     level = float(band[12:29].mean())
-    # A flat, bright interior with darker corners and no visible iris.
-    strength *= ease((aperture - .10) / .07) * ease((level - 117) / 20)
+    # When turning back into shadow, a washed-out sclera can be dimmer
+    # than a normally lit eye. Compare with the cheek just below it. Only
+    # extend the correction if gaze is clear and no second iris is visible.
+    bright = ease((24 - span) / 5) * ease((level - 117) / 20)
+    left, right = points[_ENDS[i]]
+    if bright < 1 and present < 10 and contrast > 11:
+        mid = (left + right) * .5
+        skin = cv2.getRectSubPix(small, (13, 7), (float(mid[0]), float(mid[1] + 8)))
+        cheek = cv2.mean(cv2.cvtColor(skin, cv2.COLOR_BGR2GRAY))[0]
+        relative = ease((level - .64 * cheek) / max(12., cheek * .15))
+        relative *= ease((level - 76) / 26) * ease((10 - present) / 7)
+        bright = max(bright, relative * ease((contrast - 11) / 5))
+    strength *= ease((aperture - .10) / .07) * bright
     strength *= ease((level - min(band[7], band[33]) - 14) / 17)
     strength *= ease((16 - present) / 8)
     if strength < .04:
         return face
-    left, right = points[_ENDS[i]]
     dx, dy = right - left
     width = np.hypot(dx, dy)
     top, bottom = points[_TOP[i]], points[_BOTTOM[i]]
@@ -295,7 +305,12 @@ def recover_profile_eye(net, crop, face, anchors, eye, render):
     # the foreshortened axis only if there is no visible generated iris.
     corners = original[_ENDS[index]]
     aspect = np.linalg.norm(corners[1] - corners[0]) / width
-    unfold = ease((.06 - gap) / .018) * ease((aspect - 1.) / .05) * ease((16 - span) / 1.6)
+    # At near-profile angles a subpixel change in the projected width
+    # can toggle the retry grid. Allow that uncertainty only for a large
+    # live-to-synthetic deficit, still requiring an absent synthetic iris.
+    steep = ease((12.5 - span) / 1.5) * ease((opened - gap - .25) / .03)
+    unfold = ease((.06 - gap) / .018) * ease((aspect - 1. + .045 * steep) / .05)
+    unfold *= ease((16 - span) / 1.6)
     if unfold:
         unfold *= ease((.14 - _profile_slit(face, original, index)) / .10)
     cue = 5.6 * window[..., None] * detail
@@ -311,26 +326,29 @@ def recover_profile_eye(net, crop, face, anchors, eye, render):
     if unfold:
         # Return to the original grid and compensate for the inward shift
         # towards the nose. All corner checks run on the restored geometry.
-        inward = np.float32((1 - 2 * index) * .10 * width * unfold)
+        inward = np.float32((1 - 2 * index) * (.10 + .05 * steep) * width * unfold)
         candidate = cv2.remap(candidate, (x - pivot + inward) / factor + pivot, y, cv2.INTER_CUBIC,
                               borderMode=cv2.BORDER_REPLICATE)
     other = _profile_measure(net, candidate, anchor, index)
     if other is None or not gap < other[0] <= .57:
         return face
     recovered, landmarks = other
-    if unfold:
+    uncertain = (not unfold and .09 < recovered < .16 and recovered - gap < .045
+                 and opened > recovered + .075)
+    if unfold or uncertain:
         # Judge gaze relative to the corners, independent of scale or position.
         iris = 468 + 5 * index
         new_ends = landmarks[_ENDS[index]]
         new_width = np.linalg.norm(new_ends[1] - new_ends[0])
-        if not 8 <= new_width <= 24:
-            return face
-        live_axis = (points[iris] - ends.mean(0)) / width
-        new_axis = (landmarks[iris] - new_ends.mean(0)) / new_width
-        drift = np.linalg.norm(live_axis - new_axis)
-        if not np.isfinite(drift) or drift >= .13:
-            return face
-        strength *= ease((.13 - drift) / .07)
+        drift = np.inf
+        if 8 <= new_width <= 24:
+            live_axis = (points[iris] - ends.mean(0)) / width
+            new_axis = (landmarks[iris] - new_ends.mean(0)) / new_width
+            drift = np.linalg.norm(live_axis - new_axis)
+        if unfold:
+            if not np.isfinite(drift) or drift >= .13:
+                return face
+            strength *= ease((.13 - drift) / (.07 - .02 * steep))
     # A displaced corner would double the lash line during the blend.
     delta = corners - landmarks[_ENDS[index]]
     shift = np.linalg.norm(delta, axis=1).max()
@@ -350,12 +368,25 @@ def recover_profile_eye(net, crop, face, anchors, eye, render):
             transform[:, 2] = offset
             candidate = cv2.warpAffine(candidate, transform, (128, 128), flags=cv2.INTER_CUBIC)
             landmarks = landmarks + offset
-    strength *= ease((.30 - shift / width) / .10) * ease((recovered - gap - .005) / .04)
+    evidence = ease((recovered - gap - .005) / .04)
+    extra = 0.
+    if uncertain and drift < .13:
+        # The pupil may reappear before the mesh registers a wider opening.
+        # Require a stronger dip than the first result, agreement with live
+        # gaze and a clearly wider live opening. Never relax the corner check.
+        _, before = _iris_position(_eye_strip(face, original, index))
+        _, after = _iris_position(_eye_strip(candidate, landmarks, index))
+        confidence = ease((after - 8) / 5) * ease((after - before - 3) / 6)
+        confidence *= ease((opened - recovered - .075) / .03) * ease((.13 - drift) / .035)
+        confidence *= ease((.16 - recovered) / .02) * ease((recovered - .09) / .01)
+        extra = max(0., .88 * confidence - evidence)
+    strength *= ease((.30 - shift / width) / .10) * (evidence + extra)
     strength *= min(1., (opened - gap) / (recovered - gap))
     if strength < .03:
         return face
-    if .10 < recovered < opened - .045:
-        scale = 1 + min(.36, (opened - .04 - recovered) / recovered)
+    if .10 - .01 * extra < recovered < opened - .045:
+        limit = .36 + .24 * extra + .12 * steep * unfold
+        scale = 1 + min(limit, (opened - .04 - recovered) / recovered)
         _reshape(candidate, landmarks, index, float(scale), 1, (1, 1))
     # Retain the first prediction's lighting. Only high frequencies from the
     # second prediction enter the visible eye, never camera pixels.
@@ -369,6 +400,11 @@ def recover_profile_eye(net, crop, face, anchors, eye, render):
         gray = cv2.cvtColor(texture, cv2.COLOR_BGR2GRAY)
         texture += np.float32(.35 * unfold) * (gray[..., None] - texture)
         texture -= np.float32(.5 * unfold) * np.maximum(texture, 0)
+    if extra:
+        # Limit bright detail over the generated iris to prevent a white flash.
+        ix, iy = landmarks[iris]
+        area = ease((.24 - np.hypot(x - ix, y - iy) / new_width) / .12)
+        texture -= np.float32(extra) * (.12 + .65 * area[..., None]) * np.maximum(texture, 0)
     cx, cy = corners.mean(0)
     distance = np.hypot(x - cx, (y - cy) * np.float32(1.5 + .5 * unfold)) / width
     radius = np.float32(1.55 - .65 * unfold)
@@ -844,6 +880,12 @@ def _grid(h, w, scale):
     return (x + 0.5) / scale - 0.5, (y + 0.5) / scale - 0.5
 
 
+def _lip_rows(first, last, scale):
+    # The corner mask reaches 4.7 px beyond the contours. Include a
+    # half-pixel shift for the enlarged grid and round outwards.
+    return slice(max(0, int((first - 76 - 5) * scale)), int((last - 76 + 6) * scale))
+
+
 def _light_lips(face, points, photo, weight, closed=0.):
     """Reduce broad excess shade on the generated lip surface, in place."""
     if photo is None or weight <= .02:
@@ -854,7 +896,8 @@ def _light_lips(face, points, photo, weight, closed=0.):
     # Fade as the mesh turns edge-on. Do not interpolate folded contours.
     rows = [points[ids].T for ids in _OUTER_LIPS + _CURVES[2]]
     vertical = np.concatenate([ys for _, ys in rows])
-    if vertical.min() < 76 or vertical.max() > 109:
+    first, last = vertical.min(), vertical.max()
+    if not (76 <= first and last <= 109):
         return
     step = min(np.diff(xs).min() for xs, _ in rows)
     weight *= float(ease((step - .02) / .65)) * _light_confidence(light)
@@ -874,6 +917,10 @@ def _light_lips(face, points, photo, weight, closed=0.):
     gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
     # Measure a low-frequency error, not a target colour for every pixel.
     low = cv2.GaussianBlur(gray, (4 * scale + 1,) * 2, .85 * scale)
+    # Keep the full blur neighbourhood, then skip rows with zero lift.
+    if scale > 1:
+        active = _lip_rows(first, last, scale)
+        patch, gray, low, y = (v[active] for v in (patch, gray, low, y))
     ratio = (gray * .30 + low * .70) / skin
     up = ease((y - top + 1.75) / 2.5) * ease((upper - y - .20) / 1.45)
     down = ease((bottom - y + 1.25) / 2.5) * ease((y - lower - .36) / 1.85)
@@ -885,17 +932,18 @@ def _light_lips(face, points, photo, weight, closed=0.):
     outside = ease((np.maximum(upper - y, y - lower) - .1) / .9)
     shadow = np.maximum(photo[0] + .06 - ratio, 0) * wing * outside
     delta = np.maximum(shade, shadow) * ease((1.32 - side) / .25)
-    delta *= ease((gray / skin - .22) / .26) * ease((.98 - gray / skin) / .15)
+    relative = gray / skin
+    delta *= ease((relative - .22) / .26) * ease((.98 - relative) / .15)
     # Very dark wedges can fall below the surface correction. Relieve
     # only the ends when both measurements agree the mouth is closed.
     if closed > 0:
         rim = ease((side - .54) / .31) * ease((1.24 - side) / .22)
         rim = rim * ease((3.35 - along) / 1.85)
-        depth = np.maximum(.52 - gray / skin, 0)
+        depth = np.maximum(.52 - relative, 0)
         rescue = rim * depth * float(closed * ease((min(photo) - .50) / .18))
         delta = np.maximum(delta, rescue * .55)
     lift = np.minimum(19, skin * delta * .86) * np.float32(weight)
-    patch[:] = cv2.add(patch, np.dstack((lift, lift * .91, lift * 1.18)), dtype=cv2.CV_8U)
+    patch[:] = cv2.add(patch, cv2.merge((lift, lift * .91, lift * 1.18)), dtype=cv2.CV_8U)
 
 
 def _taper_shadow(face, point, mid, trough, center, other, weight):
