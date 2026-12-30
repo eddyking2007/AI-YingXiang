@@ -756,10 +756,11 @@ class SwapTests(unittest.TestCase):
         offset = (np.full((5, 2), 0.3, np.float32), 0.8)
         measure.return_value = np.zeros((478, 2), np.float32)
         self.engine._lip_tone = (.65, .74)
-        render.side_effect = lambda face, *args, photo: (face, offset)
+        render.side_effect = lambda face, *args, photo, mesh: (face, offset)
         for history in (None, offset):
             self.assertIsNotNone(self.engine.process(self.img))
             self.assertIs(render.call_args.args[-1], history)
+            self.assertIs(render.call_args.kwargs["mesh"], self.engine._mesh)
             self.assertEqual(render.call_args.kwargs["photo"], self.engine._lip_tone)
         self.engine._registration.stamp -= 1
         self.assertIsNotNone(self.engine.process(self.img))

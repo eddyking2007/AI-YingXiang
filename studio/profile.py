@@ -217,7 +217,35 @@ class ProfileCheck:
             if second is not None:
                 inspect_window(second)
 
-    def reject_multiple(self, frame, *, workers=None):
+    def refine_return(self, frame, primary, shifted, coarse, inset, *, workers=None):
+        """Resolve a narrow shifted hint from two confirmed current-frame views."""
+        gate = _profile(primary)
+        if gate is None or agree(primary, inset) is None or agree(coarse, inset) is None:
+            return None
+        height, visible = gate
+        h, w = frame.shape[:2]
+        gap = np.minimum(primary, [w - 1, h - 1] - primary).min()
+        # Leave closer faces covered. Further inland the normal edge-on
+        # checks already ran, so never retry a rejection from that path.
+        if not height <= gap < 1.5 * height or height * 448 < 32 * max(w, h):
+            return None
+        result, pair = self._sample_pair(frame, primary, gate, workers, detail=True)
+        if result is None or pair is None:
+            return None
+        detail = agree(*pair)
+        fine = agree(coarse, detail) if detail is not None else None
+        points = agree(fine, inset) if fine is not None else None
+        if (points is None or np.linalg.norm(points[1] - points[0]) < 10
+                or agree(points, detail) is None or agree(points, coarse) is None):
+            return None
+        for hint in (primary, shifted):
+            error = np.linalg.norm(points - hint, axis=1) / height
+            if error.max() > .16 or error[visible] > .12:
+                return None
+        self.reject_multiple(frame, workers=workers, returning=points[2])
+        return points
+
+    def reject_multiple(self, frame, *, workers=None, returning=None):
         """Veto a distant second face without accepting any new location."""
         h, w = frame.shape[:2]
         ratio = min(1., 768 / max(h, w))
@@ -226,6 +254,31 @@ class ProfileCheck:
         # As in _sample_pair, each pass sets its own input size. This is
         # the worker's auxiliary detector, never the live SCRFD graph.
         self.detector.setInputSize(size)
+        if returning is not None:
+            # Only on the extra recovery path, require a single strong face
+            # at the proposed nose and no separate small-face proposal.
+            # This runs before scheduling any background detector work.
+            threshold = self.detector.getScoreThreshold()
+            try:
+                self.detector.setScoreThreshold(.01)
+                _, rows = self.detector.detect(image)
+            finally:
+                self.detector.setScoreThreshold(threshold)
+            if rows is None or not np.isfinite(rows).all():
+                raise ValueError("未能确认单人入镜")
+            strong = rows[rows[:, 14] >= threshold]
+            if len(strong) != 1:
+                raise ValueError("请保持单人入镜")
+            x, y, bw, bh = strong[0, :4]
+            nx, ny = returning * ratio
+            if not (x <= nx <= x + bw and y <= ny <= y + bh):
+                raise ValueError("侧脸位置不稳定，请稍微转向镜头")
+            for u, v, a, b in rows[:, :4]:
+                if u < x + bw and x < u + a and v < y + bh and y < v + b:
+                    continue
+                if 8 <= max(a, b) <= 32:
+                    raise ValueError("请保持单人入镜")
+            return
         _, rows = self.detector.detect(image)
         if rows is not None and len(rows) > 1:
             raise ValueError("检测到多张人脸，请保持单人入镜")

@@ -109,6 +109,85 @@ def apertures(engine, mesh, original, output):
     return values
 
 
+def _speech_gap(points):
+    """Mean inner-lip separation along the mouth normal, in mouth widths."""
+    if points is None or points.shape != (478, 2) or not np.isfinite(points).all():
+        return None
+    axis = points[291] - points[61]
+    span = float(np.linalg.norm(axis))
+    if not (16 <= span <= 60 and axis[0] > .8 * span):
+        return None
+    dx, dy = axis / span
+    gaps = (points[[87, 14, 317]] - points[[82, 13, 312]]) @ np.float32([-dy, dx]) / span
+    if gaps.min() < -.06 or gaps.max() > .8:
+        return None
+    return float(abs(gaps).mean())
+
+
+class Speech:
+    """Compare the input and final output through the same actual render transform."""
+    def __init__(self, mesh):
+        self.mesh = mesh
+        self.frames = []
+        self.tracks = []
+        self.last = self.matrix = None
+
+    def observe(self, tick, frame, output):
+        self.frames.append(tick)
+        if output is None or self.matrix is None:
+            self.last = None
+            return
+        gaps = [_speech_gap(expression.measure(self.mesh, _sample(image, self.matrix, 128)))
+                for image in (frame, output)]
+        if None in gaps:
+            self.last = None
+            return
+        if self.last is None:
+            self.last = []
+            self.tracks.append(self.last)
+        self.last.append((tick, *gaps))
+
+
+def _report_speech(meter):
+    """Count only measurable states and adjacent samples within a single track."""
+    rows = [row for track in meter.tracks for row in track]
+    pairs = [(a, b) for track in meter.tracks for a, b in zip(track, track[1:])]
+    triples = [(a, b, c) for track in meter.tracks for a, b, c in zip(track, track[1:], track[2:])]
+    total = len(meter.frames)
+    print(f"内唇开度可测 {len(rows)}/{total} 帧，连续可测 {len(pairs)}/{max(0, total - 1)} 对，"
+          f"{len(triples)}/{max(0, total - 2)} 组三帧。开度为三处内唇间距均值除以嘴宽。")
+    if len(rows) < total:
+        print("没有新画面或无法测量的原片帧号", sorted(set(meter.frames) - {t for t, _, _ in rows}))
+    if not rows:
+        return 1
+
+    def reversal(a, b, c):
+        return min(abs(b - a), abs(b - c)) if (b - a) * (b - c) > 0 else 0.
+
+    closed = [row for row in rows if row[1] <= .04]
+    opened = [row for row in rows if row[1] >= .085]
+    moving = [(a, b) for a, b in pairs if abs(b[1] - a[1]) >= .025]
+    quiet = [(a, b, c) for a, b, c in triples if reversal(a[1], b[1], c[1]) < .02]
+    false_open = [t for t, _, y in closed if y >= .085]
+    false_close = [t for t, _, y in opened if y <= .04]
+    opposite = [(a[0], b[0]) for a, b in moving
+                if abs(b[2] - a[2]) >= .025 and (b[2] - a[2]) * (b[1] - a[1]) < 0]
+    extra = [(a[0], b[0], c[0]) for a, b, c in quiet if reversal(a[2], b[2], c[2]) >= .04]
+    print("闭合 ≤0.04、张开 ≥0.085。原片和成片开度变化幅度均 ≥0.025 且方向相反才算反向。")
+    print("分母按原片符合条件的帧或连续片段计算。0/0 表示没有符合条件的样本。")
+    print(f"误闭嘴 {len(false_close)}/{len(opened)}，原片帧号", false_close)
+    print(f"误张嘴 {len(false_open)}/{len(closed)}，原片帧号", false_open)
+    print(f"反向开合 {len(opposite)}/{len(moving)}，原片帧对", opposite)
+    print(f"新增反转（原片 <0.02，成片 ≥0.04）{len(extra)}/{len(quiet)}，原片三帧", extra)
+    flagged = set(false_open + false_close)
+    for window in opposite + extra:
+        flagged.update(window)
+    for tick, original, result in rows:
+        if tick in flagged:
+            print(f"第 {tick} 帧，原片开度 {original:.5f}，成片开度 {result:.5f}")
+    return 0
+
+
 def smile(engine, mesh, original, output):
     """Measure each mouth on its own mesh, in the same input-defined view."""
     aligned = _alignment(engine, original)
@@ -773,13 +852,14 @@ def _check_skips(skip_frames, start, count):
 
 
 def replay(engine, clip, start, count, fps, mirror, *, observe=None, returns=(), exposure_seed=None, cast=None,
-           flicker=None, frame_step=1, skip_frames=()):
+           flicker=None, speech=None, frame_step=1, skip_frames=()):
     """Replay count samples on the source timeline, starting at frame start."""
-    if frame_step < 1 or (frame_step != 1 and (flicker is None or returns)):
-        raise ValueError("--frame-step 需为正整数，跳帧只适用于 --measure-flicker")
+    meter = speech if speech is not None else flicker
+    if frame_step < 1 or (frame_step != 1 and (meter is None or returns)):
+        raise ValueError("--frame-step 需为正整数，跳帧只适用于 --measure-flicker 或 --measure-speech")
     if skip_frames:
-        if frame_step != 1 or flicker is None or returns:
-            raise ValueError("--skip-frames 只适用于 --measure-flicker，不能与 --frame-step 同用")
+        if frame_step != 1 or meter is None or returns:
+            raise ValueError("--skip-frames 只适用于 --measure-flicker 或 --measure-speech，不能与 --frame-step 同用")
         _check_skips(skip_frames, start, count)
     skipped = set(skip_frames)
     camera = cv2.VideoCapture(str(clip))
@@ -794,14 +874,24 @@ def replay(engine, clip, start, count, fps, mirror, *, observe=None, returns=(),
     last_size = None
     with ExitStack() as stack:
         stack.callback(camera.release)
-        if flicker is not None:
+        if meter is not None:
             # The standalone diagnostic has one replay engine. Replace only
             # its observation and registration clocks, never time.monotonic
             # itself: inference cost and optical flow cannot age the track.
             clock = SimpleNamespace(monotonic=lambda: tick / fps)
             stack.enter_context(patch("studio.swap.time", clock))
             stack.enter_context(patch("studio.motion.time", clock))
-            flicker.last = None
+            meter.last = None
+        if speech is not None:
+            from studio.swap import _composite
+
+            def capture(frame, face, matrix, *args, **kwargs):
+                # Re-detecting after the render would lose the tracker's
+                # subpixel adjustment and could move the mouth landmarks.
+                speech.matrix = matrix.copy()
+                return _composite(frame, face, matrix, *args, **kwargs)
+
+            stack.enter_context(patch("studio.swap._composite", capture))
         if not camera.isOpened() or (start and not camera.set(cv2.CAP_PROP_POS_FRAMES, start)):
             raise ValueError("无法读取视频或定位到指定帧")
         for index in range((count - 1) * frame_step + 1 + len(skipped)):
@@ -828,11 +918,13 @@ def replay(engine, clip, start, count, fps, mirror, *, observe=None, returns=(),
             interval = index - previous
             tick += interval
             previous = index
-            if flicker is not None:
+            if meter is not None:
                 if last_size is not None and (size != last_size or interval / fps >= _CAMERA_GAP):
                     engine.reset_tracking()
-                    flicker.last = None
+                    meter.last = None
                 last_size = size
+            if speech is not None:
+                speech.matrix = None
             if start + index in returns:
                 tick = _leave(engine, frame, guard, tick, fps)
                 confirming = True
@@ -859,6 +951,8 @@ def replay(engine, clip, start, count, fps, mirror, *, observe=None, returns=(),
             if flicker is not None:
                 flicker.observe(engine, start + index, frame, result if states[-1] == "new" else None,
                                 frame_step=interval or frame_step)
+            if speech is not None:
+                speech.observe(start + index, frame, result if states[-1] == "new" else None)
     return states, failures, np.percentile(times, [50, 95]).round(2).tolist()
 
 
@@ -1006,9 +1100,9 @@ def main(argv=None):
     parser.add_argument("--fps", type=float, default=12, help="模拟输入帧率，跳帧前的原片帧率，默认 12")
     sampling = parser.add_mutually_exclusive_group()
     sampling.add_argument("--frame-step", type=int, default=1, metavar="N",
-                          help="仅用于 --measure-flicker，每 N 帧取一帧，默认 1")
+                          help="用于 --measure-flicker 或 --measure-speech，每 N 帧取一帧，默认 1")
     sampling.add_argument("--skip-frames", type=_skip_list, default=(), metavar="N,M,...",
-                          help="仅用于 --measure-flicker，跳过指定原片帧号（从 0 开始，英文逗号分隔）")
+                          help="用于 --measure-flicker 或 --measure-speech，跳过指定原片帧号（从 0 开始，英文逗号分隔）")
     parser.add_argument("--mirror", action="store_true")
     parser.add_argument("--cast", choices=["warm", "cool", "alternate"],
                         help="模拟偏暖、偏冷或每三帧切换一次的光线，只用于视频回放")
@@ -1019,6 +1113,8 @@ def main(argv=None):
     parser.add_argument("--without-expression", action="store_true", help="render without expression correction")
     metrics = parser.add_mutually_exclusive_group()
     metrics.add_argument("--measure-expression", action="store_true", help="report paired eye/lip aperture errors")
+    metrics.add_argument("--measure-speech", action="store_true",
+                         help="按原片帧号定位说话时误闭嘴、误张嘴、反向开合和新增的三帧反转")
     metrics.add_argument("--measure-smile", action="store_true",
                          help="compare mouth width and corner lift from each run's first three frames")
     metrics.add_argument("--measure-profile-lip", action="store_true",
@@ -1054,8 +1150,9 @@ def main(argv=None):
     metrics.add_argument("--motion-exposure", action="store_true",
                          help="move one frame through 17 positions with exposure changes and seeded noise")
     args = parser.parse_args(argv)
-    if args.frame_step < 1 or (args.frame_step != 1 and not args.measure_flicker):
-        parser.error("--frame-step 需为正整数，跳帧只适用于 --measure-flicker")
+    timed = args.measure_flicker or args.measure_speech
+    if args.frame_step < 1 or (args.frame_step != 1 and not timed):
+        parser.error("--frame-step 需为正整数，跳帧只适用于 --measure-flicker 或 --measure-speech")
     motion = args.motion_cycle or args.motion_exposure or args.motion_wide
     if args.cast and (motion or args.sweep_edges):
         parser.error("--cast 只适用于视频回放")
@@ -1070,8 +1167,8 @@ def main(argv=None):
     if not args.clip.is_file() or args.start < 0 or args.count < 1 or not 0 < args.fps <= 240:
         parser.error("需要本地视频、非负起始帧、正帧数和 0 到 240 之间的模拟帧率")
     if args.skip_frames:
-        if not args.measure_flicker:
-            parser.error("--skip-frames 只适用于 --measure-flicker")
+        if not timed:
+            parser.error("--skip-frames 只适用于 --measure-flicker 或 --measure-speech")
         try:
             _check_skips(args.skip_frames, args.start, args.count)
         except ValueError as error:
@@ -1088,7 +1185,7 @@ def main(argv=None):
     corners = args.measure_corners or args.measure_corner_cores or args.measure_corner_area
     measuring = (args.measure_expression or args.measure_smile or args.measure_profile_eye
                  or args.measure_profile_gap or args.measure_chin or corners)
-    if measuring and mesh is None:
+    if (measuring or args.measure_speech) and mesh is None:
         parser.error("未加载表情检测模型，请先运行 python -m studio.mesh_model")
     if args.without_expression:
         engine._mesh = None
@@ -1166,17 +1263,23 @@ def main(argv=None):
     if args.cast:
         print("模拟色温变化", args.cast)
     flicker = Flicker() if args.measure_flicker else None
+    speech = Speech(mesh) if args.measure_speech else None
+    meter = speech if speech is not None else flicker
     diagnostic = {}
-    if args.skip_frames:
-        diagnostic = {"flicker": flicker, "skip_frames": args.skip_frames}
-        print(f"输入 {args.fps:g} fps，跳过原片帧号", sorted(args.skip_frames))
+    if speech is not None:
+        diagnostic["speech"] = speech
     elif flicker is not None:
-        diagnostic = {"flicker": flicker, "frame_step": args.frame_step}
+        diagnostic["flicker"] = flicker
+    if args.skip_frames:
+        diagnostic["skip_frames"] = args.skip_frames
+        print(f"输入 {args.fps:g} fps，跳过原片帧号", sorted(args.skip_frames))
+    elif timed:
+        diagnostic["frame_step"] = args.frame_step
         last = args.start + (args.count - 1) * args.frame_step
         print(f"原片第 {args.start}–{last} 帧，每 {args.frame_step} 帧取一帧，"
               f"输入 {args.fps:g} fps，模拟采样 {args.fps / args.frame_step:g} fps。")
         if args.frame_step / args.fps >= _CAMERA_GAP:
-            print("采样间隔达到跟踪重置阈值，每帧重新定位，不跨间隔计算光流。")
+            print("采样间隔达到跟踪重置阈值，每帧重新定位，不跨间隔测量变化。")
     states, failures, ms = replay(engine, args.clip, args.start, args.count, args.fps, args.mirror,
                                  observe=observe if measuring or contrast or skin else None,
                                  returns=returns, exposure_seed=args.exposure_seed, cast=args.cast, **diagnostic)
@@ -1184,12 +1287,14 @@ def main(argv=None):
           "render ms p50/p95", ms)
     print(summarize(states), "reasons", dict(failures))
     if args.skip_frames:
-        print("实际采样帧号（从 0 开始）", flicker.frames)
-        report_interruptions(states, args.fps, frames=flicker.frames)
+        print("实际采样帧号（从 0 开始）", meter.frames)
+        report_interruptions(states, args.fps, frames=meter.frames)
     else:
-        report_interruptions(states, args.fps, first=args.start if flicker is not None else 0, frame_step=args.frame_step)
+        report_interruptions(states, args.fps, first=args.start if timed else 0, frame_step=args.frame_step)
     print("new +, hold =, confirming ?, cover -")
     print("".join(dict(new="+", hold="=", confirm="?", cover="-")[x] for x in states))
+    if speech is not None:
+        return _report_speech(speech) or int(not args.without_expression and engine._mesh is None)
     if flicker is not None:
         values = flicker.values
         print(f"原片运动补偿后可测 {len(values)}/{args.count - 1} 对相邻帧")

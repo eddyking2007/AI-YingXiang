@@ -1493,10 +1493,10 @@ class SwapEngine:
                 raise
             from .profile import _profile
             can_confirm = confirmed is not None or _profile(points) is None
-            return self._inset_alignment(frame, points, can_confirm=can_confirm)
+            return self._inset_alignment(frame, points, can_confirm=can_confirm, confirmed=confirmed)
         return points, crop, matrix
 
-    def _inset_alignment(self, frame, primary, *, can_confirm=True):
+    def _inset_alignment(self, frame, primary, *, can_confirm=True, confirmed=None):
         from .profile import _profile
 
         # At large yaw even a large face can project the eyes <10px apart.
@@ -1526,6 +1526,7 @@ class SwapEngine:
         # only the geometry fails, try one shifted placement in the padding.
         # Never retry a miss, a disagreement, or a multi-person detection.
         can_shift = self._live_side >= _LIVE_CPU + 8
+        first_inset = None
         for phase in (0, 8):
             narrow = None
             try:
@@ -1554,6 +1555,20 @@ class SwapEngine:
                 if result is not None:
                     return result
             if narrow is not None:
+                # Both unshifted observations passed independent confirmation,
+                # but failed alignment. The shifted hint is never rendered.
+                if confirmed is not None and first_inset is not None:
+                    points = self._profile.refine_return(
+                        frame, primary, secondary, confirmed, first_inset,
+                        workers=getattr(self, "_workers", None))
+                    if points is not None:
+                        try:
+                            crop, matrix = _align(frame, points, 128)
+                            _check_frame_margin(frame.shape, points, matrix, False)
+                        except DetectionMiss:
+                            raise narrow
+                        if foreground(crop, _soft_alpha()) is None:
+                            return points, crop, matrix
                 raise narrow
             fused = self._profile.confirm(frame, secondary, workers=getattr(self, "_workers", None), inset=True)
             if (fused is None or np.linalg.norm(fused[1] - fused[0]) < 10
@@ -1568,6 +1583,7 @@ class SwapEngine:
                         if result is not None:
                             return result
                     raise
+                first_inset = fused
                 continue
             return fused, crop, matrix
 
@@ -1893,7 +1909,8 @@ class SwapEngine:
                     face = remove_glints(face, landmarks, anchors)
                     history = previous.residual if previous is not None else None
                     face, residual = expression.retarget(
-                        face, live, landmarks, anchors, tone, history, photo=getattr(self, "_lip_tone", None)
+                        face, live, landmarks, anchors, tone, history,
+                        photo=getattr(self, "_lip_tone", None), mesh=self._mesh,
                     )
                     if beard and residual is not None:
                         expression.relieve_chin_line(face, landmarks, self._chin_level, beard)

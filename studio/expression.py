@@ -1334,18 +1334,28 @@ def speech_input(crop, live, anchors, tone):
         return crop
     gap = geometry[0][2]
     strength = _speech_strength(gap, tone)
-    # A softly lit, partly open mouth can collapse into a closed line in
-    # the generator as a grin relaxes. A moderately light upper AND lower
-    # band are usable if there is already a gap across the middle.
-    if .05 < gap < .24 and .52 < min(tone) and max(tone) < .88:
+    # A narrow, open mouth can collapse into a line in two situations:
+    # a softly lit grin relaxing, and a dim opening growing wider during
+    # speech. Require actual separation across the middle in both cases.
+    soft = .05 < gap < .24 and .52 < min(tone) and max(tone) < .88
+    dim = .055 < gap < .39 and .22 < min(tone) and max(tone) < .56
+    if soft or dim:
         eyes = geometry[1][:2]
         width = np.linalg.norm(live[291] - live[61]) / max(1., np.linalg.norm(eyes[1] - eyes[0]))
         shift = abs(anchors[2, 0] - anchors[:2, 0].mean())
         separation = (live[_BOTTOM[2], 1] - live[_TOP[2], 1]).min()
-        support = ease((gap - .05) / .065) * ease((.24 - gap) / .078)
-        support *= ease((min(tone) - .52) / .10) * ease((.88 - max(tone)) / .11)
-        support *= ease((separation - 1) / 1.6) * ease((7 - shift) / 3)
-        strength = max(strength, 1.40 * support * ease((1. - width) / .18))
+        if soft:
+            support = ease((gap - .05) / .065) * ease((.24 - gap) / .078)
+            support *= ease((min(tone) - .52) / .10) * ease((.88 - max(tone)) / .11)
+            support *= ease((separation - 1) / 1.6) * ease((7 - shift) / 3)
+            strength = max(strength, 1.40 * support * ease((1. - width) / .18))
+        if dim:
+            # Stop well before bright enamel. Stretching its highlights
+            # in just one frame causes a visible flash on the lower lip.
+            support = ease((gap - .055) / .04) * ease((.39 - gap) / .10)
+            support *= ease((min(tone) - .22) / .14) * ease((.56 - max(tone)) / .07)
+            support *= ease((separation - 1.3) / 1.1) * ease((7 - shift) / 3)
+            strength = max(strength, 1.42 * support * ease((.88 - width) / .14))
     strength = float(strength) * visibility(anchors) * _eye_support(live)
     if not strength:
         return crop
@@ -1964,7 +1974,53 @@ def _wide_eyes(live, generated, source, target, anchors):
     return 1 + strength * np.minimum(.22, extra / (b * other))
 
 
-def retarget(face, live, generated, anchors, tone, previous=None, photo=None):
+def _retarget_mouth(result, generated, anchors, tone, a, b, ratio, weight, mesh):
+    """Limit over-travel and check the visible opening on large corrections."""
+    # A fixed expansion limit alone can reverse motion when a wider
+    # opening produces a thinner generated seam than the previous one.
+    # Approach the measured ratio for large expansions. Leave some room
+    # for the teeth when shrinking a small opening instead.
+    if .019 < b <= .65 and .04 < a < .39:
+        strength = weight * ease((a - .04) / .05) * ease((.39 - a) / .12)
+        strength *= ease((.81 - min(tone)) / .22)
+        expand = ease((ratio - 1.10) / .90)
+        shrink = ease((.92 - ratio) / .42)
+        part = .62 * expand * (np.clip(a / b, .32, 4.2) - ratio) + .22 * shrink * (1 - ratio)
+        ratio = float(ratio + strength * part)
+
+    # The pre-restoration landmarks predict geometry, not how much of
+    # the gap survives shading and interpolation. Measure only when the
+    # adjustment is large or shading can hide a small gap even at 1:1.
+    # Never reopen a seal.
+    check = 0.
+    if mesh is not None and .005 < b <= .65:
+        risk = ease((.44 - max(tone)) / .09) * ease((.17 - a) / .055)
+        check = weight * min(ease((a - .035) / .05), ease((.38 - a) / .12),
+                             ease((.81 - min(tone)) / .22), max(risk, ease((abs(ratio - 1) - .12) / .20)))
+    first = result.copy() if check else result
+    _reshape(first, generated, 2, ratio, weight, tone)
+    if not check:
+        return first
+    try:
+        points = measure(mesh, cv2.resize(first, (128, 128), interpolation=cv2.INTER_AREA))
+    except Exception:
+        # This optional pass must never disable the expression model.
+        return first
+    shape = _geometry(points, anchors) if points is not None else None
+    if shape is None or not -.05 <= shape[0][2] <= .65:
+        return first
+    error = a - shape[0][2]
+    change = np.clip(error / max(b, .024), -.27 * ratio, .55 * ratio)
+    gain = check * ease((abs(error) - .004) / .022)
+    adjusted = float(np.clip(ratio + change * gain * .72, .32, 4.2))
+    if abs(adjusted - ratio) <= .006:
+        return first
+    # Resample the untouched mouth once, never stretch the first result.
+    _reshape(result, generated, 2, adjusted, weight, tone)
+    return result
+
+
+def retarget(face, live, generated, anchors, tone, previous=None, photo=None, *, mesh=None):
     weight = visibility(anchors)
     if not weight or live is None or generated is None:
         return face, None
@@ -1982,7 +2038,7 @@ def retarget(face, live, generated, anchors, tone, previous=None, photo=None):
     for index, (a, b) in enumerate(zip(source[0], target[0])):
         ratio = _ratio(a, b, index == 2, weight, tone)
         if index == 2:
-            _reshape(result, generated, index, ratio, weight, tone)
+            result = _retarget_mouth(result, generated, anchors, tone, a, b, ratio, weight, mesh)
         else:
             blink = _far_lid(ratio, index, live, generated, source[0], target[0], anchors)
             if blink < .995:

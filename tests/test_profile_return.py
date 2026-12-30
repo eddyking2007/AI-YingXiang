@@ -2,10 +2,12 @@
 
 from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
 
+from studio import profile, swap
 from studio.motion import Registration, _aligned_exposure
 from studio.swap import _reference_gain, _reference_input, _turn_direction, _turn_strength
 
@@ -13,6 +15,74 @@ from studio.swap import _reference_gain, _reference_input, _turn_direction, _tur
 def pose(width, offset):
     return np.float32([[64 - width / 2, 52], [64 + width / 2, 52], [64 + offset, 70],
                        [59, 93], [69, 93]])
+
+
+class ProfileReturnTests(TestCase):
+    def setUp(self):
+        self.frame = np.full((720, 1280, 3), 120, np.uint8)
+        self.primary = np.float32([[157, 235], [177, 235], [137, 280], [159, 335], [175, 335]])
+        self.narrow = self.primary.copy()
+        self.narrow[:2, 0] = [163, 171]
+        detail = self.primary.copy()
+        detail[:2, 0] = [151, 183]
+        self.main = np.zeros((1, 15), np.float32)
+        self.main[0, [0, 1, 2, 3, 14]] = [52, 86, 90, 165, .92]
+        check = self.check = profile.ProfileCheck.__new__(profile.ProfileCheck)
+        check.detector = Mock()
+        check.detector.getScoreThreshold.return_value = .60
+        check.detector.detect.return_value = None, self.main
+        check._sample_pair = Mock(return_value=(profile.agree(self.primary, detail), (detail, detail)))
+        check.confirm = Mock(return_value=self.primary)
+
+    def locate(self):
+        engine = swap.SwapEngine.__new__(swap.SwapEngine)
+        engine._profile = self.check
+        engine._live_side = swap._LIVE_GPU
+        engine._locate = Mock(side_effect=[self.primary, self.primary, swap._NarrowEyes(self.narrow)])
+        return engine._locate_live(self.frame)
+
+    def test_reconfirmed_view_passes_ordinary_geometry_and_foreground_checks(self):
+        with patch.object(swap, 'foreground', return_value=None):
+            points, _, _ = self.locate()
+        np.testing.assert_allclose(points[:2, 0], [155.5, 178.5])
+        self.assertTrue(self.check._sample_pair.call_args.kwargs['detail'])
+        self.check.detector.setInputSize.assert_called_with((768, 432))
+        with patch.object(swap, 'foreground', return_value=object()), self.assertRaises(swap._NarrowEyes):
+            self.locate()
+
+    def test_no_recovery_after_missing_confirmation_or_failed_detail(self):
+        self.check.confirm.side_effect = [None, self.primary]
+        with self.assertRaises(swap._NarrowEyes):
+            self.locate()
+        self.check._sample_pair.assert_not_called()
+        self.check.confirm.side_effect = None
+        _, pair = self.check._sample_pair.return_value
+        self.check._sample_pair.return_value = None, pair
+        with self.assertRaises(swap._NarrowEyes):
+            self.locate()
+        self.check.detector.detect.assert_not_called()
+
+    def test_no_second_attempt_for_clipped_or_interior_rejections(self):
+        for dx in (-60, 60):
+            p = self.primary + [dx, 0]
+            self.assertIsNone(self.check.refine_return(self.frame, p, self.narrow + [dx, 0], p, p))
+        self.check._sample_pair.assert_not_called()
+
+    def test_weak_distant_person_missing_or_misplaced_main_face_prevent_return(self):
+        distant = self.main.copy()
+        distant[0, [0, 2, 3, 14]] = [580, 16, 22, .10]
+        misplaced = self.main.copy()
+        misplaced[0, 0] = 400
+        for rows in (None, misplaced, np.vstack((self.main, distant)), np.vstack((self.main, misplaced))):
+            self.check.detector.detect.return_value = None, rows
+            with self.assertRaises(ValueError) as result:
+                self.locate()
+            self.assertNotIsInstance(result.exception, (swap.DetectionMiss, swap._NarrowEyes))
+            self.check.detector.setScoreThreshold.assert_called_with(.60)
+        self.check.detector.detect.side_effect = RuntimeError('detector')
+        with self.assertRaises(RuntimeError):
+            self.locate()
+        self.check.detector.setScoreThreshold.assert_called_with(.60)
 
 
 class TurnTests(TestCase):
