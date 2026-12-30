@@ -228,7 +228,22 @@ class ProfileSeam:
 
     def __init__(self, previous):
         self.prior = previous.seam if previous is not None and previous.rigid > .75 else None
+        self._gray = getattr(previous, "gray", None) if self.prior is not None else None
         self.sample = None
+
+    def stationary(self, crop, x, y, direction):
+        """Head stability alone cannot tell us whether speech has started."""
+        if self._gray is None or self.prior[0] != direction:
+            return False
+        _, before, _, weight = self.prior
+        if weight < .8 or before[3] > 1.8:
+            return False
+        row, col = round(y), round(x)
+        left = col - (11 if direction > 0 else 5)
+        region = np.s_[row - 5:row + 8, left:left + 17]
+        current = cv2.cvtColor(crop[region], cv2.COLOR_BGR2GRAY)
+        delta = cv2.absdiff(current, self._gray[region])
+        return delta.max() <= 10 and cv2.mean(delta)[0] < 2
 
     def smooth(self, direction, live, rendered, strength):
         if self.prior is not None:

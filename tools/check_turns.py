@@ -174,7 +174,7 @@ def profile_eye(engine, mesh, original, output):
     return values
 
 
-def profile_gap(engine, mesh, original, output):
+def profile_gap(engine, mesh, original, output, *, samples=None):
     """Compare openings only at positions measurable in both images."""
     aligned = _alignment(engine, original)
     if aligned is None:
@@ -195,10 +195,34 @@ def profile_gap(engine, mesh, original, output):
                 for image in (crop, rendered))
         if a is not None and b is not None and np.isfinite([a[3], b[3]]).all():
             pairs.append((a[3], b[3]))
+            if samples is not None:
+                samples[direction, offset] = pairs[-1]
     if not pairs:
         return None
     before, after = np.median(pairs, axis=0)
     return float(before), float(after), len(pairs)
+
+
+def _report_gap_motion(states, samples, start):
+    """Exclude cuts and view changes, then subtract the person's own motion."""
+    frames = (i for i, state in enumerate(states, start) if state == "new")
+    changes = []
+    last_index, last = start - 2, {}
+    for index, current in zip(frames, samples, strict=True):
+        if index == last_index + 1:
+            shared = last.keys() & current.keys()
+            if shared:
+                # The set of measurable offsets can change at each frame.
+                # Never subtract medians taken from different positions.
+                a, b = (np.median([row[key] for key in shared], axis=0) for row in (last, current))
+                changes.append((index, abs((b[1] - a[1]) - (b[0] - a[0])), len(shared)))
+        last_index, last = index, current
+    print(f"同侧唇缝连续可比 {len(changes)}/{max(0, len(states) - 1)} 对")
+    if changes:
+        frame, peak, count = max(changes, key=lambda item: item[1])
+        mean = np.mean([delta for _, delta, _ in changes])
+        print(f"扣除原片开合变化后，相邻误差均值 {mean:.3f} 像素，"
+              f"最大 {peak:.3f}，第 {frame - 1} → {frame} 帧，共同位置 {count}/4。")
 
 
 def _report_profile_gap(states, measurements, start):
@@ -1028,11 +1052,10 @@ def main(argv=None):
     if args.sweep_edges:
         return sweep_edges(engine, args.clip, args.start, args.mirror)
     measurements = []
+    gap_samples = []
     measure = profile_eye if args.measure_profile_eye else apertures
     if args.measure_smile:
         measure = smile
-    elif args.measure_profile_gap:
-        measure = profile_gap
     elif args.measure_chin:
         measure = chin_edges
     elif args.measure_corners:
@@ -1045,7 +1068,10 @@ def main(argv=None):
     skin = args.measure_cheeks or args.measure_nose_wing
 
     def observe(frame, result):
-        if skin:
+        if args.measure_profile_gap:
+            gap_samples.append({})
+            measurements.append(profile_gap(engine, mesh, frame, result, samples=gap_samples[-1]))
+        elif skin:
             measurements.append(cheeks(engine, frame, result, nose_wing=args.measure_nose_wing))
         elif contrast:
             sample = profile_colour if args.measure_profile_colour else profile_lip
@@ -1095,6 +1121,7 @@ def main(argv=None):
     if skin:
         return _report_cheeks(states, measurements, args.start, nose_wing=args.measure_nose_wing)
     if args.measure_profile_gap:
+        _report_gap_motion(states, gap_samples, args.start)
         return _report_profile_gap(states, measurements, args.start)
     if args.measure_chin or corners:
         region = "唇下区域" if args.measure_chin else "闭嘴嘴角（至少一侧）"

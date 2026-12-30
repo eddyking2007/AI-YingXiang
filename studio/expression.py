@@ -847,7 +847,8 @@ def profile_close(net, crop, face, anchors, *, history=None, colour=None):
     if not (40 < x < 90 and 81 < y < 103):
         return face
     strength = float(ease((23 - span) / 5) * ease((abs(shift) - 11) / 3))
-    strength *= _seam_evidence(crop, x, y, direction)
+    evidence = _seam_evidence(crop, x, y, direction)
+    strength *= evidence
     if strength < .025:
         return face
     # Sample inside the live lip to avoid the background at the notch.
@@ -856,6 +857,17 @@ def profile_close(net, crop, face, anchors, *, history=None, colour=None):
     if live is None:
         return face
     _, end, seam, opened = live
+    # A subpixel shift can move the reflection axis into the cheek and
+    # leave a false gap in an otherwise still, closed profile. Only use
+    # a second view of the *current* lips, never a past mouth position.
+    if (1.8 < opened < 3. and evidence > .9 and history is not None
+            and abs(end - seam) <= 5 and abs(seam - y) < 4
+            and history.stationary(crop, x, y, direction)):
+        other = _side_lip(net, crop, x, direction, -.5)
+        if (other is not None and other[3] < 1.8
+                and max(abs(a - b) for a, b in zip(other[:3], live[:3])) < 1.5):
+            opened = other[3]
+            live = (*live[:3], opened)
     strength *= float(ease((3.15 - opened) / 1.35) * ease((6 - abs(seam - y)) / 2))
     if strength < .025 or abs(end - seam) > 5:
         return face
@@ -930,6 +942,62 @@ def _profile_contact(mix, light, cheek, u, v, line, weight, scale):
     return .085 * band * np.exp(-1.35 * v**2)
 
 
+def _profile_fold(mix, cheek, u, v, line, corner, weight, direction, scale):
+    """Clean up a bright inner lip left behind by closing an open render."""
+    # Sample the two surfaces after the warp, avoiding the contact shadow.
+    # One row of coordinates suffices for each scan. Scale is 1 or 4.
+    cols = np.arange(mix.shape[1], dtype=np.float32)[None, :]
+    rows = (line[:1] + .5) * scale - .5
+
+    def scan(offset):
+        return cv2.remap(mix, cols, rows + offset * scale, cv2.INTER_LINEAR,
+                         borderMode=cv2.BORDER_REPLICATE)
+
+    up, down = scan(-2.6), scan(5.)
+    upper, lower = (cv2.cvtColor(a, cv2.COLOR_BGR2GRAY) for a in (up, down))
+    tissue = np.minimum(up[..., 2] - up[..., 1], down[..., 2] - down[..., 1])
+    light = cv2.cvtColor(mix, cv2.COLOR_BGR2GRAY)
+    red = mix[..., 2] - mix[..., 1]
+    weight = weight * ease((1.16 * cheek - light) / 14) * ease((light - 26) / 22)
+    weight *= ease((243 - cv2.max(cv2.max(mix[..., 0], mix[..., 1]), mix[..., 2])) / 28)
+    core = ease((tissue - 4) / 14) * ease((red - 5) / 10)
+    core *= ease((u + 13) / 5) * ease((3.8 - u) / 4) * weight
+    peak = light - (.23 * upper + .77 * lower)
+    ridge = np.clip(peak - .5, 0, 22) * ease((peak - 1) / 6)
+    ridge *= ease((5.6 - v) / 2.2) * ease((v - .15) / 1.2) * .66
+
+    # A gray tip must be darker AND less saturated than the interior
+    # of this same lip. Never sample from the wall outside the face.
+    smooth = cv2.blur(mix, (2 * scale + 1,) * 2)
+    step = 5 * scale * direction
+    inside = np.take(smooth, np.arange(mix.shape[1]) - step, axis=1, mode="clip")
+    warm = inside[..., 2] - inside[..., 1]
+    deficit = cv2.cvtColor(inside, cv2.COLOR_BGR2GRAY) - light
+    dark = ease((deficit - 2) / 12) * ease((warm - red - 3) / 13)
+    dark *= ease((warm - 10) / 12) * ease((red - 2) / 6)
+    dark *= ease((u + 2) / 4) * ease((6.8 - u) / 2) * ease((2 - v) / 3) * ease((v + 9) / 3)
+    dark *= ease((cheek * 1.08 - light) / 14) * weight
+    mix += np.clip(inside - mix, -24, 24) * (.9 * dark)[..., None]
+
+    # Preserve a narrow crease, not two wide shadows. Fade a vertical
+    # notch at the back corner only where it is darker than both sides.
+    spread = np.clip(np.minimum(upper, lower) - light, 0, 22) * ease((abs(v) - .45) / 1.5)
+    seam = light * .055 * np.exp(-((v - .3) / .62)**2)
+    change = (.47 * spread - seam) * ease((5.5 - abs(v)) / 2) - ridge
+    mix += (change * core)[..., None]
+    shade = cv2.cvtColor(mix, cv2.COLOR_BGR2GRAY)
+    blur = cv2.blur(shade, (scale + 1 + scale % 2, 2 * scale + 1))
+    step = 2 * scale
+    local = np.minimum(blur[:, :-2 * step], blur[:, 2 * step:])
+    mask = ease((4.5 - abs(u - corner)) / 2.5) * ease((8 - abs(v)) / 3) * weight
+    mask *= ease((red - 4) / 10)
+    inner = np.s_[:, step:-step]
+    mix[inner] += (np.clip(local - shade[inner], 0, 12) * .8 * mask[inner])[..., None]
+    tint = np.clip(.48 * cheek - red, 0, 24) * ease((red - 17) / 14)
+    tint *= ease((v + 6) / 4) * ease((9 - v) / 6) * weight
+    mix[..., 2] += .19 * tint * ease((u + 12) / 5) * ease((3 - u) / 3)
+
+
 def _meet_lips(face, x, y, direction, live, rendered, strength, colour=None):
     """Resample two surfaces independently so the background is not pinched into a line."""
     _, end, seam, _ = live
@@ -970,8 +1038,12 @@ def _meet_lips(face, x, y, direction, live, rendered, strength, colour=None):
 
     # The tip needs more travel than the inner lip. Let each surface
     # retain its thickness instead of squeezing both into the crease.
-    travel = gap * (.29 + .09 * ease((u + 1) / 5)) * along
-    move -= .022 * gap * v * ease((u + 11) / 9)
+    # In the foreshortened view a short inner lip otherwise barely
+    # moves. Limit the extra travel to 2.5 percent of the measured gap.
+    short = float(ease((corner + 12) / 3))
+    travel = gap * (.28 + .09 * ease((u + 1) / 5) + .025 * short) * along
+    thickness = .022 + .013 * float(ease((8 - gap) / 2))
+    move -= thickness * gap * v * ease((u + 7) / 6)
 
     def layer(side):
         dx = strength * scale * (.55 + .28 * side)
@@ -1002,12 +1074,14 @@ def _meet_lips(face, x, y, direction, live, rendered, strength, colour=None):
     lift = np.clip(.90 * cheek - light, 0, 29) * .70 * area
     shadow = np.exp(-1.02 * v**2) * area * ease((u - corner + 1) / 4) * .08
     weight = edge * strength
-    if colour is not None:
-        _profile_lip_colour(mix, light, cheek, u, v, weight, z, colour)
     contact = _profile_contact(mix, light, cheek, u, v, line - y0, weight, z)
     shadow = np.maximum(shadow, contact)
     result = face.copy()
     adjusted = (mix + lift[..., None]) * (1 - shadow[..., None])
+    _profile_fold(adjusted, cheek, u, v, line - y0, corner, weight, direction, z)
+    if colour is not None:
+        light = cv2.cvtColor(adjusted, cv2.COLOR_BGR2GRAY)
+        _profile_lip_colour(adjusted, light, cheek, u, v, weight, z, colour)
     result[box] = np.clip(adjusted + .5, 0, 255).astype(np.uint8)
     return result
 

@@ -11,6 +11,25 @@ from tools import check_turns as turns
 
 
 class ProfileGapTests(TestCase):
+    def test_motion_uses_identical_offsets_subtracts_speech_and_breaks_at_cuts(self):
+        a, b, c = (1, -.5), (1, 3.), (-1, 3.)
+        rows = [{a: (5, 0), b: (1, 2)}, {b: (4, 5)}, {b: (4, 3)}, {c: (1, 1)},
+                {c: (1, 9)}, {}, {c: (1, 8)}, {c: (1, 4)}, {c: (1, 1)}]
+        states = ["new"] * 4 + ["hold"] + ["new"] * 3 + ["cover", "new", "confirm", "new"]
+        with redirect_stdout(StringIO()) as output:
+            turns._report_gap_motion(states, rows, 500)
+        text = output.getvalue()
+        self.assertIn("连续可比 2/11 对", text)
+        self.assertIn("均值 1.000", text)
+        self.assertIn("最大 2.000，第 501 → 502 帧", text)
+
+    def test_missing_shared_offsets_are_not_zero_motion(self):
+        rows = [{(1, -.5): (1, 5)}, {(1, 3.): (1, 1)}]
+        with redirect_stdout(StringIO()) as output:
+            turns._report_gap_motion(["new", "new"], rows, 0)
+        self.assertIn("连续可比 0/1 对", output.getvalue())
+        self.assertNotIn("均值", output.getvalue())
+
     def test_only_positions_valid_in_both_views_are_compared(self):
         anchors = np.float32([[55, 55], [72, 55], [78, 74], [63, 88], [82, 90]])
         frame = np.zeros((128, 128, 3), np.uint8)

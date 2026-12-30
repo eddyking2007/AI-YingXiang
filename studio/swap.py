@@ -1803,8 +1803,17 @@ class SwapEngine:
                 # Reinforce the photo when neutralizing a strong beard.
                 # Leave the tracking ramp and the side selection unchanged.
                 reference = reference * (1 + .18 * beard)
-            elif obstruction is None and previous is not None:
+            elif obstruction is None:
                 boost = _turn_strength(previous, anchors, crop, gain)
+                # A verified second view can support a small floor on the
+                # straight descriptor. Keep its direction, skip identical
+                # or unavailable views, and never stack two boosts.
+                span = anchors[1, 0] - anchors[0, 0]
+                pair = getattr(self, "_profile_latent", None)
+                if pair is not None and span > 28 and gain < 1.15:
+                    support = min(.06, float(np.linalg.norm(pair - self._latent)))
+                    front = _smoothstep((span - 28) / 6) * _smoothstep((1.15 - gain) / .12)
+                    boost = max(boost, support * float(front))
                 if boost:
                     reference = reference * (1 + boost)
             workers = getattr(self, "_workers", None)

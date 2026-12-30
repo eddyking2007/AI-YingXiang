@@ -122,8 +122,9 @@ class FirstPreviewTests(TestCase):
         self.w.select_mode(FACE)
         self.prepare()
         self.w.first_preview.click()
-        until(lambda: self.w.preview.source is not None)
         tip = self.w.photo_tip
+        # The preview timer can render a frame before Qt delivers the queued advice.
+        until(lambda: self.w.preview.source is not None and tip.text() == self.device.photo_advice)
         self.assertEqual(tip.text(), self.device.photo_advice)
         self.assertEqual(tip.toolTip(), "测试.png")
         self.assertLessEqual(tip.heightForWidth(tip.width()), tip.height())

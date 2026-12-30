@@ -49,6 +49,42 @@ def predict(live, face, anchors, *estimates, history=None):
 
 
 class ProfileCloseTests(TestCase):
+    def test_stationary_seam_needs_independent_evidence_in_this_frame(self):
+        for mirror in (False, True):
+            anchors, live, face = scene(mirror=mirror)
+            first = ProfileSeam(None)
+            predict(live, face, anchors, mesh(.6), mesh(6), history=first)
+            self.assertIsNotNone(first.sample)
+            previous = SimpleNamespace(rigid=1., seam=first.sample,
+                                       gray=cv2.cvtColor(live, cv2.COLOR_BGR2GRAY))
+            state = ProfileSeam(previous)
+            # Identical pixels, but the first reflected view drifted from
+            # 0.6 to 2.9 px. A neighboring sample still sees closure.
+            fixed = predict(live, face, anchors, mesh(2.9), mesh(1.1), mesh(6), history=state)
+            self.assertGreater(state.sample[-1], .9)
+            uncertain = ProfileSeam(previous)
+            plain = predict(live, face, anchors, mesh(2.9), mesh(2.8), mesh(6), history=uncertain)
+            self.assertLess(uncertain.sample[-1], .2)
+            self.assertFalse(np.array_equal(fixed, plain))
+            for invalid in (mesh(1., score=0.), mesh(1., y=96.)):
+                no_match = ProfileSeam(previous)
+                same = predict(live, face, anchors, mesh(2.9), invalid, mesh(6), history=no_match)
+                np.testing.assert_array_equal(same, plain)
+
+    def test_motion_or_speech_cannot_reuse_a_prior_closure(self):
+        anchors, live, face = scene()
+        first = ProfileSeam(None)
+        predict(live, face, anchors, mesh(.6), mesh(6), history=first)
+        gray = cv2.cvtColor(live, cv2.COLOR_BGR2GRAY)
+        moved = gray.copy()
+        moved[92, 66] -= 18
+        for previous, rigid, opened in ((moved, 1., 2.9), (gray + 4, 1., 2.9),
+                                        (gray, .1, 2.9), (gray, 1., 3.)):
+            history = ProfileSeam(SimpleNamespace(rigid=rigid, seam=first.sample, gray=previous))
+            expected = predict(live, face, anchors, mesh(opened), mesh(6))
+            result = predict(live, face, anchors, mesh(opened), mesh(6), history=history)
+            np.testing.assert_array_equal(result, expected)
+
     def test_new_speech_is_not_overridden_by_the_last_closed_frame(self):
         for mirror in (False, True):
             anchors, live, face = scene(mirror=mirror)

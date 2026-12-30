@@ -189,10 +189,30 @@ class ProfileCheck:
         second = self._observe(alt, origin, basis, anchor, size, mirror, ratio)
         if second is None:
             return None, None
+        # The first path area-reduces and then rotates the image. If
+        # de-rolling spans at least one sample, double interpolation can
+        # blur the near eye. Recheck only a precision failure between
+        # strong observations which already agree on the same profile.
+        # Keep the boundary conflict path at its original two attempts.
+        limit = 0.06 * gate[0]
+        if (detail and not midscale and abs(direction[0]) >= 1
+                and np.linalg.norm(first - second, axis=1).max() > limit
+                and np.minimum(primary, [w - 1, h - 1] - primary).min() >= 1.5 * gate[0]
+                and agree(first, second) is not None
+                and (_profile(primary) is None
+                     or (agreed is not None and agree(primary, second) is not None))):
+            # Keep the supersampled result and the entire field. The
+            # replacement must also agree with the first observation.
+            rotation = np.column_stack((basis, origin - basis @ anchor))
+            sharp = cv2.warpAffine(small, rotation, dims, flags=cv2.INTER_CUBIC)
+            refined = self._observe(sharp, origin, basis, anchor, size, mirror, ratio)
+            if refined is None or agree(first, refined) is None:
+                return None, None
+            first, agreed = refined, agree(primary, refined)
         # Detail requires *both* independent samples to pass the original
         # profile checks and the usual between-sample stability threshold.
         if ((detail and agreed is None)
-                or np.linalg.norm(first - second, axis=1).max() > 0.06 * gate[0]):
+                or np.linalg.norm(first - second, axis=1).max() > limit):
             return None, (first, second)
         return agree(primary, second), (first, second)
 
