@@ -559,6 +559,49 @@ class WindowRecoveryTests(TestCase):
         until(lambda: not self.w.video)
         self.assertTrue(self.w.play.isEnabled())
 
+    def test_new_preview_and_rejection_wake_the_window_without_the_timer(self):
+        # Isolate the queued wake-up from the independent stall watchdog.
+        self.w.ticker.setInterval(60_000)
+        self.preview()
+        self.devices.process = lambda _: None
+        until(lambda: self.w.preview.source is self.w.video.waiting)
+        self.devices.process = lambda frame: frame + 120
+        until(lambda: self.w.preview.source[-1, -1, 0] == 130)
+
+    def test_queued_preview_wakes_once_and_samples_the_latest_protected_state(self):
+        session = VideoSession(self.root, "", None, (192, 108))
+        self.w.video = session
+        self.w.ticker.start(60_000)
+        session.preview_ready.connect(self.w.preview_ready, Qt.QueuedConnection)
+        wakes = []
+        session.preview_ready.connect(lambda: wakes.append(True))
+        try:
+            for value in range(50):
+                session._publish_preview(np.full_like(session.waiting, value))
+            session._publish_preview(session.waiting)
+            self.assertEqual(len(wakes), 1)
+            self.assertIsNone(self.w.preview.source)
+            app.processEvents()
+            self.assertIs(self.w.preview.source, session.waiting)
+            session._publish_preview(session.waiting)
+            self.assertEqual(len(wakes), 1)
+            session._publish_preview(np.full_like(session.waiting, 71), time.monotonic() - 1)
+            app.processEvents()
+            self.assertIs(self.w.preview.source, session.waiting)
+            self.assertIn("停顿", self.w.vstatus.text())
+            fresh = np.full_like(session.waiting, 83)
+            session._publish_preview(fresh)
+            app.processEvents()
+            self.assertIs(self.w.preview.source, fresh)
+            self.assertEqual(len(wakes), 3)
+            session._publish_preview(session.waiting)
+            self.w.clear_preview()
+            app.processEvents()
+            self.assertIsNone(self.w.preview.source)
+        finally:
+            self.w.clear_preview()
+            self.w.video = None
+
     def test_preview_refresh_and_toggles_preserve_one_session_and_gui_thread(self):
         self.assertFalse(self.w.ticker.isActive())
         self.w.modes.button(FACE).click()

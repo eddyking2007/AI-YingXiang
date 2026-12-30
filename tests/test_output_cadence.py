@@ -29,6 +29,24 @@ def replay(jobs, *, stop=None, latency=lambda _: 0.):
 
 
 class OutputCadenceTests(TestCase):
+    def test_slow_writer_waits_for_fresh_motion_instead_of_blocking_on_repeats(self):
+        for costs in ((100,), (73, 113, 81, 123)):
+            jobs = renders(costs, 1, 18)
+            writes = replay(jobs, latency=lambda _: .065)
+            fresh = [(t, key) for i, (t, key) in enumerate(writes) if key and key != writes[i - 1][1]]
+            self.assertEqual([key for t, key in fresh], [key for _, _, key in jobs])
+            # After the first few blocked calls every new completion can
+            # start its own write. Waiting does not delay a ready image.
+            np.testing.assert_allclose([t for t, key in fresh[3:]], [a + b for a, b, _ in jobs[3:]])
+
+    def test_rejection_wakes_slow_writer_before_its_duplicate_deadline(self):
+        jobs = renders((100,), 1, 4)
+        jobs.extend([(.41, .074, 0), (.49, .064, 14), (.56, .084, 15)])
+        writes = replay(jobs, latency=lambda _: .065)
+        card = next(t for t, key in writes if t > .4 and not key)
+        self.assertAlmostEqual(card, .484)
+        self.assertEqual({key for t, key in writes if t >= card}, {0, 15})
+
     def test_ten_fps_does_not_alternate_between_119_and_81_ms(self):
         jobs = renders((100,), 1, 24)
         writes = replay(jobs)

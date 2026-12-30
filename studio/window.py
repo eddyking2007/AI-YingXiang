@@ -225,8 +225,8 @@ class Studio(QWidget):
             bottom.addWidget(obj)
         page.addLayout(bottom)
         self.ticker = QTimer(self)
-        # Sample only the latest completed frame, without queueing GUI work
-        # for every inference. Stop waking the GUI when there is no preview.
+        # New images wake the GUI directly. Keep checking expiry even when
+        # the output thread is blocked and can no longer send notifications.
         self.ticker.setTimerType(Qt.PreciseTimer)
         self.ticker.setInterval(16)
         self.ticker.timeout.connect(self.render)
@@ -833,6 +833,7 @@ class Studio(QWidget):
             self.root, self.photo, spec, self.quality.currentData(), self.engine.currentData()
         )
         self.video.status.connect(self.show_video_status)
+        self.video.preview_ready.connect(self.preview_ready, Qt.QueuedConnection)
         self.video.photo_advice.connect(self.show_photo_advice)
         self.video.stats.connect(self.show_stats)
         self.video.output.connect(self.on_output)
@@ -893,6 +894,11 @@ class Studio(QWidget):
             details.append(f"每秒成功写入 OBS 虚拟摄像头 {obs:.1f} 帧新画面。")
         details.append("新画面不计重复帧、暂停保留的画面和遮挡卡。微信实际接收效果可能不同。")
         self.metrics.setToolTip("\n".join(details))
+
+    def preview_ready(self):
+        if self.video and self.sender() is self.video:
+            self.video.acknowledge_preview()
+            self.render()
 
     def render(self):
         if self.video and self.ticker.isActive():

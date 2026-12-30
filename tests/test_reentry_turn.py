@@ -28,6 +28,42 @@ CASES = (
 
 
 class ReentryTurnTests(TestCase):
+    def test_foreshortened_profile_facing_away_can_reenter_one_frame_sooner(self):
+        pose = [[57, 49], [71, 52], [48, 74], [59, 89], [69, 92]]
+        collapsed = [*pose[:3], [60, 89], [68, 92]]
+        inward = [*pose[:2], [80, 74], *pose[3:]]
+        for mirror in (True, False):
+            for zoom in (1, 2.5):
+                opts = dict(zoom=zoom, mirror=mirror, roll=40 if mirror else -40)
+                with self.subTest(**opts):
+                    swap._check_frame_margin(*_project(pose, bottom=19, **opts), False)
+                    for anchors, edge in ((pose, dict(bottom=17)), (pose, dict(bottom=19, side=12)),
+                                          (collapsed, dict(bottom=19)), (inward, dict(bottom=19))):
+                        with self.assertRaisesRegex(ValueError, "边缘"):
+                            swap._check_frame_margin(*_project(anchors, **edge, **opts), False)
+
+    def test_horizontal_exit_checks_vertical_clearance_independently_of_side(self):
+        folded = [[48, 51], [80, 52], [69, 69.5], [52, 94], [77, 93]]
+        sheared = [[48, 52], [80, 50], [70, 68], [51, 94], [78, 89]]
+        for mirror in (False, True):
+            opts = dict(mirror=mirror, roll=88 if mirror else -88)
+            for tracked in (False, True):
+                for pose in (folded, sheared):
+                    with self.assertRaisesRegex(ValueError, "边缘"):
+                        swap._check_frame_margin(*_project(pose, bottom=19, **opts), tracked)
+                    swap._check_frame_margin(*_project(pose, bottom=35, side=26, **opts), tracked)
+                swap._check_frame_margin(*_project(swap._ARC + [8, 0], bottom=19, **opts), tracked)
+
+    def test_rolled_upper_exit_needs_both_skew_and_a_short_lower_face(self):
+        distorted = [[45, 57], [83, 47], [64, 74], [50, 92], [78, 87]]
+        balanced = [*distorted[:2], [64, 70], *distorted[3:]]
+        for mirror in (False, True):
+            opts = dict(mirror=mirror, roll=55 if mirror else -55)
+            with self.assertRaisesRegex(ValueError, "边缘"):
+                swap._check_frame_margin(*_project(distorted, top=17, **opts), True)
+            swap._check_frame_margin(*_project(balanced, top=17, **opts), True)
+            swap._check_frame_margin(*_project(distorted, top=17, mirror=mirror), True)
+
     def test_rolled_corner_uses_the_direction_of_the_nose_shift(self):
         tilted = [[46, 52], [82, 51], [70, 72], [50, 94], [78, 90]]
         opposite = [*tilted[:2], [58, 72], *tilted[3:]]

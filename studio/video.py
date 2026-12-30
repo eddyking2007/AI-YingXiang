@@ -434,6 +434,7 @@ class FrameGuard:
 
 class VideoSession(QThread):
     status = Signal(str)
+    preview_ready = Signal()
     photo_advice = Signal(str)
     problem = Signal(str)
     output = Signal(bool, str)
@@ -464,9 +465,23 @@ class VideoSession(QThread):
         self.cancel = threading.Event()
         self.preview_released = False
         self._preview = (None, None)
+        self._preview_posted = False
         self.capture_size = None
         self._last_backend = None
         self.waiting = marked(cover(size), size)
+
+    def _publish_preview(self, frame, deadline=None):
+        previous = self._preview[0]
+        self._preview = (frame, deadline)
+        # One writer, one queued wake-up. No pixels travel in the event:
+        # a busy UI must read the latest frame, including a newer cover.
+        if frame is not previous and not self._preview_posted:
+            self._preview_posted = True
+            self.preview_ready.emit()
+
+    def acknowledge_preview(self):
+        # Clear before sampling so a subsequent publication can wake us.
+        self._preview_posted = False
 
     def preview_state(self) -> tuple[np.ndarray | None, bool]:
         """Return the local picture and whether it expired during a stall."""
@@ -497,7 +512,7 @@ class VideoSession(QThread):
 
     def _close_device(self, dev):
         if dev is not None:
-            self._preview = (self.waiting, None)
+            self._publish_preview(self.waiting)
             try:
                 dev.send(self.waiting)
             except Exception:
@@ -541,6 +556,7 @@ class VideoSession(QThread):
             totals = (0, 0.0)
             previews = writes = 0
             last_written = None
+            blocked_writes = 0
             clock = _OutputClock(then)
             last_result = last_poll = then
             last_resume = last_processed = 0.0
@@ -555,7 +571,7 @@ class VideoSession(QThread):
                 if self.sharing.is_set() and device is None:
                     try:
                         device = self._virtual(self.size)
-                        self._preview = (self.waiting, None)
+                        self._publish_preview(self.waiting)
                         slow_card_at = self._write(device, self.waiting)
                         clock.sent(self.waiting, time.monotonic(), restart=True)
                         self.output.emit(True, "OBS Virtual Camera")
@@ -583,18 +599,29 @@ class VideoSession(QThread):
                     # switch_route clears the hold deadline. Clear the displayed
                     # frame too, even when the next inference has not returned.
                     out, text = self.waiting, "正在等待新画面…"
-                    self._preview = (out, None)
+                    self._publish_preview(out)
                     # Never mix preview, muted and live rates in one sample.
                     previews = writes = samples = 0
                     elapsed = 0.0
                     then = time.monotonic()
                     last_written = None
+                    blocked_writes = 0
                 route = new_route
                 live = device is not None and not held and not calibration
                 wake_at = clock.deadline(out, live and out is not self.waiting, ready_at=last_result)
                 if guard.holding:
                     wake_at = min(wake_at, guard.valid_until)
                 before_wait = time.monotonic()
+                if (live and blocked_writes >= 2 and out is last_written
+                        and out is not self.waiting and not guard.holding):
+                    # A driver taking longer than the longest normal tick
+                    # would immediately block again on the same image. Give
+                    # the renderer up to two ticks to replace it. A result
+                    # (including a rejection) wakes get() immediately.
+                    wake_at = max(wake_at, min(before_wait + 2 * _FRAME_PERIOD,
+                                               last_poll + _HOLD_PERIOD - _FRAME_PERIOD / 2,
+                                               camera.timing.changed + _CAMERA_GAP,
+                                               last_result + _RENDER_GAP))
                 delay = max(0.0, wake_at - before_wait)
                 previously_live = out is not self.waiting
                 if calibration:
@@ -700,7 +727,7 @@ class VideoSession(QThread):
                         publish_at - timing.changed >= _CAMERA_GAP or timing.resumed > last_resume
                     )
                     if stale or publish_at >= last_poll + _HOLD_PERIOD or guard.expired(publish_at):
-                        self._preview = (self.waiting, None)
+                        self._publish_preview(self.waiting)
                         continue
                 if text:
                     # Renew on output polls, not on inference completions.
@@ -711,7 +738,7 @@ class VideoSession(QThread):
                         preview_until = guard.valid_until if guard.holding else publish_at + _HOLD_PERIOD
                         if not guard.holding and out is not self._preview[0]:
                             previews += 1
-                    self._preview = (out, preview_until)
+                    self._publish_preview(out, preview_until)
                 now = last_poll = publish_at
                 protect = previously_live and out is self.waiting
                 deadline = clock.deadline(out, live and out is not self.waiting, ready_at=last_result)
@@ -734,6 +761,10 @@ class VideoSession(QThread):
                             if not new_outage and now < retry_at:
                                 continue
                         slow_card_at = self._write(device, frame)
+                        if frame is not self.waiting and time.monotonic() - now >= 1.5 * _FRAME_PERIOD:
+                            blocked_writes = min(2, blocked_writes + 1)
+                        else:
+                            blocked_writes = 0
                         if frame is not self.waiting and not guard.holding and frame is not last_written:
                             writes += 1
                         last_written = frame

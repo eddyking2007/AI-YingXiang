@@ -261,7 +261,33 @@ def profile_eye(net, crop, anchors):
     return index, weight, threshold, live
 
 
-def recover_profile_eye(net, crop, face, anchors, eye, render):
+def _dim_opening(crop, points, index, anchor, opened):
+    """Check a low-contrast iris where absolute contrast tests are unreliable."""
+    if not .22 < opened < .48:
+        return 0.
+    line = _eye_strip(crop, points, index)
+    spread = line.std()
+    if not (48 < line.mean() < 125 and 1.5 < spread < 7):
+        return 0.
+    # The two halves of the reflected mesh must agree on an open lid.
+    axis = anchor[0] + (1 - 2 * index) * 17
+    other = points.copy()
+    other[:, 0] = (points[:, 0] - axis) * 1.10 + 63.5
+    second = _lid_gap(other, 1 - index)
+    if second is None or second <= .22 or abs(second - opened) >= .07:
+        return 0.
+    # Sample slightly below the lash line. A dark strip alone is not a
+    # pupil: there must be lighter pixels on both sides of the minimum.
+    ends = points[_ENDS[index]]
+    probe = points.copy()
+    probe[:, 1] += .10 * np.linalg.norm(ends[1] - ends[0])
+    _, dip = _iris_position(_eye_strip(crop, probe, index))
+    confidence = ease((min(opened, second) - .22) / .035) * ease((.07 - abs(second - opened)) / .02)
+    confidence *= ease((dip - 2) / 2) * ease((dip / spread - .65) / .5)
+    return float(confidence * ease((7 - spread) / 2))
+
+
+def recover_profile_eye(net, crop, face, anchors, eye, render, *, dim=None):
     """Repair a false squint using only a second, same-frame synthetic eye."""
     if eye is None:
         return face
@@ -270,7 +296,7 @@ def recover_profile_eye(net, crop, face, anchors, eye, render):
     if not (9 < span < 23 and .17 < opened <= .57):
         return face
     # A gap alone can come from foreshortening. Also require a visible iris
-    # in the current frame. No history, so a real blink stops this immediately.
+    # in the current frame. A real blink must stop this immediately.
     strength = ease((23 - span) / 7) * ease((span - 9) / 2) * ease((opened - .17) / .06)
     signal = _profile_slit(crop, points, index)
     if opened > .23 and signal < .25:
@@ -278,7 +304,12 @@ def recover_profile_eye(net, crop, face, anchors, eye, render):
         # moves slightly upwards. Recheck along the centre of an open eye.
         _, contrast = _iris_position(_eye_strip(crop, points, index))
         signal = max(signal, .35 * ease((opened - .23) / .08) * ease((contrast - 13) / 7))
-    strength *= ease((signal - .10) / .15)
+    support = ease((signal - .10) / .15)
+    shadow = _dim_opening(crop, points, index, anchors[index], opened) if signal < .25 else 0.
+    if shadow and dim is not None:
+        shadow = dim.observe(index, opened, shadow)
+    shadow = shadow if shadow > support else 0.
+    strength *= max(support, shadow)
     if strength < .03:
         return face
     anchor = anchors[index]
@@ -286,6 +317,8 @@ def recover_profile_eye(net, crop, face, anchors, eye, render):
     if first is None or not -.05 <= first[0] < .27:
         return face
     gap, original = first
+    if shadow:
+        strength *= ease((.20 - gap) / .055)
     strength *= ease((opened - gap - .045) / .085) * ease((.27 - gap) / .11)
     if strength < .03:
         return face
@@ -297,9 +330,6 @@ def recover_profile_eye(net, crop, face, anchors, eye, render):
         return face
     x, y = _grid(128, 128, 1)
     cx, cy = ends.mean(0)
-    radius = width * .58
-    window = np.exp(-((x - cx)**2 + ((y - cy - .08 * width) / .57)**2) / radius**2)
-    detail = crop.astype(np.float32) - cv2.GaussianBlur(crop, (0, 0), float(radius * .66))
     # In a steep profile, the first prediction can collapse the open eye
     # into an unusually long lash line. Expand the auxiliary input along
     # the foreshortened axis only if there is no visible generated iris.
@@ -313,7 +343,19 @@ def recover_profile_eye(net, crop, face, anchors, eye, render):
     unfold *= ease((16 - span) / 1.6)
     if unfold:
         unfold *= ease((.14 - _profile_slit(face, original, index)) / .10)
-    cue = 5.6 * window[..., None] * detail
+    if shadow:
+        # Amplifying the three channels separately creates coloured streaks.
+        # Brighten the retry in luminance only, with a tighter spatial scale.
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        local = gray - cv2.GaussianBlur(gray, (0, 0), float(width * .22))
+        patch_weight = np.exp(-((x - cx)**2 + ((y - cy - .03*width) / .56)**2) / (width * .48)**2)
+        cue = np.repeat((patch_weight * (44 + 14 * local))[..., None], 3, axis=2)
+        unfold = 0.
+    else:
+        radius = width * .58
+        window = np.exp(-((x - cx)**2 + ((y - cy - .08 * width) / .57)**2) / radius**2)
+        detail = crop.astype(np.float32) - cv2.GaussianBlur(crop, (0, 0), float(radius * .66))
+        cue = 5.6 * window[..., None] * detail
     if unfold:
         cue += np.float32(28 * unfold) * window[..., None]
     picture = cv2.add(crop, np.clip(cue, -116, 116), dtype=cv2.CV_8U)
@@ -322,7 +364,16 @@ def recover_profile_eye(net, crop, face, anchors, eye, render):
         factor = np.float32(1 - .31 * unfold)
         picture = cv2.remap(picture, (x - pivot) * factor + pivot, y, cv2.INTER_CUBIC,
                             borderMode=cv2.BORDER_REPLICATE)
+    if shadow:
+        # Give the generator more pixels across and between the eyelids.
+        px, py = np.float32(anchor)
+        picture = cv2.remap(picture, (x - px) * .87 + px, (y - py) * .90 + py,
+                            cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
     candidate = render(picture)
+    if shadow:
+        inward = np.float32((1 - 2 * index) * .09 * width)
+        candidate = cv2.remap(candidate, (x - px + inward) / .87 + px, y, cv2.INTER_CUBIC,
+                              borderMode=cv2.BORDER_REPLICATE)
     if unfold:
         # Return to the original grid and compensate for the inward shift
         # towards the nose. All corner checks run on the restored geometry.
@@ -335,7 +386,7 @@ def recover_profile_eye(net, crop, face, anchors, eye, render):
     recovered, landmarks = other
     uncertain = (not unfold and .09 < recovered < .16 and recovered - gap < .045
                  and opened > recovered + .075)
-    if unfold or uncertain:
+    if unfold or uncertain or shadow:
         # Judge gaze relative to the corners, independent of scale or position.
         iris = 468 + 5 * index
         new_ends = landmarks[_ENDS[index]]
@@ -345,6 +396,10 @@ def recover_profile_eye(net, crop, face, anchors, eye, render):
             live_axis = (points[iris] - ends.mean(0)) / width
             new_axis = (landmarks[iris] - new_ends.mean(0)) / new_width
             drift = np.linalg.norm(live_axis - new_axis)
+        if shadow:
+            if not np.isfinite(drift) or drift >= .20:
+                return face
+            strength *= ease((.20 - drift) / .04)
         if unfold:
             if not np.isfinite(drift) or drift >= .13:
                 return face
@@ -414,6 +469,18 @@ def recover_profile_eye(net, crop, face, anchors, eye, render):
     # across the bridge, leaving the other eye's centre untouched.
     bridge = (anchors[1 - index, 0] - x) * (1 - 2 * index)
     weight *= ease((bridge - 2) / (.35 * width))
+    if shadow:
+        # Preserve the first prediction's chroma. Compress strong highlights
+        # on the iris and shadows below the eyelid before returning detail.
+        gray = cv2.cvtColor(texture, cv2.COLOR_BGR2GRAY)
+        gray = 34 * np.tanh(gray / 34)
+        ix, iy = landmarks[468 + 5 * index]
+        iris = ease((.23 - np.hypot(x - ix, y - iy) / width) / .14)
+        gray -= .40 * iris * np.maximum(gray, 0)
+        lower = ease(((y - iy) / width - .08) / .14)
+        gray -= .24 * lower * np.minimum(gray, 0)
+        gray += cv2.cvtColor(low - base, cv2.COLOR_BGR2GRAY) / .8
+        return cv2.add(face, np.repeat((.8 * gray * weight)[..., None], 3, axis=2), dtype=cv2.CV_8U)
     contrast = np.float32(.78 + .12 * unfold)
     return cv2.add(face, (low + contrast * texture - base) * weight[..., None], dtype=cv2.CV_8U)
 

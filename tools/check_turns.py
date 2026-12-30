@@ -710,7 +710,13 @@ def _motion_sample(image, matrix, center):
     return cv2.getRectSubPix(aligned, (108, 136), center)
 
 
-def motion_cycle(engine, frame, *, positions=None, exposure_seed=None):
+def _motion_steps(wide, exposure_seed):
+    if wide and exposure_seed is not None:
+        raise ValueError("大幅运动和曝光变化需分开测试")
+    return 41 if wide else 17 if exposure_seed is not None else 29
+
+
+def motion_cycle(engine, frame, *, positions=None, exposure_seed=None, wide=False):
     """Exercise detector grid crossings with known translation, roll and zoom."""
     engine.reset_tracking()
     frame = fit(frame, (1280, 720))
@@ -722,8 +728,12 @@ def motion_cycle(engine, frame, *, positions=None, exposure_seed=None):
     previous = None
     missed, changes = [], []
     rng = np.random.default_rng(exposure_seed) if exposure_seed is not None else None
-    for k in range(17 if rng is not None else 29):
-        if rng is None:
+    for k in range(_motion_steps(wide, exposure_seed)):
+        if wide:
+            t = k * np.pi / 20
+            matrix = cv2.getRotationMatrix2D(center, 17 * np.sin(1.5 * t), 1 + .09 * np.sin(2 * t))
+            matrix[:, 2] += (150 * np.sin(t), 60 * np.sin(2 * t))
+        elif rng is None:
             t = k * np.pi / 14
             matrix = cv2.getRotationMatrix2D(center, 9 * np.sin(t), 1 + .04 * np.sin(2 * t))
             matrix[:, 2] += (105 * np.sin(t), 31 * np.sin(2 * t))
@@ -866,14 +876,17 @@ def main(argv=None):
                          help="move out and back from all four sides using 35 frames at 12 fps")
     metrics.add_argument("--motion-cycle", action="store_true",
                          help="move one frame through 29 known positions to check detector stability")
+    metrics.add_argument("--motion-wide", action="store_true",
+                         help="用单帧测试 41 个大幅运动位置，平移、倾斜和缩放同步变化")
     metrics.add_argument("--motion-exposure", action="store_true",
                          help="move one frame through 17 positions with exposure changes and seeded noise")
     args = parser.parse_args(argv)
-    if args.cast and (args.motion_cycle or args.motion_exposure or args.sweep_edges):
+    motion = args.motion_cycle or args.motion_exposure or args.motion_wide
+    if args.cast and (motion or args.sweep_edges):
         parser.error("--cast 只适用于视频回放")
-    if args.exposure_seed is not None and (args.exposure_seed < 0 or args.motion_cycle or args.sweep_edges):
+    if args.exposure_seed is not None and (args.exposure_seed < 0 or args.motion_cycle or args.motion_wide or args.sweep_edges):
         parser.error("--exposure-seed 需要非负整数，只适用于视频回放或 --motion-exposure")
-    if (args.motion_cycle or args.motion_exposure) and (args.count is not None or args.fps != 12):
+    if motion and (args.count is not None or args.fps != 12):
         parser.error("受控运动使用一帧原片，不需要 --count 或 --fps")
     if args.sweep_edges and (args.count not in (None, 35) or args.fps != 12):
         parser.error("四边离场测试固定使用 35 帧，每秒 12 帧")
@@ -901,7 +914,7 @@ def main(argv=None):
     elif engine._profile is None:
         parser.error("未加载侧脸复核模型，请先运行 python -m studio.profile_model")
     engine.set_source(read_image(args.source) if args.source else _portrait(1))
-    if args.motion_cycle or args.motion_exposure:
+    if motion:
         video = cv2.VideoCapture(str(args.clip))
         try:
             if not video.isOpened() or (args.start and not video.set(cv2.CAP_PROP_POS_FRAMES, args.start)):
@@ -915,10 +928,10 @@ def main(argv=None):
         seed = args.exposure_seed
         if seed is None and args.motion_exposure:
             seed = 19431 + args.start + int(args.mirror)
-        steps = 17 if args.motion_exposure else 29
+        steps = _motion_steps(args.motion_wide, seed)
         try:
             missed, changes = motion_cycle(engine, cv2.flip(frame, 1) if args.mirror else frame,
-                                            positions=positions, exposure_seed=seed)
+                                            positions=positions, exposure_seed=seed, wide=args.motion_wide)
         except (ValueError, RuntimeError) as error:
             parser.error(f"原片第 {args.start} 帧，{error}")
         print(f"受控运动生成 {steps-len(missed)}/{steps}，失败位置及原因", missed)

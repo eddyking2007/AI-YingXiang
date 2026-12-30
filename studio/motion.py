@@ -174,6 +174,75 @@ def _aligned_exposure(old, new, change, *, profile=False):
     return guess, result, weight * weight * (3 - 2 * weight)
 
 
+_Y, _X = np.mgrid[-34:34, -32:32].astype(np.float32)
+
+
+def _refine_similarity(old, new, flow):
+    """Try a single subpixel step. Measure support again at the new pose."""
+    # A few corner tracks near the visible eye may dominate a strong profile.
+    # Linearise around the LK solution, using both images symmetrically.
+    def aligned(m):
+        roi = m.copy()
+        roi[:, 2] += m[:, :2] @ (32, 38)
+        return cv2.warpAffine(new, roi, (64, 68), flags=cv2.WARP_INVERSE_MAP | cv2.INTER_LINEAR)
+
+    b = aligned(flow)
+    # Coordinates are relative to (64, 72). The four columns are
+    # translation in x and y, uniform scale and in-plane rotation.
+    a = old[38:106, 32:96]
+    mean = cv2.add(a, b, dtype=cv2.CV_32F)
+    gx = cv2.Sobel(mean, cv2.CV_32F, 1, 0, scale=1 / 16)
+    gy = cv2.Sobel(mean, cv2.CV_32F, 0, 1, scale=1 / 16)
+    residual = cv2.subtract(a, b, dtype=cv2.CV_32F)
+    cols = np.stack((gx, gy, _X * gx + _Y * gy, _X * gy - _Y * gx)).reshape(4, -1)
+    ok, step = cv2.solve(cols @ cols.T, cols @ residual.ravel(), flags=cv2.DECOMP_CHOLESKY)
+    if not ok:
+        return flow, 0.
+    x, y, scale, skew = step.ravel()
+    linear = np.array([[scale, -skew], [skew, scale]])
+    if not np.hypot(x, y) + 44 * np.hypot(scale, skew) <= .65:
+        return flow, 0.
+    delta = np.column_stack((linear, (x, y) - linear @ (64, 72)))
+    trial = flow + flow[:, :2] @ delta
+    moved = aligned(trial)
+    # Do not trade a local blink or a lip change for lower global error.
+    err = cv2.absdiff(a, moved)
+    if cv2.mean(err)[0] > cv2.mean(cv2.absdiff(a, b))[0] + .01 or cv2.minMaxLoc(cv2.blur(err, (7, 7)))[1] > 6:
+        return flow, 0.
+
+    def worst_region(error):
+        return max(cv2.mean(region)[0] for region in (
+            error[2:26, :32], error[2:26, 32:], error[26:45, 13:51], error[45:65, 11:53]))
+
+    worst = worst_region(err)
+    if .87 < worst < 1.35:
+        # Allow a little sensor noise only if it disappears after smoothing.
+        # Never blur tracking inputs or give this concession to large changes.
+        smooth = cv2.absdiff(cv2.GaussianBlur(a, (5, 5), 1.), cv2.GaussianBlur(moved, (5, 5), 1.))
+        worst = max(worst - .24, worst_region(smooth))
+    return trial, np.clip((1.25 - worst) / .38, 0., 1.)
+
+
+class DimEye:
+    """Keep a scalar contrast estimate for one verified open eye, never a patch."""
+
+    def __init__(self, previous):
+        self.prior = previous.dim_eye if previous is not None and previous.rigid > .75 else None
+        self.sample = None
+
+    def observe(self, index, opening, confidence):
+        # Only called after the current iris and both lid estimates agree.
+        # A blink, a turn or even a single unsupported frame breaks the chain.
+        if confidence <= 0:
+            return 0.
+        if self.prior is not None:
+            side, gap, value = self.prior
+            if side == index and abs(opening - gap) < .045:
+                confidence = .93 * value + .07 * confidence
+        self.sample = index, opening, confidence
+        return confidence
+
+
 @dataclass
 class Registration:
     """Keep only the preceding successful 128px grey crop and geometry."""
@@ -186,6 +255,7 @@ class Registration:
     lid_gaps: list[float] = field(default_factory=list)
     rendered: np.ndarray | None = None
     rigid: float = 0.
+    dim_eye: tuple[int, float, float] | None = None
     turn_lead: float = 0.
     smile: tuple[float, float, float] | None = None
     stubble_edges: np.ndarray | None = None
@@ -228,7 +298,7 @@ class Registration:
         # In a deep profile the detector can switch the hidden eye between
         # two guesses as it crosses a grid cell. Only that eye may disagree.
         # The other four points and the pixels still have to confirm motion.
-        check_eye = False
+        check_eye = edge = False
         if 3.85 < change < 5.5:
             shift = anchors[2, 0] - anchors[:2, 0].mean()
             side = 1 if shift > 0 else -1
@@ -237,7 +307,10 @@ class Registration:
             visible = [0 if side > 0 else 1, 2, 3, 4]
             check_eye = (span < 19 and min(abs(shift), side * old_shift) > 10
                          and np.max(np.linalg.norm(anchors[visible] - self.anchors[visible], axis=1)) < 2.75)
-        if change >= 4 and not check_eye:
+            # The last correction can account for a large disagreement.
+            # Defer rejection only for two views of the same narrow profile.
+            edge = change >= 4 and span < 19 and min(abs(shift), side * old_shift) > 10
+        if change >= 4 and not check_eye and not edge:
             return None
         gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
         try:
@@ -252,10 +325,24 @@ class Registration:
         if result is None:
             return None
         flow, scatter, lip_error = result
+        tight = 0.
+        if scatter < .58 and lip_error < 1.5:
+            try:
+                polished, tight = _refine_similarity(self.gray, gray, flow)
+            except cv2.error:
+                return None
+            if tight > 0.:
+                flow = polished
         # Fit the correction in face coordinates, never smooth absolute
         # screen positions. A fast translation therefore has no EMA lag.
         shift = self.anchors @ flow[:, :2].T + flow[:, 2] - self.anchors
         excursion = np.max(np.linalg.norm(shift, axis=1))
+        if edge and tight > .9 and excursion < 3.5 and lip_error < 1.14:
+            # The measured motion must explain all five points together.
+            # Neither this nor the far-eye check bypasses live pose checks.
+            residual = np.max(np.linalg.norm(anchors - self.anchors - shift, axis=1))
+            if residual < 3.:
+                change = residual
         if check_eye and excursion < 2 and scatter < .35:
             # Require agreement in both eye regions, nose and lips even
             # when we distrust one coordinate. Ease back to fresh points
@@ -288,8 +375,11 @@ class Registration:
         # A new detector grid cell can shift the fit despite nearly exact
         # optical correspondence. Keep some current-frame correction to
         # bound drift, even on a long, perfectly rigid pan.
-        self.rigid = max(support, _rigid_support(self.gray, gray, flow, scatter, lip_error, change))
-        gain += self.rigid * max(0., .94 - gain)
+        self.rigid = max(tight, support, _rigid_support(self.gray, gray, flow, scatter, lip_error, change))
+        # Pull large corrections back gradually. Otherwise small biases can
+        # accumulate until a reset produces a much larger single-frame jump.
+        target = .94 + tight * (0.035 - 0.06 * max(0., excursion - 1.5))
+        gain += self.rigid * max(0., target - gain)
         transform = np.eye(2, 3) * (1 - gain) + gain * flow
         inverse = cv2.invertAffineTransform(transform)
         refined = inverse[:, :2] @ matrix

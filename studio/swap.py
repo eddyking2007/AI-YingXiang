@@ -26,7 +26,7 @@ import onnxruntime as ort
 
 from . import expression, mesh_model, stubble
 from .glints import remove_glints
-from .motion import Registration, match_exposure, side_view
+from .motion import DimEye, Registration, match_exposure, side_view
 from .occlusion import ObscuredFace, draw_foreground, foreground
 from .profile import ProfileCheck, _RESIZE_STRIPS, _reduce
 from .profile_render import (
@@ -393,7 +393,9 @@ def _rolled_clipping(aligned, matrix, gaps, lip_gap, height, eye_top):
     scale = np.hypot(dx, dy)
     # A cropped eye can flip the fit upside down. Require a second
     # inconsistency: the nose has moved into the upper third.
-    compressed = 2 * (nose[1] - eyes[1]) < (lip_l[1] + lip_r[1]) / 2 - nose[1]
+    depth = nose[1] - eyes[1]
+    lower = (lip_l[1] + lip_r[1]) / 2 - nose[1]
+    compressed = 2 * depth < lower
     if dx < 0 and gaps[:2].min() < 30 and compressed:
         return True
     if 2 * abs(dy) < scale:
@@ -402,9 +404,16 @@ def _rolled_clipping(aligned, matrix, gaps, lip_gap, height, eye_top):
     # pairs in the direction of the camera's lower edge. At the top,
     # a pushed-in eye can make both pairs tilt back towards the forehead.
     down = np.sign(dy)
-    shear = down * (right[1] - left[1] + lip_r[1] - lip_l[1])
+    eye_tilt = down * (right[1] - left[1])
+    lip_tilt = down * (lip_r[1] - lip_l[1])
+    shear = eye_tilt + lip_tilt
     top = eye_top * scale
     if top < 42 and shear < -3 and (compressed or top < 10):
+        return True
+    # The same displaced eye can stretch the upper face instead. The
+    # mouth must tilt back too, otherwise this can be ordinary pitch.
+    if (top < 42 and abs(dy) > abs(dx) and lip_tilt < -3
+            and shear < -.25 * height and lower < .8 * depth):
         return True
     # At over 60 degrees, either eye or lip can be the bottom landmark.
     if right[0] - left[0] < 20 or 2 * abs(dx) >= scale:
@@ -416,6 +425,21 @@ def _rolled_clipping(aligned, matrix, gaps, lip_gap, height, eye_top):
     # already inside the return margin. Include corners at a side edge.
     gap = gaps[3:].min()
     bias = down * (nose[0] - eyes[0])
+    if top < 14 and bias > 5 and eye_tilt < -3:
+        return True
+    # When the head lies almost horizontal, the lower eye and lip can
+    # disappear together. A fit to the remaining side overestimates
+    # clearance for several consecutive frames. Check the skew and the
+    # relative lengths of the upper and lower face in this pose only.
+    if 4 * abs(dx) < scale and lip_gap < height:
+        # Proximity to a side alone says nothing about bottom clipping.
+        if gaps[:, 1].min() < 30 and shear < -.15 * height:
+            return True
+        if bias > 3 and lower > 1.3 * depth:
+            if lip_gap < .4 * height and lower > 1.4 * depth and eye_tilt > 1:
+                return True
+            if lip_gap < lower and height > 1.25 * (right[0] - left[0]) and lip_tilt < 0:
+                return True
     return (lip_gap < height and gap < 18 and bias > .15 * (lip_r[0] - lip_l[0])
             and (bias > 9 or shear < 0 or gap < 10))
 
@@ -463,8 +487,15 @@ def _clipped_features(points, matrix, gaps, lip_gap):
         # A rolled profile can have a narrow eye pair despite a large
         # vertical separation in the original frame.
         dx, dy = points[1] - points[0]
-        if span >= 20 or (profile and abs(dy) > abs(dx)):
+        if span >= 20:
             return True
+        if profile and abs(dy) > abs(dx):
+            # A profile turning away from the bottom edge also shortens
+            # this segment. Allow it back at the normal profile margin
+            # only if both lip corners and the other landmarks are clear.
+            away = np.sign(matrix[0, 1]) * (eyes[0] - nose[0]) > span
+            if not (away and lip_gap >= 18 and gaps.min() >= 13 and mouth_span >= .70 * span):
+                return True
     if span >= 29 and mouth_span < .72 * span:
         # A lateral nose contradicts the apparent front view. The
         # distorted landmarks can overstate clearance by half a face.
@@ -1570,6 +1601,7 @@ class SwapEngine:
             if obstruction is None and previous is not None:
                 anchors = previous.render_anchors(anchors)
             live = generated = residual = smile = stubble_edges = None
+            dim = DimEye(previous)
             model_input = crop
             beard = 0.
             if (getattr(self, "_mesh", None) is not None and obstruction is None
@@ -1638,11 +1670,12 @@ class SwapEngine:
                     try:
                         face = expression.recover_profile_eye(
                             self._mesh, crop, face, anchors, measured,
-                            lambda image: self._predict_face(image, reference, crop, balance, zoom),
+                            lambda image: self._predict_face(image, reference, crop, balance, zoom), dim=dim,
                         )
                     except Exception:
                         # A failed retry must preserve the validated first
                         # prediction and the original blink measurement.
+                        dim.sample = None
                         _LOG.warning("侧脸眼部复核失败，保留初次合成画面", exc_info=True)
             face, mask = _match_light(face, crop, anchors if obstruction is None else None)
             face, geometry = _balance_lower_face(face, anchors, live, split=True)
@@ -1722,6 +1755,7 @@ class SwapEngine:
                 self._registration.gain = gain
                 self._registration.turn_lead = direction - gain
                 self._registration.lid_gaps = lid_gaps
+                self._registration.dim_eye = dim.sample
         except ValueError as error:
             self.tracking_miss = isinstance(error, DetectionMiss)
             self.status = _visibility_message(error, frame_bgr)

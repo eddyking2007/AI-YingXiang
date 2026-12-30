@@ -73,7 +73,7 @@ class ReturnTests(TestCase):
         camera.release.assert_called_once()
 
     def test_cast_rejects_non_replay_modes(self):
-        for mode in ("--motion-cycle", "--motion-exposure", "--sweep-edges"):
+        for mode in ("--motion-cycle", "--motion-wide", "--motion-exposure", "--sweep-edges"):
             with self.assertRaises(SystemExit), redirect_stderr(StringIO()) as error:
                 turns.main([__file__, "--cast", "alternate", mode])
             self.assertIn("--cast 只适用", error.getvalue())
@@ -97,7 +97,7 @@ class ReturnTests(TestCase):
         self.assertEqual(engine.process.call_count, 9)
 
     def test_exposure_seed_rejects_unknown_combinations(self):
-        for flags in (["-1"], ["0", "--motion-cycle"], ["2", "--sweep-edges"]):
+        for flags in (["-1"], ["0", "--motion-cycle"], ["0", "--motion-wide"], ["2", "--sweep-edges"]):
             with self.assertRaises(SystemExit), redirect_stderr(StringIO()) as error:
                 turns.main([__file__, "--exposure-seed", *flags])
             self.assertIn("--exposure-seed 需要", error.getvalue())
@@ -148,6 +148,28 @@ class ReturnTests(TestCase):
         self.assertEqual(positions, [*range(1, 5), *range(7, 29)])
         self.assertEqual(engine.process.call_count, 29)
         engine.reset_tracking.assert_called_once()
+
+    def test_wide_motion_reverses_direction_and_skips_missing_neighbors(self):
+        image = np.full((720, 1280, 3), 85, np.uint8)
+        image[355:366, 635:646] = 255
+        engine = Mock(status="临界侧脸")
+        engine._live_alignment.return_value = (np.float32([[640, 360]] * 5), None, None)
+        centers = []
+
+        def process(frame):
+            y, x = np.nonzero(frame[:, :, 0] > 190)
+            centers.append(x.mean())
+            return None if len(centers) == 21 else np.full_like(frame, 62)
+
+        engine.process.side_effect = process
+        positions = []
+        missed, changes = turns.motion_cycle(engine, image, positions=positions, wide=True)
+        self.assertEqual(missed, [(20, "临界侧脸")])
+        np.testing.assert_allclose([centers[10], centers[30]], [790, 490], atol=.2)
+        self.assertEqual(changes, [0.] * 38)
+        self.assertEqual(positions, [*range(1, 20), *range(22, 41)])
+        with self.assertRaises(ValueError):
+            turns.motion_cycle(engine, image, wide=True, exposure_seed=1)
 
     def test_motion_peak_after_gap_refers_to_actual_steps(self):
         image = np.full((128, 192, 3), 114, np.uint8)

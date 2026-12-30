@@ -127,6 +127,69 @@ class MotionTests(TestCase):
             self.assertIsNone(_aligned_exposure(old, current, 2.))
             self.assertEqual(fit.call_count, 2)
 
+    def test_subpixel_step_reduces_roll_and_zoom_error_without_following_a_blink(self):
+        from studio.motion import _refine_similarity
+
+        raw = np.random.default_rng(1400).integers(0, 256, (128, 128), np.uint8)
+        gray = cv2.GaussianBlur(raw, (13, 13), 2.4)
+        true = cv2.getRotationMatrix2D((64, 72), 2.3, 1.03)
+        true[:, 2] += [1.1, -.6]
+        current = cv2.warpAffine(gray, true, (128, 128))
+        guess = cv2.getRotationMatrix2D((64, 72), 2.1, 1.026)
+        guess[:, 2] += [.9, -.5]
+        result, confidence = _refine_similarity(gray, current, guess)
+        self.assertGreater(confidence, .9)
+        delta = result - true
+        error = self.points @ delta[:, :2].T + delta[:, 2]
+        self.assertLess(np.max(np.linalg.norm(error, axis=1)), .06)
+        current[48:57, 50:62] -= 17
+        self.assertEqual(_refine_similarity(gray, current, guess)[1], 0)
+
+    def test_subpixel_fit_rejects_singular_or_excessive_steps(self):
+        from studio.motion import _refine_similarity
+
+        flat = np.full((128, 128), 100, np.uint8)
+        self.assertEqual(_refine_similarity(flat, flat, self.unit)[1], 0)
+        with patch("studio.motion.cv2.solve", return_value=(True, np.float32([.1, 0, .02, 0]))):
+            self.assertEqual(_refine_similarity(self.history.gray, self.history.gray, self.unit)[1], 0)
+
+    def test_narrow_profile_needs_observed_motion_to_explain_all_five_points(self):
+        raw = np.random.default_rng(1400).integers(0, 256, (128, 128), np.uint8)
+        old = cv2.cvtColor(cv2.GaussianBlur(raw, (13, 13), 2.4), cv2.COLOR_GRAY2BGR)
+        points = np.float32([[54, 51], [67, 51], [76, 72], [56, 92], [66, 92]])
+        for shift, drift, acceptable in [(2.3, 2., True), (0., 4.3, False), (2.3, 3.1, False)]:
+            history = Registration.remember(old, points, self.unit, self.shape)
+            move = self.unit.copy()
+            move[0, 2] = shift
+            now = cv2.warpAffine(old, move, (128, 128))
+            observed = points + [shift, 0.]
+            observed[2, 0] += drift
+            result = history.refine(now, observed, self.unit, self.shape, now=history.stamp + .08)
+            if acceptable:
+                self.assertIsNotNone(result)
+                self.assertAlmostEqual(result[0, 2], -shift, delta=.25)
+            else:
+                self.assertIsNone(result)
+                self.assertEqual(history.rigid, 0.)
+
+    def test_dim_eye_retains_only_valid_same_side_confidence(self):
+        from studio.motion import DimEye
+
+        self.history.rigid = 1.
+        self.history.dim_eye = (0, .28, .9)
+        steady = DimEye(self.history)
+        self.assertAlmostEqual(steady.observe(0, .27, .1), .844)
+        self.assertEqual(steady.sample[:2], (0, .27))
+        # A pause in evidence must not keep a retry alive.
+        for stopped in (DimEye(None), DimEye(self.history)):
+            self.assertEqual(stopped.observe(0, .27, 0.), 0.)
+            self.assertIsNone(stopped.sample)
+        self.assertIsNone(DimEye(self.history).sample)
+        self.assertEqual(DimEye(self.history).observe(1, .27, .1), .1)
+        self.assertEqual(DimEye(self.history).observe(0, .37, .1), .1)
+        self.history.rigid = .5
+        self.assertEqual(DimEye(self.history).observe(0, .27, .1), .1)
+
     def test_previous_render_anchor_is_only_used_with_fresh_support(self):
         self.history.rendered = self.points + [1, 0]
         self.history.refine(self.crop, self.points, self.unit, self.shape)
