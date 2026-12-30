@@ -127,7 +127,21 @@ class _OutputClock:
         self.tick = self.last = now
         self.previous = None
         self.repeated = False
+        self._forget_cadence()
+
+    def _forget_cadence(self):
         self.last_ready = self.interval = None
+        self.recent = ()
+
+    def _next_interval(self):
+        # Some engines alternate fast and slow renders. Require three
+        # consistent pairs before predicting from the same phase instead
+        # of the overall average. One irregular pair cancels the hint.
+        gaps = self.recent
+        if (len(gaps) == 6 and abs(gaps[-1] - gaps[-2]) >= .35 * _FRAME_PERIOD
+                and all(abs(a - b) <= .125 * _FRAME_PERIOD for a, b in zip(gaps, gaps[2:]))):
+            return (gaps[-4] + gaps[-2]) / 2
+        return self.interval
 
     def deadline(self, frame, live, *, ready_at=None):
         if self.previous is None:
@@ -141,17 +155,19 @@ class _OutputClock:
                 # Keep the 40 ms spacing if a new frame is ready by the
                 # half-tick. Later arrivals go back to the regular phase.
                 target = min(target, self.last + _FRAME_PERIOD)
-        elif (live and self.repeated and self.interval is not None
+        elif (live and self.repeated and ready_at is not None
               and ready_at == self.last_ready):
             # A second duplicate just before a slow render completes would
             # block it for up to 20 ms. Give that slot to the new result if
             # it arrives. The renderer condition wakes us on any completion,
             # including a rejection, and the nominal tick never moves.
-            expected = self.last_ready + self.interval
-            # A slightly overdue render can still use this slot. For one
-            # due later, leave 4 ms of slack before the 20 ms cutoff.
-            if -.5 * _FRAME_PERIOD <= expected - self.tick <= .4 * _FRAME_PERIOD:
-                target += _FRAME_PERIOD / 2
+            interval = self._next_interval()
+            if interval is not None:
+                expected = self.last_ready + interval
+                # A slightly overdue render can still use this slot. For one
+                # due later, leave 4 ms of slack before the 20 ms cutoff.
+                if -.5 * _FRAME_PERIOD <= expected - self.tick <= .4 * _FRAME_PERIOD:
+                    target += _FRAME_PERIOD / 2
         # A delayed write may finish just before the next scheduled tick.
         # Space catch-up writes too. Protection bypasses this deadline.
         return max(target, self.last + _FRAME_PERIOD / 2)
@@ -159,14 +175,18 @@ class _OutputClock:
     def sent(self, frame, now, *, restart=False, ready_at=None):
         if restart or now - self.tick >= _FRAME_PERIOD:
             self.tick = now
-            self.last_ready = self.interval = None
-        # Learn from distinct live completions two to four ticks apart.
+            self._forget_cadence()
+        # Learn only from distinct live completions.
         # Protection, holds and pauses clear the hint.
         if ready_at is None:
-            self.last_ready = self.interval = None
+            self._forget_cadence()
         elif frame is not self.previous:
             if self.last_ready is not None:
                 gap = ready_at - self.last_ready
+                if 1.5 * _FRAME_PERIOD <= gap <= 4 * _FRAME_PERIOD:
+                    self.recent = (*self.recent[-5:], gap)
+                else:
+                    self.recent = ()
                 # Allow half a tick of jitter around an established 80 ms
                 # cadence. A 77 ms render following a 93 ms one should not
                 # erase the prediction for the next slow frame.

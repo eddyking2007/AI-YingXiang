@@ -304,15 +304,51 @@ def _align(frame: np.ndarray, points: np.ndarray, size: int):
     return _sample(frame, matrix, size), matrix
 
 
+def _clipped_features(points, matrix, gaps, lip_gap):
+    """Check for landmarks pulled inwards by cropping, in aligned pixels."""
+    aligned = points @ matrix[:, :2].T + matrix[:, 2]
+    eyes = aligned[:2].mean(axis=0)
+    nose = aligned[2]
+    lips = aligned[3:].mean(axis=0)
+    # Normally the eyes and mouth are about 41 px apart. When the mouth
+    # moves up as the chin exits, don't spend the 3 px tracking allowance.
+    # At a corner, the nearest lip can be against the side of the frame.
+    height = np.linalg.norm(lips - eyes)
+    if lip_gap < 13 and gaps[3:].min() < 10 and height < 38:
+        return True
+    span = aligned[1, 0] - aligned[0, 0]
+    profile = 9 < span < 29 and abs(nose[0] - eyes[0]) > 9
+    # The nose normally sits about 20 px below the eyes. As a profile
+    # leaves the bottom edge, the lip may be predicted near the nose and
+    # the remaining face magnified, hiding the loss of mouth clearance.
+    depth = nose[1] - eyes[1]
+    if profile and lip_gap < np.clip(11 + 1.6 * (depth - 20), 11, 18):
+        return True
+    # A severely cropped profile can even look frontal to the detector.
+    # Look for a compressed jaw or a mouth disproportionately narrow for
+    # the reported eye span. Only the bottom edge needs this extra check.
+    jaw = span >= 20 and depth > 25 and lips[1] - nose[1] < 17
+    narrow = span >= 29 and depth > 22 and aligned[4, 0] - aligned[3, 0] < .72 * span
+    if lip_gap < 21 and (jaw or narrow):
+        return True
+    # Clipping one eye can widen the apparent eye pair as it moves toward
+    # the nose. A narrow but consistent pair retains the normal margin.
+    return (profile and depth < 20
+            and ((span > 20 and gaps[:2].min() < 11) or (height < 38 and gaps[:2].min() < 12)))
+
+
 def _check_frame_margin(shape, points, matrix, tracked):
     # With the eyes or lips partly cropped the detector can move its estimate
     # just inside the frame. Measure clearance in the aligned 128 px space.
     # Require a little more room on return so small movements at the boundary
     # don't alternate between a cut-off face and a covered frame.
     h, w = shape[:2]
-    distance = np.minimum(points, (w - 1, h - 1) - points).min()
-    clearance = distance * np.hypot(matrix[0, 0], matrix[0, 1])
-    if not np.isfinite(clearance) or clearance < (7 if tracked else 10):
+    distances = np.minimum(points, (w - 1, h - 1) - points)
+    scale = np.hypot(matrix[0, 0], matrix[0, 1])
+    clearance = distances.min() * scale
+    if (not np.isfinite(clearance) or clearance < (7 if tracked else 10)
+            or (clearance < 21 and _clipped_features(
+                points, matrix, distances * scale, (h - 1 - points[3:, 1].max()) * scale))):
         raise ValueError("面部靠近画面边缘，请移到镜头中央")
 
 
@@ -1167,6 +1203,16 @@ class SwapEngine:
         eye = (primary[1] - primary[0]) @ across
         lip = (primary[4] - primary[3]) @ across
         nose = (primary[2] - primary[:2].mean(0)) @ across
+        # A 40–48 px eye-to-mouth span is only 10–12 samples in the
+        # 320 px inset at 720p. A one-pixel pan can lose the near eye.
+        # Use the full-field photo detector with at least 16 samples
+        # instead, but only for a complete, plausible single profile.
+        if (40 <= height and np.rint(height) <= 48 and 512 * height >= 16 * max(frame.shape[:2])
+                and np.linalg.norm(primary[1] - primary[0]) >= 10):
+            from .profile import _profile
+            clearance = np.minimum(primary, np.array(frame.shape[1::-1]) - 1 - primary).min()
+            if clearance >= .30 * height and _profile(primary) is not None:
+                return self._small_profile_alignment(frame, primary, height)
         if not (height >= 48 and 0.05 * height ** 2 < eye < 0.60 * height ** 2
                 and lip > 0.02 * height ** 2 and abs(nose) > 0.18 * height ** 2):
             raise DetectionMiss("面部角度过大或被遮挡，请正对镜头")
@@ -1210,6 +1256,22 @@ class SwapEngine:
                 continue
             return fused, crop, matrix
 
+    def _small_profile_alignment(self, frame, primary, height):
+        from .profile import agree
+
+        # Keep the entire field for both checks. Do not retry a miss,
+        # disagreement or multi-person detection on another grid.
+        secondary = self._locate(frame, 512)
+        if np.max(np.linalg.norm(secondary - primary, axis=1)) > .12 * height:
+            raise DetectionMiss("侧脸位置不稳定，请稍微转向镜头")
+        fused = self._profile.confirm(frame, secondary, workers=getattr(self, "_workers", None))
+        if (fused is None or np.linalg.norm(fused[1] - fused[0]) < 10
+                or np.max(np.linalg.norm(fused - primary, axis=1)) > .16 * height
+                or agree(primary, fused) is None):
+            raise DetectionMiss("侧脸位置不稳定，请稍微转向镜头")
+        crop, matrix = _align(frame, fused, 128)
+        return fused, crop, matrix
+
     def _measure_expression(self, crop):
         # Overlap generated-face measurement with restoration of this frame.
         if getattr(self, "_workers", None) is not None:
@@ -1220,6 +1282,22 @@ class SwapEngine:
         except Exception as exc:
             done.set_exception(exc)
         return done
+
+    def _predict_face(self, model_input, reference, crop):
+        data = cv2.dnn.blobFromImage(model_input, 1 / 255, swapRB=True)
+        inputs = {
+            self._image.name: data.astype(_input_type(self._image), copy=False),
+            self._identity.name: reference,
+        }
+        output = self._swapper.run(None, inputs)[0]
+        if output.shape != (1, 3, 128, 128) or not np.isfinite(output).all():
+            raise ValueError("换脸模型输出异常")
+        rgb = np.clip(output[0].transpose(1, 2, 0) * 255, 0, 255).astype(np.uint8)
+        face = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        if (cv2.norm(face, crop, cv2.NORM_INF) <= 1 or
+                (model_input is not crop and cv2.norm(face, model_input, cv2.NORM_INF) <= 1)):
+            raise ValueError("人脸未成功替换，已暂停输出")
+        return face
 
     def process(self, frame_bgr: np.ndarray) -> np.ndarray | None:
         """Always detect the current frame. A missed detection clears all history."""
@@ -1262,7 +1340,6 @@ class SwapEngine:
                 except Exception:
                     _LOG.warning("表情测量已停用，继续使用基础融合", exc_info=True)
                     self._mesh = live = None
-            data = cv2.dnn.blobFromImage(model_input, 1 / 255, swapRB=True)
             last_gain = previous.gain if previous is not None else None
             if last_gain is None and getattr(self, "_turn_views", None):
                 side = 1 if anchors[2, 0] > anchors[:2, 0].mean() else -1
@@ -1283,10 +1360,6 @@ class SwapEngine:
                 # Reinforce the photo when neutralizing a strong beard.
                 # Leave the tracking ramp and the side selection unchanged.
                 reference = reference * (1 + .18 * beard)
-            inputs = {
-                self._image.name: data.astype(_input_type(self._image), copy=False),
-                self._identity.name: reference,
-            }
             workers = getattr(self, "_workers", None)
             eye = None
             if workers is not None and obstruction is None and getattr(self, "_mesh", None) is not None:
@@ -1295,19 +1368,34 @@ class SwapEngine:
                 # measuring the generated face during restoration.
                 eye = workers.submit(expression.profile_eye, self._mesh, crop, anchors)
             try:
-                output = self._swapper.run(None, inputs)[0]
+                face = self._predict_face(model_input, reference, crop)
             finally:
                 # Even a failed swap cannot leave a mesh call running into
                 # the next frame. Optional errors stay with profile_blink.
                 if eye is not None and not eye.done():
                     wait([eye])
-            if output.shape != (1, 3, 128, 128) or not np.isfinite(output).all():
-                raise ValueError("换脸模型输出异常")
-            rgb = np.clip(output[0].transpose(1, 2, 0) * 255, 0, 255).astype(np.uint8)
-            face = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-            if (cv2.norm(face, crop, cv2.NORM_INF) <= 1 or
-                    (model_input is not crop and cv2.norm(face, model_input, cv2.NORM_INF) <= 1)):
-                raise ValueError("人脸未成功替换，已暂停输出")
+            if obstruction is None and getattr(self, "_mesh", None) is not None:
+                try:
+                    if eye is None:
+                        eye = Future()
+                        eye.set_result(expression.profile_eye(self._mesh, crop, anchors))
+                    measured = eye.result()
+                except Exception:
+                    # Never pass a failed Future on to profile_blink.
+                    _LOG.warning("本帧眼部测量失败，跳过侧脸校正", exc_info=True)
+                    eye = Future()
+                    measured = None
+                    eye.set_result(None)
+                if measured is not None:
+                    try:
+                        face = expression.recover_profile_eye(
+                            self._mesh, crop, face, anchors, measured,
+                            lambda image: self._predict_face(image, reference, crop),
+                        )
+                    except Exception:
+                        # A failed retry must preserve the validated first
+                        # prediction and the original blink measurement.
+                        _LOG.warning("侧脸眼部复核失败，保留初次合成画面", exc_info=True)
             face, mask = _match_light(face, crop, anchors if obstruction is None else None)
             face, geometry = _balance_lower_face(face, anchors, live, split=True)
             if live is not None:

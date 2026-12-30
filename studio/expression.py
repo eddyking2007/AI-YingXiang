@@ -127,6 +127,71 @@ def profile_eye(net, crop, anchors):
     return index, weight, threshold, live
 
 
+def recover_profile_eye(net, crop, face, anchors, eye, render):
+    """Repair a false squint using only a second, same-frame synthetic eye."""
+    if eye is None:
+        return face
+    index, _, _, (opened, points) = eye
+    span = anchors[1, 0] - anchors[0, 0]
+    if not (9 < span < 23 and .17 < opened <= .57):
+        return face
+    # A gap alone can come from foreshortening. Also require a visible iris
+    # in the current frame. No history, so a real blink stops this immediately.
+    strength = ease((23 - span) / 7) * ease((span - 9) / 2) * ease((opened - .17) / .06)
+    strength *= ease((_profile_slit(crop, points, index) - .10) / .15)
+    if strength < .03:
+        return face
+    anchor = anchors[index]
+    first = _profile_measure(net, face, anchor, index)
+    if first is None or not -.05 <= first[0] < .27:
+        return face
+    gap, original = first
+    strength *= ease((opened - gap - .045) / .085) * ease((.27 - gap) / .11)
+    if strength < .03:
+        return face
+    # A narrow dark eyelid can overwhelm the iris in the 128 px input.
+    # Supply a stronger local contrast cue only to the auxiliary inference.
+    ends = points[_ENDS[index]]
+    width = np.linalg.norm(ends[1] - ends[0])
+    if not 10 <= width <= 24:
+        return face
+    x, y = _grid(128, 128, 1)
+    cx, cy = ends.mean(0)
+    radius = width * .58
+    window = np.exp(-((x - cx)**2 + ((y - cy - .08 * width) / .57)**2) / radius**2)
+    detail = crop.astype(np.float32) - cv2.GaussianBlur(crop, (0, 0), float(radius * .66))
+    cue = np.clip(5.6 * window[..., None] * detail, -116, 116)
+    candidate = render(cv2.add(crop, cue, dtype=cv2.CV_8U))
+    other = _profile_measure(net, candidate, anchor, index)
+    if other is None or not gap < other[0] <= .57:
+        return face
+    recovered, landmarks = other
+    # A displaced corner would double the lash line during the blend.
+    corners = original[_ENDS[index]]
+    shift = np.linalg.norm(corners - landmarks[_ENDS[index]], axis=1).max()
+    strength *= ease((.30 - shift / width) / .10) * ease((recovered - gap - .005) / .04)
+    strength *= min(1., (opened - gap) / (recovered - gap))
+    if strength < .03:
+        return face
+    if .10 < recovered < opened - .045:
+        scale = 1 + min(.36, (opened - .04 - recovered) / recovered)
+        _reshape(candidate, landmarks, index, float(scale), 1, (1, 1))
+    # Retain the first prediction's lighting. Only high frequencies from the
+    # second prediction enter the visible eye, never camera pixels.
+    base = face.astype(np.float32)
+    patch = candidate.astype(np.float32)
+    low = cv2.GaussianBlur(base, (0, 0), 3.6)
+    texture = patch - cv2.GaussianBlur(patch, (0, 0), 3.6)
+    cx, cy = corners.mean(0)
+    distance = np.hypot(x - cx, (y - cy) * 1.5) / width
+    weight = ease((1.55 - distance) / .85) * np.float32(strength)
+    # In a steep profile the far eye can fall inside this radius. Fade
+    # across the bridge, leaving the other eye's centre untouched.
+    bridge = (anchors[1 - index, 0] - x) * (1 - 2 * index)
+    weight *= ease((bridge - 2) / (.35 * width))
+    return cv2.add(face, (low + .78 * texture - base) * weight[..., None], dtype=cv2.CV_8U)
+
+
 def _check_closure(crop, live, anchor, index, gaps, *, span=None):
     """Cross-check ambiguous lid measurements on both halves of the same mesh."""
     a, points = live

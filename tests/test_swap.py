@@ -1,6 +1,7 @@
 """Synthetic BGR fixtures only. No physical camera or network needed."""
 
 from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -697,7 +698,7 @@ class SwapTests(unittest.TestCase):
             with patch("studio.swap.expression.profile_eye", side_effect=RuntimeError("mesh failed")):
                 with self.assertLogs("studio.swap", level="WARNING"):
                     self.assertIsNotNone(self.engine.process(self.img))
-                self.assertIsNone(self.engine._mesh)
+                self.assertIsNotNone(self.engine._mesh)
 
     def test_balanced_profile_mesh_settled_even_if_swap_fails(self):
         from concurrent.futures import Future
@@ -841,7 +842,9 @@ class SwapTests(unittest.TestCase):
         self.assertIsNone(self.engine.process(self.img))
 
 
-_MODEL_DIR = Path(__file__).resolve().parents[1] / "runtime" / "models"
+# Reuse an installation's existing weights without copying them into the checkout.
+_MODEL_DIR = Path(os.getenv("AIYINGXIANG_TEST_MODELS") or
+                  Path(__file__).resolve().parents[1] / "runtime" / "models")
 
 
 @unittest.skipUnless(
