@@ -116,7 +116,8 @@ class Preparation(QThread):
     update = Signal(str, str)
     result = Signal(str, str, str)
 
-    def __init__(self, root, tasks=(), audio_key="cable", scan=True, devices_only=False, required=REQUIRED[BOTH]):
+    def __init__(self, root, tasks=(), audio_key="cable", scan=True, devices_only=False,
+                 required=REQUIRED[BOTH], cable_archive=None):
         super().__init__()
         self.root = Path(root) / "runtime"
         self.tasks = tuple(tasks)
@@ -124,8 +125,19 @@ class Preparation(QThread):
         self.scan = scan
         self.devices_only = devices_only
         self.required = required if scan else self.tasks
+        self.cable_archive = cable_archive
+        self.cable_installer = None
 
     def run(self):
+        if self.cable_archive is not None:
+            try:
+                self.cable_installer = drivers.windows_cable_installer(
+                    self.cable_archive, self.isInterruptionRequested,
+                )
+            except Exception as error:
+                if not self.isInterruptionRequested():
+                    self.result.emit("cable", "error", str(error))
+            return
         keys = tuple(k for k in DRIVER_NAMES if k in self.required)
         try:
             devices = drivers.detect(keys) if keys else {}
@@ -538,11 +550,12 @@ class Setup(QDialog):
                 self.receive("voice", "missing", "")
         self.run_tasks([], devices_only=devices_only)
 
-    def run_tasks(self, tasks, *, devices_only=False):
+    def run_tasks(self, tasks, *, devices_only=False, cable_archive=None):
         key = self.audio_driver.currentData() if self.audio_driver else "cable"
         self.job = Preparation(
             self.studio.root, tasks, key, scan=not self.requested,
             devices_only=devices_only, required=("face",) if self.preview_only else self.required,
+            cable_archive=cable_archive,
         )
         self.job.result.connect(self.receive)
         self.job.update.connect(self.show_status)
@@ -580,6 +593,8 @@ class Setup(QDialog):
             self.audio_driver.setEnabled(not busy)
         self.bar.setVisible(busy)
         self.rescan.setEnabled(not busy)
+        if sys.platform == "win32":
+            self.actions["cable"].setEnabled(self.job is None)
         self.demo.setVisible(self.mode.currentIndex() != VOICE)
         self.demo.setEnabled(not busy)
         self.skip.setText(("停止准备" if self.requested else "停止检测") if busy else "稍后设置")
@@ -832,8 +847,13 @@ class Setup(QDialog):
     def finish(self):
         if self.job.scan:
             self.checked.setText(time.strftime("上次检测  %H:%M:%S"))
+        installer = self.job.cable_installer
         self.job.deleteLater()
         self.job = None
+        if installer and not self.property("stopping"):
+            self.launch_installer("cable", installer)
+            if not self.scan_pending:
+                return
         self.summary()
         if not self.requested and not self.property("stopping"):
             self.mode.setFocus(Qt.OtherFocusReason)
@@ -866,7 +886,18 @@ class Setup(QDialog):
             else:
                 self.note.setText("未能启动 OBS。请手动打开 OBS，再点「重新检测」。")
             return
-        if not path or not path.is_file() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+        if key == "cable" and sys.platform == "win32" and path:
+            if self.job or self.property("stopping"):
+                return
+            self.requested.add(key)
+            self.note.setText("正在校验并解压虚拟声卡安装包…")
+            self.run_tasks([], cable_archive=path)
+            return
+        self.launch_installer(key, path)
+
+    def launch_installer(self, key, path):
+        if (not path or path.suffix.lower() == ".zip" or not path.is_file()
+                or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))):
             self.receive(key, "error", "未能打开安装器，请重新准备。")
             self.refresh()
             return

@@ -219,6 +219,73 @@ def profile_colour(engine, original, output):
     return contrast(original), contrast(output)
 
 
+def _cheek_bands(image, grid):
+    """Compare two cheek bands with the line between the upper and jaw samples."""
+    b, g, r = cv2.split(cv2.remap(image, grid, None, cv2.INTER_LINEAR).astype(np.float32))
+    channels = np.dstack((.299 * r + .587 * g + .114 * b, r - g, g - .5 * (r + b)))
+    # Grid starts at row 6. Flank centres are 15 and 41, band centres 25 and 31.5.
+    top, shadow, colour, jaw = (channels[i-6:j-6].mean(axis=(0, 1))
+                                for i, j in ((12, 19), (22, 29), (28, 36), (38, 45)))
+    dark = (top + (jaw - top) * (10 / 26) - shadow)[0]
+    red, minus_green = (top + (jaw - top) * (16.5 / 26) - colour)[1:]
+    return np.array([red, -minus_green, dark], dtype=float)
+
+
+def cheeks(engine, original, output):
+    """Measure added red loss, green cast and shadow on the same visible cheek."""
+    aligned = _alignment(engine, original)
+    if aligned is None:
+        return None
+    anchors, crop, matrix = aligned
+    span = anchors[1, 0] - anchors[0, 0]
+    shift = anchors[2, 0] - anchors[:2, 0].mean()
+    if not (0 < span <= 29 and abs(shift) >= 8 and np.isfinite(anchors).all()):
+        return None
+    side = 1 if shift > 0 else -1
+    eye, lip = anchors[[0, 3] if side > 0 else [1, 4]]
+    # Follow the eye-to-mouth axis, slanting out towards the visible ear.
+    t, x = np.mgrid[6:54, 4:18]
+    grid = eye + (lip - eye) * (t - .35 * (x - 10))[..., None] / 42
+    grid[:, :, 0] -= side * x
+    if grid.min() < 0 or grid.max() >= 127:
+        return None
+    grid = grid.astype(np.float32)
+    # A valid crop coordinate can still land in the alignment's black padding.
+    pixels = cv2.transform(grid, cv2.invertAffineTransform(matrix))
+    if not np.isfinite(pixels).all() or (pixels < 0).any() or (pixels >= np.array(original.shape[1::-1]) - 1).any():
+        return None
+    return side, _cheek_bands(_sample(output, matrix, 128), grid) - _cheek_bands(crop, grid)
+
+
+def _report_cheeks(states, observations, start):
+    if states.count("new") != len(observations):
+        raise ValueError("测量条数和新画面数量不符")
+    frames = (i for i, state in enumerate(states, start) if state == "new")
+    rows = [(i, *v) for i, v in zip(frames, observations) if v is not None and np.isfinite(v[1]).all()]
+    print(f"侧脸面颊可测 {len(rows)}/{len(states)} 帧，按原片定位，排除未测帧")
+    if not rows:
+        print("没有可测的侧脸面颊，未计算偏差和跳变")
+        return 1
+    print("以面颊上、下区域插值为基准，输出减原片，正值表示缺红、偏绿或暗带加重。单位为 8 位色阶。")
+    numbers, sides, errors = map(np.asarray, zip(*rows))
+    pairs = np.flatnonzero((np.diff(numbers) == 1) & (sides[1:] == sides[:-1])) + 1
+    steps = np.abs(errors[pairs] - errors[pairs - 1])
+    if not len(pairs):
+        print("没有同侧连续可测帧，未计算跳变")
+    for i, label in enumerate(("缺红", "偏绿", "暗带")):
+        values = errors[:, i]
+        peak = int(np.argmax(values))
+        print(f"{label}平均偏差 {values.mean():.2f}，平均绝对误差 {abs(values).mean():.2f}，"
+              f"最大偏差 {values[peak]:.2f}，原片第 {numbers[peak]} 帧")
+        if len(pairs):
+            changes = steps[:, i]
+            frame = numbers[pairs[np.argmax(changes)]]
+            print(f"{label}同侧相邻 {len(pairs)} 对，平均跳变 {changes.mean():.2f}，"
+                  f"P95 {np.percentile(changes, 95):.2f}，最大跳变 {changes.max():.2f}，"
+                  f"原片第 {frame-1} → {frame} 帧")
+    return 0
+
+
 def _chin_edges(patch):
     """Require a stripe, not a single dark pixel or a flat gradient."""
     gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
@@ -684,6 +751,8 @@ def main(argv=None):
                          help="measure lower-lip contrast on eligible input profiles")
     metrics.add_argument("--measure-profile-colour", action="store_true",
                          help="compare nose and cheek red-green contrast on the input and output")
+    metrics.add_argument("--measure-cheeks", action="store_true",
+                         help="比较侧脸面颊缺红、偏绿和暗带，统计同侧连续帧的跳变")
     metrics.add_argument("--measure-chin", action="store_true",
                          help="compare shadow and highlight contrast below the lower lip")
     metrics.add_argument("--measure-corners", action="store_true",
@@ -779,7 +848,9 @@ def main(argv=None):
     contrast = args.measure_profile_lip or args.measure_profile_colour
 
     def observe(frame, result):
-        if contrast:
+        if args.measure_cheeks:
+            measurements.append(cheeks(engine, frame, result))
+        elif contrast:
             sample = profile_colour if args.measure_profile_colour else profile_lip
             measurements.append(sample(engine, frame, result))
         else:
@@ -788,8 +859,8 @@ def main(argv=None):
     if args.exposure_seed is not None:
         print(f"原视频逐帧叠加模拟曝光与噪声，随机种子 {args.exposure_seed}")
     states, failures, ms = replay(engine, args.clip, args.start, args.count, args.fps, args.mirror,
-                                 observe=observe if measuring or contrast else None, returns=returns,
-                                 exposure_seed=args.exposure_seed)
+                                 observe=observe if measuring or contrast or args.measure_cheeks else None,
+                                 returns=returns, exposure_seed=args.exposure_seed)
     print(engine.provider, "profile", engine._profile is not None, "expression", engine._mesh is not None,
           "render ms p50/p95", ms)
     print(summarize(states), "reasons", dict(failures))
@@ -809,6 +880,8 @@ def main(argv=None):
             print(f"第 {a} 帧重新入镜，第 {a + delay} 帧首次恢复，"
                   f"间隔 {delay} 帧，恢复后新画面 {run.count('new')}/{len(run) - delay}")
         return 0 if success else 1
+    if args.measure_cheeks:
+        return _report_cheeks(states, measurements, args.start)
     if args.measure_chin or corners:
         region = "唇下区域" if args.measure_chin else "闭嘴嘴角（至少一侧）"
         labels = ("暗带", "亮边") if args.measure_chin else ("画面左嘴角", "画面右嘴角")

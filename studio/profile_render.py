@@ -162,6 +162,84 @@ def _profile_eye_colour(face, crop, anchors, photo):
     return fixed
 
 
+def _cheek_bands(image, points, scale):
+    """Measure local dips relative to the gradient between cheekbone and jaw."""
+    strip = cv2.remap(image, (points + .5) * scale - .5, None, cv2.INTER_LINEAR)
+    top, dark, cast, jaw = [cv2.mean(strip[start:stop])[:3] for start, stop in
+                            ((0, 9), (11, 18), (16, 23), (26, 35))]
+    def levels(bgr):
+        b, g, r = bgr
+        return .114*b + .587*g + .299*r, r - g, g - (b + r) / 2
+
+    a, b, c, d = map(levels, (top, dark, cast, jaw))
+    # Strip centres lie at 15, 25, 30 and 41 in eye-to-mouth coordinates.
+    shade = a[0] + (d[0] - a[0]) * (10/26) - b[0]
+    red = a[1] + (d[1] - a[1]) * (15/26) - c[1]
+    green = c[2] - a[2] - (d[2] - a[2]) * (15/26)
+    return shade, red, green, min(a[0], b[0], d[0]), max(a[0], b[0], d[0])
+
+
+def _profile_cheek(face, crop, anchors):
+    """Reduce an extra grey-green stripe below the visible cheekbone on turns."""
+    span = anchors[1, 0] - anchors[0, 0]
+    shift = anchors[2, 0] - anchors[:2, 0].mean()
+    if not (0 < span < 40 and abs(shift) > 1):
+        return face
+    side = 1 if shift > 0 else -1
+    eye, lip = anchors[[0, 3] if side > 0 else [1, 4]]
+    dx, dy = lip - eye
+    if not (24 < dy < 61 and abs(dx) < 24):
+        return face
+    scale = len(face) // 128
+    u, t = np.meshgrid(np.arange(4, 19, 2, dtype='f'), np.arange(11, 46, dtype='f'))
+    v = (t - .3 * (u - 10)) / 42
+    points = np.float32(eye + (lip - eye) * v[..., None])
+    points[:, :, 0] -= side * u
+    if not (points.min() >= 1 and points.max() <= 126):
+        return face
+    shade, red, green, lo, hi = _cheek_bands(face, points, scale)
+    if shade <= 2 or red <= 1 or green <= .5:
+        return face
+    # Respect real side lighting. The camera contributes only aggregate
+    # contrasts, never colour samples or pixels to paste into the output.
+    a, b, c, low, high = _cheek_bands(crop, points, 1)
+    shade -= max(0., a)
+    red -= max(0., b)
+    green -= max(0., c)
+    weight = _smoothstep((40-span)/9) * _smoothstep((abs(shift)-1)/6)
+    weight *= _smoothstep((min(low, lo)-40)/36) * _smoothstep((246-max(high, hi))/24)
+    weight *= _smoothstep((shade-2)/4) * _smoothstep((red-1)/3) * _smoothstep((green-.5)/1.5)
+    if weight < .03:
+        return face
+
+    left, top = np.maximum(np.floor(points.min((0, 1)) - 15), 0).astype(int)
+    right, bottom = np.minimum(np.ceil(points.max((0, 1)) + 16), 128).astype(int)
+    box = np.s_[top*scale:bottom*scale, left*scale:right*scale]
+    patch = face[box]
+    y = (np.arange(patch.shape[0], dtype='f')[:, None] + .5) / scale + top - .5
+    x = (np.arange(patch.shape[1], dtype='f') + .5) / scale + left - .5
+    v = (y - eye[1]) / dy
+    u = (eye[0] + dx*v - x) * side
+    t = 42*v + .3*(u-10)
+    # Stay outside the eye, nose and lip. Fade before the ear and hair.
+    mask = _smoothstep(u/6) * _smoothstep((27-u)/10) * _smoothstep((v*42-6)/7)
+    blue, g, r = cv2.split(patch.astype(np.float32))
+    mask *= _smoothstep((r-g-3)/12) * _smoothstep((g-blue+4)/10)
+    mask *= _smoothstep((g-40)/40) * _smoothstep((248-r)/26)
+    mask *= weight
+    # Preserve cheek depth even when the input is flatly lit. The cast sits
+    # below the shadow. Split the tint across both opponent channels so
+    # correcting green does not simply turn the stripe orange.
+    light = mask * min(4., .4*shade) * _smoothstep((11-abs(t-25))/8)
+    warmth = mask * min(7., .77*red, 1.25*green) * _smoothstep((12-abs(t-30))/8)
+    # For B:G:R offsets of (1/3, 0, 1), remove .114/3 + .299 of the shift.
+    neutral = light - .337*warmth
+    out = face.copy()
+    delta = cv2.merge((neutral + warmth/3, neutral, neutral + warmth))
+    out[box] = cv2.add(patch, delta, dtype=cv2.CV_8U)
+    return out
+
+
 def _photo_nose(crop, anchors):
     """Retain the selected photo's tip-to-cheek red contrast, not its pixels."""
     x, y = anchors[2]

@@ -573,6 +573,98 @@ class ProfileColourTests(TestCase):
             self.assertIn("第 75 → 76 帧", report)
 
 
+class CheekTests(TestCase):
+    def test_band_centres_use_sloped_baseline_and_signed_colour(self):
+        y, x = np.mgrid[6:54, 4:18]
+        grid = np.stack((x, y), axis=-1).astype(np.float32)
+        image = np.empty((64, 24, 3), np.uint8)
+        t = np.arange(64)[:, None]
+        image[:, :, 0], image[:, :, 1], image[:, :, 2] = 80 + t, 100 + t, 90 + 2 * t
+        np.testing.assert_allclose(turns._cheek_bands(image, grid), 0., atol=.001)
+        image[22:29] -= 20
+        image[28:36, :, 2] -= 4
+        image[28:36, :, 1] += 2
+        # Row 28 belongs to both bands.
+        np.testing.assert_allclose(turns._cheek_bands(image, grid), [6, 4, 20 + .022 / 7], atol=.001)
+
+    def test_mirror_uses_the_same_input_alignment_and_subtracts_existing_shadow(self):
+        before = np.full((128, 128, 3), 160, np.uint8)
+        before[72:80, 28:51] -= 15
+        after = before.copy()
+        after[72:80, 28:51] -= 12
+        after[79:86, 28:51, 1] += 10
+        for i in (0, 1):
+            engine = Mock()
+            step = 1 - 2 * i
+            raw = before[:, ::step]
+            engine._live_alignment.return_value = _profile(i), raw, np.eye(2, 3)
+            side, errors = turns.cheeks(engine, raw, after[:, ::step])
+            self.assertEqual(side, step)
+            engine._live_alignment.assert_called_once_with(raw)
+            self.assertTrue(np.all(errors > 5))
+            if i == 0:
+                baseline = errors
+            else:
+                np.testing.assert_allclose(errors, baseline, atol=.001)
+            _, zero = turns.cheeks(engine, raw, raw)
+            np.testing.assert_array_equal(zero, np.zeros(3))
+
+    def test_eligibility_handles_limits_obstruction_and_clipped_cheek(self):
+        image = np.zeros((128, 128, 3), np.uint8)
+        engine = Mock(_registration=None)
+        self.assertIsNone(turns.cheeks(engine, image, image))
+        engine._live_alignment.assert_not_called()
+        engine._registration = object()
+        for span, shift, eligible in ((29, 8, True), (29, -8, True), (30, 9, False),
+                                      (0, 10, False), (20, 7.9, False), (20, np.nan, False)):
+            points = _profile()
+            points[:3, 0] = 64 - span / 2, 64 + span / 2, 64 + shift
+            engine._live_alignment.return_value = points, image, np.eye(2, 3)
+            self.assertEqual(turns.cheeks(engine, image, image) is not None, eligible)
+        # The grid is inside the aligned crop but crosses the original image boundary.
+        matrix = np.eye(2, 3)
+        matrix[0, 2] = 40
+        engine._live_alignment.return_value = _profile() - [40, 0], image, matrix
+        self.assertIsNone(turns.cheeks(engine, image, image))
+        points = _profile() - [40, 0]
+        engine._live_alignment.return_value = points, image, np.eye(2, 3)
+        self.assertIsNone(turns.cheeks(engine, image, image))
+
+    def test_cli_keeps_absolute_frames_and_never_joins_sides_or_gaps(self):
+        def replay(*args, observe, **kwargs):
+            for _ in range(6):
+                observe("input", "output")
+            return ["new", "hold", "new", "new", "new", "new", "new"], {}, [0, 0]
+
+        values = [(1, [80, 0, 0]), (1, [0, 0, 0]), (-1, [50, 0, 0]), None,
+                  (-1, [2, 1, -2]), (-1, [0, -2, 2])]
+        args = [__file__, "--measure-cheeks", "--start", "30", "--count", "7"]
+        with (patch.object(turns, "SwapEngine", return_value=Mock(_mesh=None)),
+              patch.object(turns, "verify", return_value=True), patch.object(turns, "_portrait"),
+              patch.object(turns, "replay", side_effect=replay), patch.object(turns, "cheeks", side_effect=values),
+              redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO())):
+            with self.assertRaises(SystemExit):
+                turns.main(args + ["--measure-profile-colour"])
+            self.assertEqual(turns.main(args), 0)
+        report = stdout.getvalue()
+        self.assertIn("侧脸面颊可测 5/7", report)
+        self.assertIn("缺红同侧相邻 1 对，平均跳变 2.00", report)
+        self.assertIn("偏绿同侧相邻 1 对，平均跳变 3.00", report)
+        self.assertIn("暗带同侧相邻 1 对，平均跳变 4.00", report)
+        self.assertIn("原片第 35 → 36 帧", report)
+
+    def test_missing_measurements_and_isolated_valid_frame_are_not_zero_jitter(self):
+        with redirect_stdout(StringIO()) as stdout:
+            self.assertEqual(turns._report_cheeks(["new"], [(1, [0, np.nan, 0])], 0), 1)
+            self.assertEqual(turns._report_cheeks(["new"], [(-1, [0, 0, 0])], 0), 0)
+        report = stdout.getvalue()
+        self.assertIn("没有可测的侧脸面颊", report)
+        self.assertIn("没有同侧连续可测帧", report)
+        self.assertNotIn("平均跳变", report)
+        with self.assertRaises(ValueError):
+            turns._report_cheeks(["new"], [], 0)
+
+
 class ProfileEyeTests(TestCase):
     def test_both_directions_use_same_visible_eye_on_original_and_composite(self):
         original = np.full((128, 128, 3), 45, np.uint8)

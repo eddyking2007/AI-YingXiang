@@ -5,6 +5,7 @@ from hashlib import sha256
 from unittest import TestCase
 from unittest.mock import patch
 import tempfile
+import zipfile
 from pathlib import Path
 import time
 from threading import Event
@@ -455,8 +456,86 @@ class SetupTests(TestCase):
             self.assertEqual(d.outcome["cable"], "installer")
             self.assertTrue(d.actions["cable"].isHidden())
             self.assertIn("声卡安装包", d.start.text())
-            d.start.click()
+            with patch.object(sys, "platform", "darwin"):
+                d.start.click()
             launch.assert_called_once()
+
+    def windows_cable_dialog(self):
+        self.studio.prefs.setValue(MODE_KEY, VOICE)
+        self.enterContext(patch("studio.setup.MAC", False))
+        self.enterContext(patch("studio.setup.has_local_voice", return_value=True))
+        self.enterContext(patch.object(sys, "platform", "win32"))
+        self.enterContext(patch("urllib.request.urlopen", side_effect=AssertionError("unexpected network")))
+        launch = self.enterContext(patch("studio.setup.QDesktopServices.openUrl", return_value=True))
+        package = self.root / "runtime/installers/cable.zip"
+        package.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(package, "w") as bundle:
+            bundle.writestr("VBCABLE_Setup_x64.exe", b"test installer")
+            bundle.writestr("driver.inf", b"test driver")
+        info = ("https://example.org/cable.zip", sha256(package.read_bytes()).hexdigest(), package.stat().st_size)
+        self.enterContext(patch.dict(drivers._PACKAGES, {("win32", "cable"): info}))
+        return self.make(), package, launch
+
+    def test_windows_cable_rescans_only_check_zip_each_click_opens_new_exe(self):
+        d, package, launch = self.windows_cable_dialog()
+        d.rescan.click()
+        until(lambda: not d.job)
+        d.app_state(Qt.ApplicationInactive)
+        d.app_state(Qt.ApplicationActive)
+        until(lambda: not d.resume_scan.isActive() and not d.job)
+        self.assertEqual(list(package.parent.iterdir()), [package])
+        launch.assert_not_called()
+        self.assertIn("声卡安装包", d.start.text())
+        d.start.click()
+        until(lambda: not d.job)
+        launch.assert_called_once()
+        first = Path(launch.call_args.args[0].toLocalFile())
+        self.assertEqual(first.name, "VBCABLE_Setup_x64.exe")
+        self.assertEqual(first.read_bytes(), b"test installer")
+        self.assertEqual(d.paths["cable"], package)
+        first.write_bytes(b"modified")
+        d.actions["cable"].click()
+        until(lambda: not d.job)
+        self.assertEqual(launch.call_count, 2)
+        second = Path(launch.call_args.args[0].toLocalFile())
+        self.assertNotEqual(first, second)
+        self.assertEqual(second.read_bytes(), b"test installer")
+
+    def test_windows_cable_tampered_after_scan_never_opens(self):
+        d, package, launch = self.windows_cable_dialog()
+        package.write_bytes(b"other file")
+        d.start.click()
+        until(lambda: not d.job)
+        launch.assert_not_called()
+        self.assertEqual(d.outcome["cable"], "error")
+        self.assertIn("校验失败", d.note.text())
+        self.assertNotIn("cable", d.paths)
+        self.assertTrue(d.start.isEnabled())
+
+    def test_windows_cable_cancel_during_unpack_never_launches(self):
+        d, package, launch = self.windows_cable_dialog()
+        started, release = Event(), Event()
+        exe = package.with_name("VBCABLE_Setup_x64.exe")
+        exe.write_bytes(b"test installer")
+
+        def delayed(path, cancelled):
+            started.set()
+            release.wait(2)
+            return exe  # Even if the worker finishes just after cancellation.
+
+        with patch.object(drivers, "windows_cable_installer", side_effect=delayed) as unpack:
+            d.start.click()
+            try:
+                until(started.is_set)
+                self.assertFalse(d.actions["cable"].isEnabled())
+                self.assertFalse(d.start.isEnabled())
+                d.skip.click()
+            finally:
+                release.set()
+            until(lambda: not d.job)
+            unpack.assert_called_once()
+        launch.assert_not_called()
+        self.assertFalse(d.isVisible())
 
     def test_bad_network_can_retry_without_opening_installer(self):
         d = self.make(cable=True)

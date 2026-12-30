@@ -91,10 +91,10 @@ class DownloadTests(TestCase):
         self.urlopen = self.enterContext(patch.object(drivers.urllib.request, "urlopen"))
         self.enterContext(patch.object(drivers.sys, "platform", "win32"))
 
-    def package(self, content=b"installer", name="obs.exe"):
+    def package(self, content=b"installer", name="obs.exe", key="obs"):
         self.urlopen.side_effect = lambda *_a, **_kw: reply(content)
         info = ("https://example.org/" + name, hashlib.sha256(content).hexdigest(), len(content))
-        self.enterContext(patch.dict(drivers._PACKAGES, {("win32", "obs"): info}))
+        self.enterContext(patch.dict(drivers._PACKAGES, {("win32", key): info}))
 
     def fetch(self, cancelled=lambda: False):
         return drivers.fetch("obs", self.folder, self.progress, cancelled)
@@ -143,21 +143,48 @@ class DownloadTests(TestCase):
         self.urlopen.assert_called_once()
         self.assertEqual(list(self.folder.iterdir()), [])
 
-    def test_cable_uses_fresh_checked_archive(self):
-        self.package(archive("VBCABLE_Setup_x64.exe", "driver.inf"), "cable.zip")
-        path = self.fetch()
+    def cable(self, *extra):
+        self.package(archive("VBCABLE_Setup_x64.exe", "driver.inf", *extra), "cable.zip", "cable")
+        return drivers.fetch("cable", self.folder, self.progress, lambda: False)
+
+    def test_cable_scans_never_extract_and_click_uses_fresh_checked_archive(self):
+        package = self.cable()
+        self.assertEqual(package.name, "cable.zip")
+        for _ in range(3):
+            self.assertEqual(drivers.fetch("cable", self.folder, self.progress, lambda: False, offline=True),
+                             package)
+        self.assertEqual(list(self.folder.iterdir()), [package])
+        path = drivers.windows_cable_installer(package, lambda: False)
         self.assertEqual(path.name, "VBCABLE_Setup_x64.exe")
         self.assertTrue((path.parent / "driver.inf").is_file())
         path.write_bytes(b"modified after extraction")
-        fresh = self.fetch()
+        fresh = drivers.windows_cable_installer(package, lambda: False)
         self.assertEqual(fresh.read_bytes(), b"test data")
         self.assertNotEqual(fresh, path)
         self.urlopen.assert_called_once()
 
+    def test_cable_rechecks_content_on_click_and_rejects_old_exe(self):
+        package = self.cable()
+        old = drivers.windows_cable_installer(package, lambda: False)
+        with self.assertRaisesRegex(ValueError, "未找到"):
+            drivers.windows_cable_installer(old, lambda: False)
+        data = package.read_bytes()
+        package.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        with self.assertRaisesRegex(ValueError, "校验失败"):
+            drivers.windows_cable_installer(package, lambda: False)
+        self.assertEqual(set(self.folder.iterdir()), {old.parent, package})
+        self.urlopen.assert_called_once()
+
+    def test_cancel_during_cable_extraction_cleans_up(self):
+        package = self.cable()
+        with self.assertRaises(InterruptedError):
+            drivers.windows_cable_installer(package, lambda: any(self.folder.glob("VB-CABLE-*/*")))
+        self.assertEqual(list(self.folder.iterdir()), [package])
+
     def test_unsafe_zip_is_rejected(self):
-        self.package(archive("VBCABLE_Setup_x64.exe", "../outside.sys"), "cable.zip")
+        package = self.cable("../outside.sys")
         with self.assertRaisesRegex(ValueError, "非法"):
-            self.fetch()
+            drivers.windows_cable_installer(package, lambda: False)
         self.assertEqual([p.name for p in self.folder.iterdir()], ["cable.zip"])
 
     def test_mac_cable_picks_apple_silicon_image_only(self):

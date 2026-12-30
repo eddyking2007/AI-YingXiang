@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 import ctypes
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -195,12 +196,23 @@ def _download(url, dest, expected, limit, progress, cancelled):
             raise ValueError("安装包校验失败，请重新下载。")
 
 
-def _vb_setup(archive, cancelled):
+def windows_cable_installer(archive: Path, cancelled: Callable[[], bool]) -> Path:
+    """Prepare a fresh installer only after the user clicks Open on Windows."""
+    _check(cancelled)
+    url, expected, limit = _PACKAGES["win32", "cable"]
+    if archive.name != url.rsplit("/", 1)[1] or archive.is_symlink() or not archive.is_file():
+        raise ValueError("未找到虚拟声卡安装包，请重新准备。")
+    # Verify the exact bytes we unpack. The ZIP may have changed since detection.
+    with archive.open("rb") as source:
+        data = source.read(limit + 1)
+    if len(data) > limit or hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError("虚拟声卡安装包校验失败，请重新准备。")
+    _check(cancelled)
     # The installer needs the .inf/.sys/.cat files next to it. Never reuse a
     # previously extracted executable or let a member choose a directory.
     folder = Path(tempfile.mkdtemp(prefix="VB-CABLE-", dir=archive.parent))
     try:
-        with zipfile.ZipFile(archive) as bundle:
+        with zipfile.ZipFile(io.BytesIO(data)) as bundle:
             files = bundle.infolist()
             if len(files) > 64 or sum(f.file_size for f in files) > 12 * 1024 * 1024:
                 raise ValueError("驱动解压大小超过限制。")
@@ -216,6 +228,7 @@ def _vb_setup(archive, cancelled):
         setup = folder / "VBCABLE_Setup_x64.exe"
         if not setup.is_file():
             raise ValueError("找不到 64 位虚拟声卡安装器。")
+        _check(cancelled)
         return setup
     except BaseException:
         shutil.rmtree(folder, ignore_errors=True)
@@ -305,7 +318,7 @@ def _vb_mac_setup(archive, expected, progress, cancelled):
 
 def fetch(key: str, folder: Path, progress: Callable[[str], None], cancelled: Callable[[], bool],
           *, offline=False) -> Path | None:
-    """Return the installer for an explicit user action. Never open or elevate it."""
+    """Return a verified package. Windows VB-CABLE stays zipped until the user clicks Open."""
     if (sys.platform, key) not in _PACKAGES:
         raise ValueError("未知组件或不支持的系统。")
     url, expected, limit = _PACKAGES[sys.platform, key]
@@ -344,4 +357,4 @@ def fetch(key: str, folder: Path, progress: Callable[[str], None], cancelled: Ca
     progress("安装包校验通过。")
     if key == "vbmac":
         return _vb_mac_setup(target, expected, progress, cancelled)
-    return _vb_setup(target, cancelled) if target.suffix == ".zip" else target
+    return target

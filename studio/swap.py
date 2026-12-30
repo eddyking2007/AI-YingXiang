@@ -31,7 +31,7 @@ from .occlusion import ObscuredFace, draw_foreground, foreground
 from .profile import ProfileCheck, _RESIZE_STRIPS, _reduce
 from .profile_render import (
     _far_eye, _lash_dot, _nose_motion, _profile_corner, _profile_edge, _profile_lip,
-    _closed_wing, _photo_eye_colour, _profile_eye_colour,
+    _closed_wing, _photo_eye_colour, _profile_cheek, _profile_eye_colour,
     _photo_nose, _profile_shadow, _profile_tip, _profile_tone, _smoothstep,
 )
 from .profile_model import profile_path
@@ -1345,6 +1345,7 @@ class SwapEngine:
                 face = _nose_motion(face, anchors)
                 face = _profile_tone(face, crop, anchors, getattr(self, "_nose_tone", None))
                 face = _profile_eye_colour(face, crop, anchors, getattr(self, "_eye_colour", None))
+                face = _profile_cheek(face, crop, anchors)
             if obstruction is not None:
                 face = draw_foreground(face, obstruction)
             result = _composite(frame_bgr, face, matrix, mask, prepared=background)
