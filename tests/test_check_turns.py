@@ -573,6 +573,80 @@ class ProfileColourTests(TestCase):
             self.assertIn("第 75 → 76 帧", report)
 
 
+class NoseWingTests(TestCase):
+    def test_fixed_regions_mirror_and_subtract_original_colour_and_global_tint(self):
+        before = np.full((128, 128, 3), 120, np.uint8)
+        # Nose at (82, 72). Existing red wing and a cooler cheek.
+        before[72:77, 66:72, 2] += 11
+        before[67:77, 57:64, 1] += 5
+        after = before.copy()
+        after[:, :, 1] += 18
+        after[72:77, 66:72, 2] += 13
+        after[67:77, 57:64, 1] -= 4
+        after[72:77, 64:66, 2] += 84  # The gap belongs to neither sample.
+        after[72:77, 66:72, 0] += 65  # Blue does not enter R-G.
+        for i, step in enumerate((1, -1)):
+            points = _profile(i)
+            points[0, 0] += 1
+            engine = Mock()
+            raw, rendered = before[:, ::step], after[:, ::step]
+            engine._live_alignment.return_value = points, raw, np.eye(2, 3)
+            side, errors = turns.cheeks(engine, raw, rendered, nose_wing=True)
+            engine._live_alignment.assert_called_once_with(raw)
+            self.assertEqual(side, step)
+            np.testing.assert_array_equal(errors, [9.])
+            engine._live_alignment.return_value = points, rendered, np.eye(2, 3)
+            _, reverse = turns.cheeks(engine, rendered, raw, nose_wing=True)
+            np.testing.assert_array_equal(reverse, [-9.])
+
+    def test_strict_profile_limits_and_padding(self):
+        image = np.zeros((128, 128, 3), np.uint8)
+        engine = Mock(_registration=None)
+        self.assertIsNone(turns.cheeks(engine, image, image, nose_wing=True))
+        engine._live_alignment.assert_not_called()
+        engine._registration = object()
+        for span, shift, valid in ((22.9, 9.1, True), (22, -9.1, True), (23, 10, False),
+                                   (0, 10, False), (22, 9, False), (22, -9, False), (22, np.nan, False)):
+            points = _profile()
+            points[:3, 0] = 64 - span / 2, 64 + span / 2, 64 + shift
+            engine._live_alignment.return_value = points, image, np.eye(2, 3)
+            self.assertEqual(turns.cheeks(engine, image, image, nose_wing=True) is not None, valid)
+        points = _profile()
+        points[0, 0] += 1
+        # Sample starts at x=-1 in the input, even when aligned entirely within the crop.
+        for offset in (0, 58):
+            matrix = np.eye(2, 3)
+            matrix[0, 2] = offset
+            engine._live_alignment.return_value = points - [58, 0], image, matrix
+            self.assertIsNone(turns.cheeks(engine, image, image, nose_wing=True))
+
+    def test_cli_reports_only_same_side_adjacent_frames_without_mesh(self):
+        def replay(*args, observe, **kwargs):
+            for _ in range(6):
+                observe("input", "output")
+            return ["new", "hold", "new", "new", "new", "new", "new"], {}, [0, 0]
+
+        args = [__file__, "--measure-nose-wing", "--start", "30", "--count", "7"]
+        values = [(1, [9]), (1, [-5]), (-1, [10]), None, (-1, [4]), (-1, [-3])]
+        with (patch.object(turns, "SwapEngine", return_value=Mock(_mesh=None)),
+              patch.object(turns, "verify", return_value=True), patch.object(turns, "_portrait"),
+              patch.object(turns, "replay", side_effect=replay),
+              patch.object(turns, "cheeks", side_effect=values) as sample,
+              redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO())):
+            with self.assertRaises(SystemExit):
+                turns.main(args + ["--measure-cheeks"])
+            self.assertEqual(turns.main(args), 0)
+            self.assertTrue(sample.call_args.kwargs["nose_wing"])
+        report = stdout.getvalue()
+        self.assertIn("侧脸鼻翼可测 5/7", report)
+        self.assertIn("鼻翼偏红平均偏差 3.00，平均绝对误差 6.20，最大偏差 10.00，原片第 33 帧", report)
+        self.assertIn("鼻翼偏红同侧相邻 1 对，平均跳变 7.00，P95 7.00", report)
+        self.assertIn("原片第 35 → 36 帧", report)
+        with redirect_stdout(StringIO()) as stdout:
+            self.assertEqual(turns._report_cheeks(["new"], [None], 0, nose_wing=True), 1)
+        self.assertIn("没有可测的侧脸鼻翼", stdout.getvalue())
+
+
 class CheekTests(TestCase):
     def test_band_centres_use_sloped_baseline_and_signed_colour(self):
         y, x = np.mgrid[6:54, 4:18]

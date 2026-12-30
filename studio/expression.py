@@ -197,6 +197,30 @@ def _partial_blink(gaps, aperture):
     return float(confidence), float(.5 * (1 + fraction))
 
 
+def _slit_support(crop, points, anchor, index, aperture, signal):
+    """Require agreement from both estimates of the same visible iris."""
+    if signal <= .20 or aperture <= .07:
+        return 0.
+    axis = anchor[0] + (1 - 2 * index) * 17
+    other = points.copy()
+    other[:, 0] = (points[:, 0] - axis) * 1.10 + 63.5
+    gap = _lid_gap(other, 1 - index)
+    if gap is None or gap <= .07 or abs(gap - aperture) >= .04:
+        return 0.
+    ends = _ENDS[1 - index]
+    other[ends] = points[ends[::-1]]
+    other[ends, 0] = 2 * axis - other[ends, 0]
+    corners = points[_ENDS[index]]
+    width = np.linalg.norm(corners[1] - corners[0])
+    if width < 8:
+        return 0.
+    mismatch = np.linalg.norm(other[ends] - corners, axis=1).max() / width
+    iris = min(signal, _profile_slit(crop, other, 1 - index))
+    return float(ease((iris - .20) / .12) * ease((.22 - mismatch) / .08)
+                 * ease((.04 - abs(gap - aperture)) / .025)
+                 * ease((min(aperture, gap) - .07) / .02))
+
+
 def profile_blink(net, crop, face, anchors, *, measured=None, history=None):
     """Recover only missed closure on the visible eye of a turning face."""
     eye = measured.result() if measured is not None else profile_eye(net, crop, anchors)
@@ -226,15 +250,28 @@ def profile_blink(net, crop, face, anchors, *, measured=None, history=None):
     ratio = 1 + strength * (np.clip((a - 0.095) / b, 0.018, 1) - 1)
     if support:
         ratio += support * (1 + excess * (partial - 1) - ratio)
+    slit = 0.
     if 0.05 < a < 0.12 and ratio < 0.35:
         # Soften ambiguous closure only. Never open an already closed eye
         # or copy a live eye into the generated image.
         confidence = ease((a - 0.05) / 0.04) * ease((0.12 - a) / 0.02)
-        ratio = max(ratio, confidence * _profile_slit(crop, live[1], index))
+        signal = confidence * _profile_slit(crop, live[1], index)
+        ratio = max(ratio, signal)
+        slit = _slit_support(crop, live[1], anchor, index, a, signal)
     if ratio >= 0.995:
         return face
     result = face.copy()
     _reshape(result, generated[1], index, float(ratio), 1, (1, 1))
+    if slit:
+        # A tiny iris may disappear in the warp. Only relax this frame's
+        # compression when the result actually undershot the measured gap.
+        small = cv2.resize(result, (128, 128), interpolation=cv2.INTER_AREA)
+        check = _profile_measure(net, small, anchor, index)
+        if check is not None and -.05 <= check[0] < a - .01:
+            correction = slit * ease((a - .01 - check[0]) / .04)
+            ratio += correction * (.46 - ratio)
+            result = face.copy()
+            _reshape(result, generated[1], index, float(ratio), 1, (1, 1))
     return result
 
 

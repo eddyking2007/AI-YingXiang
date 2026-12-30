@@ -15,7 +15,8 @@ SIZE = (192, 108)
 
 
 class SlowOutputTests(TestCase):
-    def run_session(self, jobs, duration, latency, *, linked=False, pulse=False, timing=None):
+    def run_session(self, jobs, duration, latency, *, linked=False, pulse=False, timing=None,
+                    sharing=True, muted=False):
         """Each job has capture time, elapsed time and a token (0 reject, 1 miss)."""
         self.now, self.writes, self.errors = 0.0, [], []
         camera, renderer, device = Mock(), Mock(), Mock()
@@ -58,7 +59,12 @@ class SlowOutputTests(TestCase):
         device.send.side_effect = send
         renderer.get = get
         session.problem.connect(self.errors.append, Qt.DirectConnection)
-        session.sharing.set()
+        self.rates = []
+        session.stats.connect(lambda *values: self.rates.append(values), Qt.DirectConnection)
+        if sharing:
+            session.sharing.set()
+        if muted:
+            session.hold.set()
         if linked:
             session.hold.set()
             # A running voice route can release the hold as soon as OBS opens.
@@ -69,8 +75,54 @@ class SlowOutputTests(TestCase):
               patch.object(video, "_Renderer", return_value=renderer)):
             session.run()
         self.assertFalse(self.errors)
-        self.assertEqual(self.writes.pop()[1], 0)  # final card on device close
+        if sharing:
+            self.assertEqual(self.writes.pop()[1], 0)  # final card on device close
         return [token for _, token in self.writes if token]
+
+    def test_metrics_separate_attempts_preview_and_new_obs_writes(self):
+        for period, elapsed, delay, expected in (
+            (.1, .09, 0., (10, 10, 10)),  # OBS also sends repeats
+            (1 / 30, .03, 0., (30, 30, 25)),
+            (.045, .0405, .095, (22, 10.5, 10.5)),  # batched while OBS blocks
+        ):
+            with self.subTest(period=period):
+                jobs = [(.001 + i * period, elapsed, 10 + i) for i in range(129)]
+                self.run_session(jobs, 4.15, lambda _: delay)
+                self.assertGreaterEqual(len(self.rates), 3)
+                for attempts, ms, preview, obs in self.rates[1:]:
+                    self.assertAlmostEqual(ms, elapsed * 1000)
+                    for measured, target in zip((attempts, preview, obs), expected):
+                        self.assertAlmostEqual(measured, target, delta=1.1)
+
+    def test_worker_totals_include_attempts_removed_from_the_bounded_queue(self):
+        camera, engine = Mock(), Mock()
+        source = np.zeros((108, 192, 3), np.uint8)
+        camera.read.side_effect = [(i * .04, source) for i in range(12)] + [None]
+        engine.process.return_value = source + 5
+        engine.provider = "fake"
+        worker = video._Renderer(camera, engine, SIZE)
+        worker.thread.join(1)
+        self.assertFalse(worker.thread.is_alive())
+        batch = worker.get(0)
+        self.assertEqual(len(batch), 2)
+        self.assertEqual([r.totals[0] for r in batch], [11, 12])
+        self.assertAlmostEqual(batch[1].totals[1] - batch[0].totals[1], batch[1].elapsed)
+
+    def test_metrics_skip_cards_held_images_and_mute_and_identify_preview_only(self):
+        for key, options, preview_target, obs_target in (
+            (lambda i: 0, {}, 0, 0),
+            (lambda i: 1 if i % 2 else i + 10, {}, 0, 0),
+            (lambda i: i + 10, {"muted": True}, 10, 0),
+            (lambda i: i + 10, {"sharing": False}, 10, None),
+        ):
+            jobs = [(.001 + i * .1, .09, key(i)) for i in range(43)]
+            self.run_session(jobs, 4.15, lambda _: 0., **options)
+            self.assertGreaterEqual(len(self.rates), 3)
+            for attempts, ms, preview, obs in self.rates[1:]:
+                self.assertAlmostEqual(attempts, 10, delta=1)
+                self.assertAlmostEqual(ms, 90)
+                self.assertAlmostEqual(preview, preview_target, delta=.9)
+                self.assertEqual(obs, obs_target)
 
     def test_delayed_delivery_does_not_extend_last_good_pose_after_a_miss(self):
         # At ~9 fps frame 101 finishes at 223 ms. An OBS write starting

@@ -250,6 +250,26 @@ def _turn_direction(anchors, previous, gain, views):
     return float(gain + follow * max(advance, keep))
 
 
+def _oblique_view(anchors, direction, views):
+    """Start blending before a fast turn hides the far eye.
+
+    The tracked direction can lag the pose by several frames. Use only the
+    current foreshortening and nose offset for this lower bound. Do not write
+    it back into the track or change the strength of the photo descriptor.
+    """
+    if direction >= 1.355 or not views:
+        return direction
+    width = anchors[1, 0] - anchors[0, 0]
+    shift = anchors[2, 0] - anchors[:2, 0].mean()
+    if not (0 < width < 32 and abs(shift) > 11) or (1 if shift > 0 else -1) not in views:
+        return direction
+    # The photo blend occupies 1.20..1.40. Leave the final part to the
+    # tracked turn so a single uncertain landmark cannot select full profile.
+    turned = _smoothstep((32 - width) / 7) * _smoothstep((abs(shift) - 11) / 2)
+    extent = .60 + .175 * _smoothstep((25 - width) / 8)
+    return max(direction, float(1.20 + .20 * extent * turned))
+
+
 def _reference_input(latent, profile, gain, *, direction=None):
     """Ease into a two-view photo descriptor on turns, keeping front views exact."""
     direction = gain if direction is None else direction
@@ -1254,8 +1274,11 @@ class SwapEngine:
             direction = gain
             if last_gain is not None and obstruction is None:
                 direction = _turn_direction(anchors, previous, gain, getattr(self, "_turn_views", None))
+            view = direction
+            if obstruction is None:
+                view = _oblique_view(anchors, direction, getattr(self, "_turn_views", None))
             reference = _reference_input(
-                self._latent, self._turn_reference(anchors, direction), gain, direction=direction)
+                self._latent, self._turn_reference(anchors, view), gain, direction=view)
             if beard:
                 # Reinforce the photo when neutralizing a strong beard.
                 # Leave the tracking ramp and the side selection unchanged.

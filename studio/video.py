@@ -284,6 +284,7 @@ class _Result(NamedTuple):
     miss: bool
     reason: str
     completed: float | None = None
+    totals: tuple[int, float] | None = None
 
 
 class _Renderer:
@@ -314,6 +315,7 @@ class _Renderer:
 
     def _run(self, camera, engine, size):
         last_time, last_size = 0.0, None
+        attempts, processing = 0, 0.0
         try:
             while not self.stop.is_set():
                 packet = camera.read()
@@ -330,6 +332,8 @@ class _Renderer:
                 start = time.monotonic()
                 swapped = engine.process(frame)
                 elapsed = time.monotonic() - start
+                attempts += 1
+                processing += elapsed
                 backend = engine.provider
                 if getattr(engine, "enhancing", False) is True:
                     backend += " · AI 细节增强"
@@ -344,7 +348,7 @@ class _Renderer:
                 self._put(_Result(
                     captured, elapsed, capture_size, backend,
                     None if swapped is None else marked(swapped, size),
-                    miss, reason, time.monotonic(),
+                    miss, reason, time.monotonic(), (attempts, processing),
                 ))
         except Exception as error:
             self._put(error)
@@ -413,7 +417,9 @@ class VideoSession(QThread):
     problem = Signal(str)
     output = Signal(bool, str)
     backend = Signal(str)
-    stats = Signal(float, float)
+    # Completed attempts/s, processing ms, new preview images/s, new OBS
+    # images/s (None when disconnected). The remote receiver is unobservable.
+    stats = Signal(float, float, float, object)
 
     def __init__(
         self,
@@ -510,6 +516,9 @@ class VideoSession(QThread):
                 renderer = _Renderer(camera, engine, self.size)
             guard = FrameGuard(self.waiting)
             samples, then, elapsed = 0, time.monotonic(), 0.0
+            totals = (0, 0.0)
+            previews = writes = 0
+            last_written = None
             clock = _OutputClock(then)
             last_result = last_poll = then
             last_resume = last_processed = 0.0
@@ -553,6 +562,11 @@ class VideoSession(QThread):
                     # frame too, even when the next inference has not returned.
                     out, text = self.waiting, "正在等待新画面…"
                     self._preview = (out, None)
+                    # Never mix preview, muted and live rates in one sample.
+                    previews = writes = samples = 0
+                    elapsed = 0.0
+                    then = time.monotonic()
+                    last_written = None
                 route = new_route
                 live = device is not None and not held and not calibration
                 wake_at = clock.deadline(out, live and out is not self.waiting, ready_at=last_result)
@@ -617,8 +631,15 @@ class VideoSession(QThread):
                             if result.backend != self._last_backend:
                                 self.backend.emit(result.backend)
                                 self._last_backend = result.backend
-                            elapsed += result.elapsed
-                            samples += 1
+                            # Cumulative worker totals include jobs superseded
+                            # in the bounded queue during a slow device write.
+                            if result.totals is None:
+                                elapsed += result.elapsed
+                                samples += 1
+                            else:
+                                samples += result.totals[0] - totals[0]
+                                elapsed += result.totals[1] - totals[1]
+                                totals = result.totals
                         if gap >= _CAMERA_GAP or slow or now - last_result >= _RENDER_GAP:
                             if gap >= _CAMERA_GAP:
                                 reason = ("正在等待摄像头恢复" if now - timing.seen >= _CAMERA_GAP
@@ -637,8 +658,11 @@ class VideoSession(QThread):
                         elif guard.expired(now):
                             out, text = guard.select(None, False, "正在重新定位", now, route)
                     if now - then >= 1:
-                        self.stats.emit(samples / (now - then), elapsed * 1000 / max(1, samples))
+                        span = now - then
+                        self.stats.emit(samples / span, elapsed * 1000 / max(1, samples),
+                                        previews / span, writes / span if device is not None else None)
                         samples, then, elapsed = 0, now, 0.0
+                        previews = writes = 0
                 if self.cancel.is_set():
                     break
                 if text != prev:
@@ -663,6 +687,8 @@ class VideoSession(QThread):
                     preview_until = None
                     if out is not self.waiting:
                         preview_until = guard.valid_until if guard.holding else publish_at + _HOLD_PERIOD
+                        if not guard.holding and out is not self._preview[0]:
+                            previews += 1
                     self._preview = (out, preview_until)
                 now = last_poll = publish_at
                 protect = previously_live and out is self.waiting
@@ -686,6 +712,9 @@ class VideoSession(QThread):
                             if not new_outage and now < retry_at:
                                 continue
                         slow_card_at = self._write(device, frame)
+                        if frame is not self.waiting and not guard.holding and frame is not last_written:
+                            writes += 1
+                        last_written = frame
                     except Exception as e:
                         self._close_device(device)
                         device = None

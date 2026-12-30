@@ -64,6 +64,17 @@ class PreviewTests(TestCase):
             self.assertLessEqual(w.metrics.sizeHint().width(), w.metrics.width())
             self.assertTrue(w.options.rect().contains(w.quality.geometry()))
             self.assertLess(w.pick.geometry().bottom(), w.photo_tip.y())
+            w.show_stats(16.34, 59., 12.7, None)
+            app.processEvents()
+            self.assertIn("预览 12.7 FPS", w.metrics.text())
+            self.assertIn("16.3", w.metrics.toolTip())
+            self.assertLessEqual(w.metrics.sizeHint().width(), w.metrics.width())
+            w.show_stats(16.34, 59., 12.7, 0.)
+            app.processEvents()
+            self.assertIn("OBS 0.0 FPS", w.metrics.text())
+            self.assertLessEqual(w.metrics.sizeHint().width(), w.metrics.width())
+            for fragment in ("12.7", "重复帧", "遮挡卡", "微信"):
+                self.assertIn(fragment, w.metrics.toolTip())
             w.video.capture_size = None
             w.show_stats()
             self.assertNotIn("采集", w.metrics.text())

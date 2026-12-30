@@ -354,6 +354,49 @@ class SwapTests(unittest.TestCase):
             self.assertEqual(_reference_gain(_ARC + [8, 0], gains[-1]), 1)
             self.assertEqual(_reference_gain(profile), 1.25)
 
+    def test_oblique_photo_blend_is_smooth_and_requires_both_pose_cues(self):
+        from studio.swap import _oblique_view
+
+        def direction(width, nose, side, angle=1.08):
+            points = np.float32([[64-width/2, 52], [64+width/2, 52], [64+nose, 71]])
+            return _oblique_view(points, angle, {side: object()})
+
+        for side in (-1, 1):
+            self.assertEqual(direction(24, -14*side, side), 1.08)
+            self.assertEqual(direction(34, 14*side, side), 1.08)
+            self.assertEqual(direction(17, 10*side, side), 1.08)
+            self.assertEqual(direction(-1, 14*side, side), 1.08)
+            self.assertEqual(direction(18, 15*side, side, 1.41), 1.41)
+            self.assertGreater(direction(26, 14*side, side), 1.29)
+            self.assertLess(direction(12, 14*side, side), 1.36)
+            for sequence in (
+                [direction(w, 14*side, side, 1.20) for w in np.linspace(34, 12, 221)],
+                [direction(20, x*side, side, 1.20) for x in np.linspace(10, 15, 101)],
+            ):
+                self.assertGreaterEqual(np.min(np.diff(sequence)), 0)
+                self.assertLess(np.max(np.diff(sequence)), .006)
+
+    def test_oblique_view_is_local_and_preserves_strength_and_tracking(self):
+        for side in (-1, 1):
+            base = np.eye(1, 512, dtype=np.float32)
+            view = .96 * base + .28 * np.roll(base, 1)
+            self.engine._profile_latent = self.engine._latent = base
+            self.engine._turn_views = {side: view}
+            self.engine._swapper.run.return_value = [np.full((1, 3, 128, 128), .62, np.float32)]
+            half = np.float32([[51, 52], [77, 52], [64 + 14*side, 71], [55, 93], [75, 93]])
+            self.engine.reset_tracking()
+            for a in (half, _ARC + [8, 0]):
+                with patch.object(self.engine, "_live_alignment", return_value=(a, self.img, np.eye(2, 3))):
+                    self.assertIsNotNone(self.engine.process(self.img))
+                value = self.engine._swapper.run.call_args.args[1]["person"]
+                self.assertEqual(self.engine._registration.turn_lead, 0)
+                self.assertAlmostEqual(np.linalg.norm(value), _reference_gain(a), places=5)
+                if a is half:
+                    self.assertGreater(value[0, 1], 0)
+                    self.assertLess(value[0, 1], view[0, 1])
+                else:
+                    np.testing.assert_array_equal(value, base)
+
     def test_fast_turn_uses_matching_view_without_a_jump_in_strength(self):
         from studio.swap import _turn_direction
 

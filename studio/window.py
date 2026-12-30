@@ -858,7 +858,7 @@ class Studio(QWidget):
     def show_backend(self, name):
         self.backend.setText(name + "  ·  短暂失焦时暂停画面，持续失焦或多人入镜时遮挡。输出带有 AI 标识。")
 
-    def show_stats(self, fps=None, ms=None):
+    def show_stats(self, fps=None, ms=None, preview=None, obs=None):
         if not self.video or (self.sender() is self.video and not self.ticker.isActive()):
             return
         width, height = self.video.size
@@ -866,11 +866,22 @@ class Studio(QWidget):
         capture = getattr(self.video, "capture_size", None)
         if capture:
             fields.insert(0, f"采集 {capture[0]}×{capture[1]}")
-        if fps is not None:
+        if obs is not None:
+            fields.append(f"OBS {obs:.1f} FPS")
+        elif preview is not None:
+            fields.append(f"预览 {preview:.1f} FPS")
+        elif fps is not None:
             fields.append(f"{fps:.1f} FPS")
         self.metrics.setText("  ·  ".join(fields))
-        timing = f"每帧处理 {ms:.0f} 毫秒。" if ms is not None else ""
-        self.metrics.setToolTip(timing + "FPS 为本机处理速度。微信接收的帧率和分辨率可能不同。")
+        details = []
+        if fps is not None and ms is not None:
+            details.append(f"本机每秒处理 {fps:.1f} 帧，平均每帧 {ms:.0f} 毫秒，包含未成功换脸的尝试。")
+        if preview is not None:
+            details.append(f"每秒向预览发布 {preview:.1f} 帧新画面。")
+        if obs is not None:
+            details.append(f"每秒成功写入 OBS 虚拟摄像头 {obs:.1f} 帧新画面。")
+        details.append("新画面不计重复帧、暂停保留的画面和遮挡卡。微信实际接收效果可能不同。")
+        self.metrics.setToolTip("\n".join(details))
 
     def render(self):
         if self.video and self.ticker.isActive():
@@ -1015,6 +1026,8 @@ class Studio(QWidget):
             # Do not start the microphone for a route that no longer exists.
             return
         self.shared = enabled
+        # Discard the previous destination's rate until the new sample arrives.
+        self.show_stats()
         self.send.setEnabled(True)
         self.output_label()
         if enabled:

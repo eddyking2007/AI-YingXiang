@@ -272,14 +272,23 @@ def _profile_tone(face, crop, anchors, photo):
     live, a = _skin_sample(crop, x - side * 4, y - 1)
     base, b = _skin_sample(crop, x - side * 23, y + 3)
     excess = tip - cheek - max(photo, live - base)
-    if excess <= 4:
+    # A red arc on the visible nose wing can be missed by a neutral tip.
+    # Allow some natural flush there even when the photo tip is neutral.
+    wing, wing_light = _skin_sample(face, x - side * 13, y + 2, scale)
+    source, source_light = _skin_sample(crop, x - side * 13, y + 2)
+    natural = max(5., photo + 3, source - base)
+    ring = wing - cheek - natural
+    if excess <= 4 and ring <= 1:
         return face
     strength = _smoothstep((23 - span) / 8) * _smoothstep((abs(yaw) - 9) / 4)
     strength *= _smoothstep((anchors[3:, 1].min() - y - 13) / 3) * _smoothstep(span / 6)
     strength *= _smoothstep((min(skin, light, a, b) - 60) / 60) * _smoothstep((cheek - 6) / 10)
-    strength *= _smoothstep((excess - 4) / 7) * _smoothstep((246 - max(light, skin, a, b)) / 24)
-    amount = np.float32(strength * min(14, (excess - 3) * .80))
-    if amount < .5:
+    strength *= _smoothstep((246 - max(light, skin, a, b)) / 24)
+    amount = np.float32(strength * _smoothstep((excess - 4) / 7) * min(14, (excess - 3) * .80))
+    wing_amount = strength * _smoothstep((ring - 1) / 4) * min(14., .95 * ring)
+    wing_amount *= _smoothstep((min(wing_light, source_light) - 60) / 46)
+    wing_amount *= _smoothstep((246 - max(wing_light, source_light)) / 24)
+    if max(amount, wing_amount) < .5:
         return face
     cx, cy = round(x), round(y)
     box = np.s_[(cy - 16)*scale:(cy + 11)*scale, (cx - 19)*scale:(cx + 19)*scale]
@@ -290,11 +299,17 @@ def _profile_tone(face, crop, anchors, photo):
     v = (np.arange(patch.shape[0], dtype=np.float32)[:, None] + .5) / scale + np.float32(cy - 16.5 - y)
     weight = _smoothstep((u + 18) / 9) * _smoothstep((8 - u) / 6)
     weight = weight * (_smoothstep((v + 15) / 10) * _smoothstep((10 - v) / 6))
-    # Protect neutral highlights, deep folds, clipped channels and vivid makeup.
-    weight *= _smoothstep((warm - np.float32(cheek + 1)) / 9) * _smoothstep((82 - warm) / 18)
-    weight *= _smoothstep((green.astype(np.float32) - .47 * skin) / (.30 * skin))
-    weight *= _smoothstep((250 - cv2.max(blue, red).astype(np.float32)) / 14)
     change = amount * weight
+    if wing_amount >= .5:
+        window = _smoothstep((u + 19) / 4) * _smoothstep((-u - 3) / 5)
+        window = window * (_smoothstep((v + 7) / 6) * _smoothstep((10 - v) / 5))
+        # Limit each pixel to its excess. Never add two corrections at the seam.
+        limit = .95 * np.maximum(warm - np.float32(cheek + natural), 0.)
+        change = np.maximum(change, window * np.minimum(limit, np.float32(wing_amount)))
+    # Protect neutral highlights, deep folds, clipped channels and vivid makeup.
+    change *= _smoothstep((warm - np.float32(cheek + 1)) / 9) * _smoothstep((82 - warm) / 18)
+    change *= _smoothstep((green.astype(np.float32) - .47 * skin) / (.30 * skin))
+    change *= _smoothstep((250 - cv2.max(blue, red).astype(np.float32)) / 14)
     # Approximately orthogonal to the BGR luminance vector.
     delta = cv2.merge((change * .10, change * .32, change * -.67))
     result = face.copy()
