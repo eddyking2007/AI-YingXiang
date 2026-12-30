@@ -1,3 +1,3 @@
 """AI映像 studio."""
 
-__version__ = "0.5.41"
+__version__ = "0.5.42"

@@ -1570,6 +1570,9 @@ def _lip_light(patch, fraction, pos, upper, lower, scale, weight, tone):
     """Soften short dark creases and narrow gaps bracketed by tooth highlights."""
     full = patch
     gray = cv2.cvtColor(full, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    # Approximate oral_profile's exposure reference on the generated
+    # face. Measure above the lips before clipping rows to the opening.
+    light = max(45., cv2.mean(gray[:8 * scale, 6 * scale:-6 * scale])[0])
     local = cv2.blur(gray, (10 * scale + 1, 8 * scale + 1))
     # Corner relief vanishes outside the centre band. Other corrections
     # are zero outside the current lip contours. Preserve the full blur
@@ -1603,19 +1606,26 @@ def _lip_light(patch, fraction, pos, upper, lower, scale, weight, tone):
     middle = ease((pos - upper) / 1.15) * ease((lower - pos) / 1.15)
     inside = middle * ease((edge - 0.015) / 0.15) * ease((gap - 0.7) / 1.8)
     tooth = float(ease((tone[0] - 0.25) / 0.55))
-    depth = float(ease((0.83 - tone[1]) / 0.48))
     row = (pos - upper) / np.maximum(gap, 0.1)
-    start = 0.25 * tooth + 0.36 * float(ease((tone[1] - 0.36) / 0.25))
-    cavity = ease((row - start) / 0.25) * depth
-    deficit = np.clip(gray + lift - 40, 0, 115)
-    # Preserve dim enamel when the lower band has similar luminance.
-    band = ease((tone[1] - 0.31) / 0.21) * ease((0.27 - (tone[0] - tone[1])) / 0.20)
-    cavity *= float(1 - 0.63 * band)
+    # Let the upper band place the tooth edge. Moving the edge AND
+    # deepening the shadow from the same lower sample caused a flash
+    # as the jaw opened between two non-consecutive frames.
+    lower_light = float(ease((tone[1] - .20) / .70))
+    bright = float(ease((tone[0] - .72) / .24))
+    cavity = ease((row - .25 * tooth - .20 * bright) / (.25 + .20 * lower_light))
+    # Preserve dim enamel if both bands are similarly lit. Limit darkening
+    # to the excess over a floor relative to the generated face's exposure.
+    enamel = ease((.25 - (tone[0] - tone[1])) / .21) * ease((tone[1] - .30) / .30)
+    cavity *= float((1 - .72 * enamel) * ease((.84 - tone[1]) / .37))
+    floor = float(np.clip((tone[1] + .06) * light, 40, 180))
+    deficit = np.clip(gray + lift - floor, 0, 115)
+    # Keep contrast between bright tooth ridges in intermediate light.
+    deficit *= 1 - .55 * lower_light * ease((gray - 125) / 100)
     shade = inside * cavity * deficit * 0.90
     # A shadow over enamel needs to lose the blue/green tooth tint too.
     # Keep the channels separate until the final add so each operation
     # reads contiguous planes, including on 4x restored faces.
-    mix = inside * cavity * ease((gray - 47) / 28)
+    mix = inside * cavity * ease((gray - floor - 7) / 28)
     b, g, r = cv2.split(patch.astype(np.float32))
     blue = inc - shade + (-1 - (b - gray)) * mix
     green = inc - 0.10 * delta - shade + (-6 - (g - gray)) * mix

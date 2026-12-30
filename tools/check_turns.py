@@ -35,13 +35,16 @@ def longest_interruption(states, *, include_hold=False):
     return best
 
 
-def report_interruptions(states, fps, *, first=0, frame_step=1):
+def report_interruptions(states, fps, *, first=0, frame_step=1, frames=None):
+    if frames is None:
+        frames = range(first, first + len(states) * frame_step, frame_step)
     for label, include_hold in (("连续保护（含等待确认）", False), ("连续没有新画面（含沿用）", True)):
         start, stop = longest_interruption(states, include_hold=include_hold)
         if stop > start:
-            a, b = first + start * frame_step, first + (stop - 1) * frame_step
+            a, b = frames[start], frames[stop - 1]
+            end = frames[stop] if stop < len(frames) else b + frame_step
             print(f"{label}最长 {stop-start} 帧，位置 {a}–{b}（从 0 开始），"
-                  f"按模拟时钟约 {(stop-start)*frame_step/fps:.3f} 秒")
+                  f"按模拟时钟约 {(end-a)/fps:.3f} 秒")
         else:
             print(label, "0 帧")
 
@@ -734,8 +737,10 @@ class Flicker:
         self.last = None
         self.values = []
         self.motion = []
+        self.frames = []
 
     def observe(self, engine, tick, frame, output, *, frame_step=1):
+        self.frames.append(tick)
         aligned = _alignment(engine, frame) if output is not None else None
         if aligned is None:
             self.last = None
@@ -751,11 +756,32 @@ class Flicker:
         self.last = tick, pair
 
 
+def _skip_list(text):
+    try:
+        return tuple(int(number) for number in text.split(","))
+    except ValueError:
+        raise argparse.ArgumentTypeError("请用英文逗号分隔原片帧号") from None
+
+
+def _check_skips(skip_frames, start, count):
+    # The first and last frames are samples. A skip past the last requested
+    # sample (including a trailing skip) would silently change the schedule.
+    if len(set(skip_frames)) != len(skip_frames):
+        raise ValueError("--skip-frames 包含重复帧号")
+    if any(not start < n < start + count + len(skip_frames) - 1 for n in skip_frames):
+        raise ValueError("--skip-frames 只能跳过首个和最后一个采样帧之间的原片帧")
+
+
 def replay(engine, clip, start, count, fps, mirror, *, observe=None, returns=(), exposure_seed=None, cast=None,
-           flicker=None, frame_step=1):
+           flicker=None, frame_step=1, skip_frames=()):
     """Replay count samples on the source timeline, starting at frame start."""
     if frame_step < 1 or (frame_step != 1 and (flicker is None or returns)):
         raise ValueError("--frame-step 需为正整数，跳帧只适用于 --measure-flicker")
+    if skip_frames:
+        if frame_step != 1 or flicker is None or returns:
+            raise ValueError("--skip-frames 只适用于 --measure-flicker，不能与 --frame-step 同用")
+        _check_skips(skip_frames, start, count)
+    skipped = set(skip_frames)
     camera = cv2.VideoCapture(str(clip))
     waiting = object()
     guard = FrameGuard(waiting)
@@ -763,6 +789,7 @@ def replay(engine, clip, start, count, fps, mirror, *, observe=None, returns=(),
     rng = np.random.default_rng(exposure_seed) if exposure_seed is not None else None
     engine.reset_tracking()
     tick = 0
+    previous = 0
     confirming = False
     last_size = None
     with ExitStack() as stack:
@@ -777,8 +804,9 @@ def replay(engine, clip, start, count, fps, mirror, *, observe=None, returns=(),
             flicker.last = None
         if not camera.isOpened() or (start and not camera.set(cv2.CAP_PROP_POS_FRAMES, start)):
             raise ValueError("无法读取视频或定位到指定帧")
-        for index in range((count - 1) * frame_step + 1):
-            if index % frame_step and rng is None:
+        for index in range((count - 1) * frame_step + 1 + len(skipped)):
+            skip = index % frame_step or start + index in skipped
+            if skip and rng is None:
                 if not camera.grab():
                     raise ValueError(f"视频在第 {start + index} 帧结束或解码失败")
                 continue
@@ -793,12 +821,15 @@ def replay(engine, clip, start, count, fps, mirror, *, observe=None, returns=(),
                 # Advance seeded noise on skipped inputs, exactly as in a
                 # dense run. Only selected frames enter the engine or guard.
                 frame = _vary_exposure(frame, index, rng)
-                if index % frame_step:
+                if skip:
                     continue
             if cast:
                 frame = _vary_cast(frame, index, cast)
+            interval = index - previous
+            tick += interval
+            previous = index
             if flicker is not None:
-                if last_size is not None and (size != last_size or frame_step / fps >= _CAMERA_GAP):
+                if last_size is not None and (size != last_size or interval / fps >= _CAMERA_GAP):
                     engine.reset_tracking()
                     flicker.last = None
                 last_size = size
@@ -827,8 +858,7 @@ def replay(engine, clip, start, count, fps, mirror, *, observe=None, returns=(),
                 observe(frame, result)
             if flicker is not None:
                 flicker.observe(engine, start + index, frame, result if states[-1] == "new" else None,
-                                frame_step=frame_step)
-            tick += frame_step
+                                frame_step=interval or frame_step)
     return states, failures, np.percentile(times, [50, 95]).round(2).tolist()
 
 
@@ -974,8 +1004,11 @@ def main(argv=None):
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--count", type=int, help="采样帧数，跳过的原片帧不计入")
     parser.add_argument("--fps", type=float, default=12, help="模拟输入帧率，跳帧前的原片帧率，默认 12")
-    parser.add_argument("--frame-step", type=int, default=1, metavar="N",
-                        help="仅用于 --measure-flicker，每 N 帧取一帧，默认 1")
+    sampling = parser.add_mutually_exclusive_group()
+    sampling.add_argument("--frame-step", type=int, default=1, metavar="N",
+                          help="仅用于 --measure-flicker，每 N 帧取一帧，默认 1")
+    sampling.add_argument("--skip-frames", type=_skip_list, default=(), metavar="N,M,...",
+                          help="仅用于 --measure-flicker，跳过指定原片帧号（从 0 开始，英文逗号分隔）")
     parser.add_argument("--mirror", action="store_true")
     parser.add_argument("--cast", choices=["warm", "cool", "alternate"],
                         help="模拟偏暖、偏冷或每三帧切换一次的光线，只用于视频回放")
@@ -1036,6 +1069,13 @@ def main(argv=None):
         args.count = 35 if args.sweep_edges else 60
     if not args.clip.is_file() or args.start < 0 or args.count < 1 or not 0 < args.fps <= 240:
         parser.error("需要本地视频、非负起始帧、正帧数和 0 到 240 之间的模拟帧率")
+    if args.skip_frames:
+        if not args.measure_flicker:
+            parser.error("--skip-frames 只适用于 --measure-flicker")
+        try:
+            _check_skips(args.skip_frames, args.start, args.count)
+        except ValueError as error:
+            parser.error(str(error))
     returns = sorted(set(args.return_at))
     end = args.start + args.count
     if returns and (returns[0] <= args.start or any(
@@ -1127,7 +1167,10 @@ def main(argv=None):
         print("模拟色温变化", args.cast)
     flicker = Flicker() if args.measure_flicker else None
     diagnostic = {}
-    if flicker is not None:
+    if args.skip_frames:
+        diagnostic = {"flicker": flicker, "skip_frames": args.skip_frames}
+        print(f"输入 {args.fps:g} fps，跳过原片帧号", sorted(args.skip_frames))
+    elif flicker is not None:
         diagnostic = {"flicker": flicker, "frame_step": args.frame_step}
         last = args.start + (args.count - 1) * args.frame_step
         print(f"原片第 {args.start}–{last} 帧，每 {args.frame_step} 帧取一帧，"
@@ -1140,20 +1183,28 @@ def main(argv=None):
     print(engine.provider, "profile", engine._profile is not None, "expression", engine._mesh is not None,
           "render ms p50/p95", ms)
     print(summarize(states), "reasons", dict(failures))
-    report_interruptions(states, args.fps, first=args.start if flicker is not None else 0, frame_step=args.frame_step)
+    if args.skip_frames:
+        print("实际采样帧号（从 0 开始）", flicker.frames)
+        report_interruptions(states, args.fps, frames=flicker.frames)
+    else:
+        report_interruptions(states, args.fps, first=args.start if flicker is not None else 0, frame_step=args.frame_step)
     print("new +, hold =, confirming ?, cover -")
     print("".join(dict(new="+", hold="=", confirm="?", cover="-")[x] for x in states))
     if flicker is not None:
         values = flicker.values
         print(f"原片运动补偿后可测 {len(values)}/{args.count - 1} 对相邻帧")
+        if args.skip_frames:
+            previous = dict(zip(flicker.frames[1:], flicker.frames))
+            print("有效原片帧对", [(previous[i], i) for i, _ in values])
         if not values:
             return 1
         for title, series in (("合成引入的灰度变化", values),
                               ("原片和合成画面的运动差异（128×128 对齐区域内的像素）", flicker.motion)):
             peak, maximum = max(series, key=lambda row: row[1])
+            before = previous[peak] if args.skip_frames else peak - args.frame_step
             errors = [value for _, value in series]
             print(f"{title}，平均 {np.mean(errors):.3f}，P95 {np.percentile(errors, 95):.3f}，"
-                  f"最大 {maximum:.3f}，第 {peak - args.frame_step} → {peak} 帧。")
+                  f"最大 {maximum:.3f}，第 {before} → {peak} 帧。")
         print("仅供同一片段和采样间隔对照。遮挡、光照和缺少纹理都会影响运动估计。")
         return 0
     if returns:

@@ -94,6 +94,44 @@ def _far_side_conflict(shape, primary, gate, first, second):
             and np.linalg.norm(first[near] - second[near], axis=1).max() < .08 * height)
 
 
+def _inside_proposal(row, center, half, zoom):
+    # Require all five features in the proposed window, allowing half
+    # a pixel of rounding on the primary detector's input grid.
+    landmarks = row[4:14].reshape(5, 2)
+    if (np.abs(landmarks - center) > half + .5 * zoom).any():
+        return False
+    start, size = row[:2], row[2:4]
+    overlap = np.minimum(start + size, center + half) - np.maximum(start, center - half)
+    area = np.maximum(overlap, 0).prod()
+    return area > .30 * (size.prod() + 4 * half.prod() - area)
+
+
+def _alternate_window(frame, scores, valid, lo, hi, i, scale, offset):
+    # Several weak detections of the same blank surface can outrank a
+    # real small face. Check texture only for disjoint windows, with a
+    # fixed budget even in a noisy frame. Texture never vetoes a frame.
+    candidates = np.flatnonzero(valid & ((lo >= hi[i]) | (hi <= lo[i])).any(1))
+    if not candidates.size:
+        return None
+    shortlist = candidates[np.argsort(-scores[candidates])[:16]]
+
+    def detail(j):
+        x0, y0 = ((lo[j] - offset) / scale).astype(int)
+        x1, y1 = ((hi[j] - offset) / scale).astype(int)
+        roi = frame[y0:y1, x0:x1]
+        if not roi.size:
+            return 0.
+        return scores[j] * cv2.meanStdDev(roi)[1].mean()
+
+    # An extra inference needs a clear advantage over the first window.
+    best, pick = 2 * detail(i), None
+    for j in shortlist:
+        value = detail(j)
+        if value > best:
+            best, pick = value, j
+    return pick
+
+
 class ProfileCheck:
     """One auxiliary detector per video worker. Each pass sets its input size."""
 
@@ -123,7 +161,7 @@ class ProfileCheck:
     def reject_distant(self, frame, outputs, side, points, scale, offset):
         """Confirm a separate small face without changing primary landmarks."""
         # Inspect one- to four-cell proposals on SCRFD's finest grid.
-        # Weak scores only nominate a window. Leave the live threshold and
+        # Weak scores only nominate windows. Leave the live threshold and
         # the landmark average unchanged, even for a weak duplicate.
         stride = 8
         scores = outputs[0].ravel()
@@ -143,34 +181,41 @@ class ProfileCheck:
                  & (hi > lo).all(1) & (span >= stride) & (span <= 4 * stride))
         if not valid.any():
             return
-        i = np.argmax(np.where(valid, scores[idx], 0))
-        # One fixed-size crop of the original pixels, with one face width
-        # of surrounding context. Never reuse weak landmarks for alignment.
-        zoom = 64 / span[i]
-        center = (lo[i] + hi[i]) / 2 - offset
-        matrix = np.column_stack((np.eye(2) * (zoom * scale), 64 - center * zoom))
-        patch = cv2.warpAffine(frame, matrix, (128, 128), borderMode=cv2.BORDER_REPLICATE)
-        self.detector.setInputSize((128, 128))
-        _, rows = self.detector.detect(patch)
-        if rows is None:
-            return
-        # A separate detector must pass its normal confidence and overlap
-        # the proposed window at its usual duplicate-suppression threshold.
-        half = (hi[i] - lo[i]) * (.5 * zoom)
-        for row in rows:
-            if not np.isfinite(row).all():
-                raise ValueError("背景人脸检测结果无效")
-            # A large nearby face can spill into the crop and overlap the
-            # proposed box. Its eyes, nose and mouth must all fall inside
-            # the proposal, allowing half a pixel on SCRFD's input grid.
-            landmarks = row[4:14].reshape(5, 2)
-            if row[14] < .60 or (np.abs(landmarks - 64) > half + .5 * zoom).any():
-                continue
-            start, size = row[:2], row[2:4]
-            overlap = np.minimum(start + size, 64 + half) - np.maximum(start, 64 - half)
-            area = np.maximum(overlap, 0).prod()
-            if area > .30 * (size.prod() + 4 * half.prod() - area):
-                raise ValueError("检测到多张人脸，请保持单人入镜")
+
+        def inspect_window(i):
+            """Return False only if the detector saw no face at all."""
+            zoom = 64 / span[i]
+            middle = (lo[i] + hi[i]) / 2
+            matrix = np.column_stack((np.eye(2) * (zoom * scale), 64 - (middle - offset) * zoom))
+            patch = cv2.warpAffine(frame, matrix, (128, 128), borderMode=cv2.BORDER_REPLICATE)
+            self.detector.setInputSize((128, 128))
+            _, rows = self.detector.detect(patch)
+            if rows is None:
+                return False
+            for row in rows:
+                if not np.isfinite(row).all():
+                    raise ValueError("背景人脸检测结果无效")
+                if row[14] < .60:
+                    continue
+                if _inside_proposal(row, 64, (hi[i] - lo[i]) * (.5 * zoom), zoom):
+                    raise ValueError("检测到多张人脸，请保持单人入镜")
+                # On a very small face one anchor can cut off a feature.
+                # Only a strong confirmation may use another whole box
+                # around the same centre. Never combine partial boxes.
+                if row[14] >= .82:
+                    nearby = valid & (lo <= middle).all(1) & (hi >= middle).all(1)
+                    nearby[i] = False
+                    for j in np.flatnonzero(nearby):
+                        center = 64 + ((lo[j] + hi[j]) / 2 - middle) * zoom
+                        if _inside_proposal(row, center, (hi[j] - lo[j]) * (.5 * zoom), zoom):
+                            raise ValueError("检测到多张人脸，请保持单人入镜")
+            return True
+
+        first = np.argmax(np.where(valid, scores[idx], 0))
+        if not inspect_window(first):
+            second = _alternate_window(frame, scores[idx], valid, lo, hi, first, scale, offset)
+            if second is not None:
+                inspect_window(second)
 
     def reject_multiple(self, frame, *, workers=None):
         """Veto a distant second face without accepting any new location."""
