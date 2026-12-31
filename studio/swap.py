@@ -24,7 +24,7 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 
-from . import expression, mesh_model, stubble, temporal
+from . import contour, expression, mesh_model, stubble, temporal
 from .glints import remove_glints
 from .motion import DimEye, ProfileSeam, Registration, match_exposure, side_view
 from .occlusion import ObscuredFace, draw_foreground, foreground
@@ -749,7 +749,8 @@ def _match_light(face, crop, profile=None):
     fade = cv2.LUT(alpha, fade_curve)
     mask = np.rint(alpha * (1 - 0.94 * fade * edge)).astype(np.uint8)
     mask = _temple_mask(toned, crop, mask, residual, profile)
-    return toned, _forehead_mask(toned, crop, mask, profile)
+    mask = _forehead_mask(toned, crop, mask, profile)
+    return toned, contour.follow_turn(toned, crop, mask, _soft_alpha(), profile)
 
 
 @lru_cache(maxsize=1)
@@ -1622,7 +1623,7 @@ class SwapEngine:
             lower = gap < height
             if (self._live_side != _LIVE_CPU or max(w, h) < 1.5 * min(w, h)
                     or np.rint(height) <= 48
-                    or (lower and (primary is None or not lower_clearance(points, frame.shape, height)))
+                    or (lower and (primary is None or not lower_clearance(points, frame.shape, height, hint=True)))
                     or height * (448 if edge else 512) < 32 * max(w, h)):
                 raise
             retry = self._inset_alignment(frame, points, can_confirm=can_confirm, padded=edge)
@@ -2153,15 +2154,18 @@ class SwapEngine:
             if obstruction is not None:
                 face = draw_foreground(face, obstruction)
             else:
+                face = contour.orbital_detail(face, anchors)
                 gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
                 span = anchors[1, 0] - anchors[0, 0]
                 shift = abs(anchors[2, 0] - anchors[:2, 0].mean())
                 turn = _smoothstep((34-span)/7) * _smoothstep((shift-4)/6)
                 face, field = temporal.stabilize(face, gray, previous, turn=float(turn))
+                face, shade = contour.steady(face, gray, mask, anchors, previous)
             result = _composite(frame_bgr, face, matrix, mask, prepared=background)
             if obstruction is None:
                 self._registration = Registration.remember(crop, points, matrix, frame_bgr.shape)
                 self._registration.tone = field
+                self._registration.contour_shade = shade
                 self._registration.rendered = anchors
                 self._registration.residual = residual
                 self._registration.smile = smile

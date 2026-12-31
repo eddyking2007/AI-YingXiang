@@ -78,7 +78,7 @@ def agree(primary, other):
     return (primary + other) * np.float32(0.5)
 
 
-def lower_clearance(points, shape, height):
+def lower_clearance(points, shape, height, *, hint=False):
     """An upright, narrow profile with only the chin near the bottom edge."""
     h, w = shape[:2]
     x, y = points.T
@@ -86,9 +86,12 @@ def lower_clearance(points, shape, height):
     # below the lips in the aligned crop. Keep the full margin elsewhere.
     # The narrow-eye and size checks also require the independent
     # foreground and small-background tests in _live_alignment.
+    # For the coarse hint, count the last pixel to its outer edge.
+    # Independent refinement must still clear its centre.
+    bottom = h - 1 - y.max() + (.5 if hint else 0)
     return (min(x.min(), w - 1 - x.max(), y.min()) >= height
             and y[3:].mean() - y[:2].mean() >= .85 * height
-            and h - 1 - y.max() >= .75 * height
+            and bottom >= .75 * height
             and np.linalg.norm(points[1] - points[0]) < .4 * height
             and height * 512 >= 32 * max(w, h))
 
@@ -196,6 +199,26 @@ def _alternate_window(frame, scores, valid, lo, hi, i, scale, offset):
 
 class _NoseBoundary(ValueError):
     """One strong face, but the nose misses its side by at most one sample."""
+
+
+def _flat_window(frame, row, ratio):
+    """Only nominate an inconsistent, nearly textureless weak box for review."""
+    x, y, w, h = row[:4]
+    if row[14] >= .02 or min(w, h) < 16 or h < 24:
+        return False
+    points = row[4:14].reshape(5, 2) - (x, y)
+    # Eye and nose measurements in the box, a lip well below it.
+    if ((points[:3] < 0).any() or (points[:3] > (w, h)).any()
+            or points[3:, 1].max() <= 1.1 * h):
+        return False
+    left, top = np.floor(row[:2] / ratio).astype(int)
+    right, bottom = np.ceil((row[:2] + row[2:4]) / ratio).astype(int)
+    if left < 0 or top < 0 or right > frame.shape[1] or bottom > frame.shape[0]:
+        return False
+    patch = frame[top:bottom, left:right]
+    return (patch.min() > 3 and patch.max() < 252
+            and cv2.meanStdDev(patch)[1].max() <= 4
+            and np.ptp(patch, axis=(0, 1)).max() <= 20)
 
 
 class ProfileCheck:
@@ -348,6 +371,44 @@ class ProfileCheck:
             self.reject_multiple(frame, workers=workers, returning=points[2], max_side=640)
         return points
 
+    def _confirm_single(self, frame, first, suspect, ratio, threshold, workers):
+        """Require the same strong face and no separate boxes in a denser full view."""
+        if first[14] < .8:
+            return False
+        h, w = frame.shape[:2]
+        scale = 960 / max(h, w)
+        size = (round(w * scale), round(h * scale))
+        # Low contrast can also conceal a real person. Expand the contrast
+        # in a four-face-wide window. Even a weak proposal here vetoes.
+        center = (suspect[:2] + suspect[2:4] / 2) / ratio
+        zoom = 48 * ratio / max(suspect[2:4])
+        if (center < 96 / zoom).any() or (center + 96 / zoom >= [w, h]).any():
+            return False
+        matrix = np.column_stack((np.eye(2) * zoom, 96 - center * zoom))
+        patch = cv2.warpAffine(frame, matrix, (192, 192))
+        contrast = cv2.equalizeHist(cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY))
+        try:
+            self.detector.setScoreThreshold(.01)
+            self.detector.setInputSize((192, 192))
+            _, local = self.detector.detect(cv2.cvtColor(contrast, cv2.COLOR_GRAY2BGR))
+            if local is not None:
+                return False
+            self.detector.setInputSize(size)
+            _, rows = self.detector.detect(_reduce(frame, *size, workers))
+        finally:
+            self.detector.setScoreThreshold(threshold)
+        if rows is None or not np.isfinite(rows).all():
+            return False
+        strong = rows[rows[:, 14] >= threshold]
+        if len(strong) != 1 or strong[0, 14] < .8:
+            return False
+        x, y, w, h = strong[0, :4]
+        delta = strong[0, 4:14] - first[4:14] * (scale / ratio)
+        if np.linalg.norm(delta.reshape(5, 2), axis=1).max() > .10 * max(w, h):
+            return False
+        return all(u < x + w and x < u + a and v < y + h and y < v + b
+                   for u, v, a, b in rows[:, :4])
+
     def reject_multiple(self, frame, *, workers=None, returning=None, max_side=768, small_background=False):
         """Veto a distant second face without accepting any new location."""
         h, w = frame.shape[:2]
@@ -371,17 +432,42 @@ class ProfileCheck:
                 return
             if rows is None or not np.isfinite(rows).all():
                 raise ValueError("未能确认单人入镜")
+            # A pair of separated high-scoring boxes can both fall just
+            # short of the usual threshold. Veto even if neither qualifies
+            # to supply landmarks. Overlapping proposals may be one face.
+            plausible = rows[rows[:, 14] >= .8 * threshold, :4]
+            if len(plausible) > 1:
+                starts = plausible[:, :2]
+                ends = starts + plausible[:, 2:]
+                if np.any(starts.max(0) >= ends.min(0)):
+                    raise ValueError("请保持单人入镜")
             strong = rows[rows[:, 14] >= threshold]
             if returning is None and not len(strong):
                 return
             if len(strong) != 1:
                 raise ValueError("请保持单人入镜")
             x, y, bw, bh = strong[0, :4]
-            for u, v, a, b in rows[:, :4]:
+            suspect = None
+            for row in rows:
+                u, v, a, b = row[:4]
                 if u < x + bw and x < u + a and v < y + bh and y < v + b:
                     continue
-                if 8 <= max(a, b) <= 32:
+                # A small background face can cross the four-cell limit
+                # after blending into dark hair. Include one more grid cell
+                # only at twice the weak proposal threshold.
+                span = max(a, b)
+                if small_background and 32 < span <= 40 and row[14] >= .02:
                     raise ValueError("请保持单人入镜")
+                if 8 <= span <= 32:
+                    if (small_background and returning is None and max_side == 768
+                            and max(h, w) >= 960 and suspect is None
+                            and _flat_window(frame, row, ratio)):
+                        suspect = row
+                        continue
+                    raise ValueError("请保持单人入镜")
+            if suspect is not None and not self._confirm_single(
+                    frame, strong[0], suspect, ratio, threshold, workers):
+                raise ValueError("请保持单人入镜")
             if returning is None:
                 return
             nx, ny = returning * ratio

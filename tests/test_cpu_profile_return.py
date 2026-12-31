@@ -105,6 +105,22 @@ class CpuProfileReturnTests(TestCase):
             self.engine._locate_live(self.frame)
         self.check.reject_multiple.assert_not_called()
 
+    def test_last_half_pixel_is_for_the_hint_only(self):
+        # At a 100 px eye-to-mouth distance the last pixel covers the
+        # requested 75 px clearance, but its centre falls short by .25.
+        hint = self.profile + [0, 294.25]
+        for refined, valid in ((self.wider + [0, 294], True),
+                               (self.wider + [0, 294.25], False)):
+            self.engine._locate.side_effect = [hint, hint]
+            self.check.confirm.side_effect = [None, refined]
+            if valid:
+                points, _, _ = self.engine._locate_live(self.frame)
+                np.testing.assert_array_equal(points, refined)
+            else:
+                with self.assertRaises(swap.DetectionMiss):
+                    self.engine._locate_live(self.frame)
+        self.check.reject_multiple.assert_called_once()
+
     def test_lower_return_does_not_retry_a_missing_nose_or_second_person(self):
         hint, result = self.profile + [0, 289], self.wider + [0, 289]
         for error in (profile._NoseBoundary("框外"), ValueError("多人")):
@@ -203,3 +219,82 @@ class CpuProfileReturnTests(TestCase):
         self.check.reject_multiple.side_effect = ValueError("多人")
         with self.assertRaisesRegex(ValueError, "多人"):
             self.engine._locate_live(self.frame)
+
+
+class WeakBackgroundTests(TestCase):
+    def setUp(self):
+        self.frame = np.full((720, 1280, 3), 100, np.uint8)
+        self.check = profile.ProfileCheck.__new__(profile.ProfileCheck)
+        self.detector = self.check.detector = Mock()
+        self.detector.getScoreThreshold.return_value = .60
+        self.rows = np.float32([
+            [100, 70, 92, 160, 131, 123, 156, 123, 148, 152, 133, 184, 154, 184, .86],
+            [401, 233, 20, 30, 408, 245, 414, 245, 408, 252, 407, 267, 413, 262, .012],
+        ])
+        self.dense = self.rows[:1].copy()
+        self.dense[:, :14] *= 1.25
+
+    def verify(self, *, local=None, dense=None):
+        self.detector.detect.side_effect = [(None, self.rows), (None, local), (None, dense)]
+        self.check.reject_multiple(self.frame, small_background=True)
+
+    def test_only_a_clear_local_window_and_same_single_face_restore_output(self):
+        self.verify(dense=self.dense)
+        self.assertEqual([c.args[0] for c in self.detector.setInputSize.call_args_list],
+                         [(768, 432), (192, 192), (960, 540)])
+        self.detector.setScoreThreshold.assert_called_with(.60)
+
+    def test_separate_large_faces_just_below_threshold_veto_but_duplicates_do_not(self):
+        self.rows[1, 2:4] = (80, 110)
+        for score in (.59, .88):
+            self.rows[:, 14] = (score, .59)
+            with self.assertRaisesRegex(ValueError, "单人"):
+                self.verify()
+            self.detector.setScoreThreshold.assert_called_with(.60)
+        self.rows[1, :2] = self.rows[0, :2] + 8
+        self.verify()
+        self.rows[:, 14] = .59
+        self.verify()
+
+    def test_never_ignore_other_observations_or_shifted_foreground(self):
+        moved = self.dense.copy()
+        moved[:, 8] += 25
+        for dense in (None, moved, np.vstack((self.dense, self.rows[1]))):
+            with self.assertRaisesRegex(ValueError, "单人"):
+                self.verify(dense=dense)
+            self.detector.setScoreThreshold.assert_called_with(.60)
+        with self.assertRaisesRegex(ValueError, "单人"):
+            self.verify(local=self.rows[1:], dense=self.dense)
+        self.detector.setScoreThreshold.assert_called_with(.60)
+
+    def test_valid_geometry_texture_and_stronger_proposals_remain_vetoes(self):
+        original = self.rows.copy()
+        for index, value in ((11, 261), (14, .03), (1, 2)):
+            self.rows[:] = original
+            self.rows[1, index] = value
+            with self.assertRaisesRegex(ValueError, "单人"):
+                self.verify(dense=self.dense)
+        self.rows[:] = original
+        self.frame[403:412, 675:690] = 128
+        with self.assertRaisesRegex(ValueError, "单人"):
+            self.verify(dense=self.dense)
+        self.assertEqual(self.detector.detect.call_count, 4)
+
+    def test_hair_can_expand_a_small_background_face_beyond_four_cells(self):
+        self.rows[1, 14] = .022
+        for height in (32.4, 34.3, 40.):
+            self.rows[1, 3] = height
+            with self.assertRaisesRegex(ValueError, "单人"):
+                self.verify(dense=self.dense)
+        self.assertEqual(self.detector.detect.call_count, 3)
+
+    def test_recheck_is_not_available_to_two_suspects_or_nose_confirmation(self):
+        self.detector.detect.return_value = None, self.rows
+        with self.assertRaisesRegex(ValueError, "单人"):
+            self.check.reject_multiple(self.frame, returning=np.array([234, 250]))
+        other = self.rows[1].copy()
+        other[[0, 4, 6, 8, 10, 12]] += 128
+        self.rows = np.vstack((self.rows, other))
+        with self.assertRaisesRegex(ValueError, "单人"):
+            self.verify(dense=self.dense)
+        self.assertEqual(self.detector.detect.call_count, 2)

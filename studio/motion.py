@@ -309,6 +309,7 @@ class Registration:
     smile: tuple[float, float, float] | None = None
     stubble_edges: np.ndarray | None = None
     tone: np.ndarray | None = None
+    contour_shade: np.ndarray | None = None
 
     @classmethod
     def remember(cls, crop, points, matrix, shape):

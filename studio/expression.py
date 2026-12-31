@@ -189,10 +189,26 @@ def _photo_eye_shading(crop, points, index, band):
     return None
 
 
-def _dim_iris(net, crop, face, anchors, eye, shading, dim):
+def _dim_disc(iris):
+    """Project a photo's relative iris tone into the open-lid shading grid."""
+    # A disc contains neither lids nor sclera. Fade to a modest lift of the
+    # generated exposure, letting the measured lids clip the disc vertically.
+    x, y = _grid(33, 65, 1)
+    u, v = (x - 32) / 14, (y - 18) / 15
+    smooth = cv2.GaussianBlur(iris, (0, 0), 4.)
+    tone = cv2.remap(smooth, 15 + 15*u, 15 + 15*v, cv2.INTER_LINEAR,
+                     borderMode=cv2.BORDER_REPLICATE)
+    centre = np.median(iris[10:21, 10:21])
+    return .81 + (.6 * centre + .4 * tone - .81) * ease((1.35 - np.hypot(u, v)) / .92)
+
+
+def _dim_iris(net, crop, face, anchors, eye, shading, dim, *, iris=None):
     """Follow the visible eye in deep shadow, reusing only photo contrast."""
     i, weight, _, (opened, live) = eye
     span = anchors[1, 0] - anchors[0, 0]
+    disc_only = shading is None
+    if disc_only and (iris is None or (dim is not None and dim.sample is None)):
+        return face
     confidence = _dim_opening(crop, live, i, anchors[i], opened)
     if confidence > 0 and dim is not None and dim.sample is not None and dim.sample[0] == i:
         confidence = dim.sample[2]
@@ -203,10 +219,21 @@ def _dim_iris(net, crop, face, anchors, eye, shading, dim):
     # tends towards the middle of a foreshortened eye.
     a, b = live[_ENDS[i]]
     probe = live.copy()
-    probe[:, 1] += .10 * np.linalg.norm(b - a)
-    position, _ = _iris_position(_eye_strip(crop, probe, i))
+    width = np.linalg.norm(b - a)
+    probe[:, 1] += .10 * width
+    position, dip = _iris_position(_eye_strip(crop, probe, i))
     centre = (live[468 + 5*i, 0] - a[0]) / (b[0] - a[0])
     strength *= ease((.36 - abs(position - centre)) / .09)
+    if disc_only:
+        # With only a photo disc, require a matching trough on two current
+        # scans. A previous confident frame cannot rescue lost contrast.
+        probe[:, 1] = live[:, 1] + .065 * width
+        line = _eye_strip(crop, probe, i)
+        check, contrast = _iris_position(line)
+        strength *= ease((.12 - abs(position - check)) / .07)
+        strength *= ease((min(dip, contrast) - 2) / 2)
+        strength *= ease((float(line.mean()) - 55) / 18)
+        strength *= ease((.28 - abs(position - centre)) / .08)
     if strength < .04:
         return face
     small = cv2.resize(face, (128, 128), interpolation=cv2.INTER_AREA)
@@ -235,14 +262,21 @@ def _dim_iris(net, crop, face, anchors, eye, shading, dim):
     strength *= visible * ease((.43 - gap) / .09)
     strength *= ease((level - 53) / 19) * ease((122 - level) / 21)
     strength *= ease((.32 - present / max(1., level)) / .10)
+    if disc_only:
+        # Only restore a false squint. Keep the generated iris when it is
+        # already distinct, even if the photo would add more contrast.
+        strength *= ease((opened - gap - .045) / .06) * ease((12 - present) / 6)
     if strength < .04:
         return face
+    if disc_only:
+        shading = _dim_disc(iris)
+        strength *= .72
     return _shade_opening(face, points, i, shading, centre, position, level, gap, opened,
-                          strength, dim=dim)
+                          strength, dim=dim, disc_only=disc_only)
 
 
 def _shade_opening(face, points, i, shading, centre, position, level, gap, opened, strength,
-                   *, dim=None, dark_photo=False):
+                   *, dim=None, dark_photo=False, disc_only=False):
     left, right = points[_ENDS[i]]
     dx, dy = right - left
     width = np.hypot(dx, dy)
@@ -252,7 +286,7 @@ def _shade_opening(face, points, i, shading, centre, position, level, gap, opene
         return face
     if dim is not None and dim.sample is not None and dim.sample[0] == i:
         position = dim.gaze(i, opened, position)
-    fraction = .70 * centre + .30 * position if dark_photo else .32 * centre + .68 * position
+    fraction = .70 * centre + .30 * position if dark_photo or disc_only else .32 * centre + .68 * position
     x = left[0] + fraction * dx
     # Restrict shading to the measured lids. Outside the iris, gently
     # remove excess skin colour without painting a white sclera.
@@ -269,8 +303,11 @@ def _shade_opening(face, points, i, shading, centre, position, level, gap, opene
     clipped = np.float32(ease((np.mean(shading <= .24) - .20) / .20))
     radius = np.hypot((2.26 + .17 * clipped) * u, (1.61 + .05 * clipped) * v)
     mask = ease((1.16 - radius) / .55)
-    tone = cv2.remap(shading, 32 + (76 + 2 * clipped) * (xx + x0 - x) / width, 18 + 17 * v,
-                     cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    # A lower-strip gaze estimate can promote coordinates to float64.
+    # OpenCV requires both remap grids to be single precision.
+    map_x = np.float32(32 + (76 + 2 * clipped) * (xx + x0 - x) / width)
+    map_y = np.float32(18 + 17 * v)
+    tone = cv2.remap(shading, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     light = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)[..., None]
     if dark_photo:
         # Heavy makeup can join the lashes to the iris in the photograph.
@@ -414,8 +451,9 @@ def profile_iris(net, crop, face, anchors, eye, irises, *, dim=None):
     reference = irises.get(1 - i if paired else i)
     if reference is None or (paired and reference.iris is None):
         return face
-    if not paired and span < 22 and reference.dim is not None:
-        result = _dim_iris(net, crop, face, anchors, eye, reference.dim, dim)
+    if span < 22:
+        shading = None if paired else reference.dim
+        result = _dim_iris(net, crop, face, anchors, eye, shading, dim, iris=reference.iris)
         if result is not face:
             return result
     dark_photo = reference.iris is None

@@ -174,6 +174,16 @@ class IrisTests(TestCase):
         self.assertLess(at(.75), at(1.))
         self.assertEqual(at(1.25), at(1.40))
 
+    def test_dark_photo_accepts_subpixel_gaze_from_lower_scan(self):
+        for i in (0, 1):
+            a, x, p, live, ref, narrow, target = self.dark_reference(i)
+            # A faint dip on the lash line is confirmed slightly below it.
+            # The agreement weight promotes the subpixel gaze to float64.
+            with patch.object(ex, "_profile_measure", return_value=(.16, narrow)), \
+                    patch.object(ex, "_iris_position", side_effect=[(.5, 8.), (.55, 18.)]):
+                out = ex.profile_iris(None, live, target, a, (i, 1., .17, (.375, p)), ref)
+            self.assertLess(int(out[52, x, 1]), int(target[52, x, 1]))
+
     def test_dark_photo_does_not_open_blinks_or_cover_an_existing_pupil(self):
         for i in (0, 1):
             a, x, p, live, ref, narrow, target = self.dark_reference(i)

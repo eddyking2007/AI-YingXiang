@@ -37,6 +37,57 @@ def shaded_reference(points, x, index):
 
 
 class LowLightTests(TestCase):
+    def test_single_photo_iris_follows_a_faint_gaze_only_inside_the_opening(self):
+        for i in (0, 1):
+            a, p, image, face, _ = dim_scene(i)
+            x = int(a[i, 0])
+            other = int(p[468 + 5*(1-i), 0])
+            refs = ex.photo_irises(2 * shaded_reference(p, other, 1-i), p)
+            self.assertEqual(set(refs), {1 - i})
+            original = refs[1 - i].iris.copy()
+            for scale in (1, 4):
+                target = face.repeat(scale, 0).repeat(scale, 1)
+                saved = target.copy()
+                for dx in (-2, 0, 2):
+                    points = p.copy()
+                    points[468 + 5*i, 0] += dx
+                    live = (i, 1., .2, (.27, points))
+                    with patch.object(ex, "_profile_measure", return_value=(.14, p)):
+                        out = ex.profile_iris(None, np.roll(image, dx, axis=1), target, a, live, refs)
+                    position, dip = ex._iris_position(ex._eye_strip(out, p, i))
+                    self.assertAlmostEqual(position, .5 + dx / 14, delta=.06)
+                    self.assertGreater(dip, 10)
+                    self.assertLess(dip, 24)
+                    outside = np.ones(out.shape[:2], bool)
+                    outside[48*scale:57*scale, (x-8)*scale:(x+9)*scale] = False
+                    np.testing.assert_array_equal(out[outside], saved[outside])
+                    np.testing.assert_array_equal(target, saved)
+                    np.testing.assert_array_equal(refs[1 - i].iris, original)
+
+    def test_dim_disc_requires_current_evidence_despite_previous_good_frame(self):
+        a, p, image, face, _ = dim_scene(0)
+        x = int(a[0, 0])
+        refs = ex.photo_irises(2 * shaded_reference(p, int(p[473, 0]), 1), p)
+        visible = face.copy()
+        visible[49:56, x-2:x+3] = 50
+        disagree = p.copy()
+        disagree[ex._TOP[1]] = disagree[ex._BOTTOM[1]]
+        for frame, points, target, opened, gap in (
+            (image, p, visible, .27, .14),
+            (image, p, face, .10, .14),
+            (image, p, face, .27, .245),
+            (image, disagree, face, .27, .14),
+            (image - 45, p, face, .27, .14),
+            (np.full_like(image, 92), p, face, .27, .14),
+        ):
+            history = DimEye(SimpleNamespace(rigid=1., dim_eye=(0, .27, 1.), dim_position=.5))
+            history.observe(0, opened, 1.)
+            with patch.object(ex, "_profile_measure", return_value=(gap, p)):
+                out = ex.profile_iris(None, frame, target, a, (0, 1., .2, (opened, points)),
+                                      refs, dim=history)
+            self.assertIs(out, target)
+            self.assertIsNone(history.position)
+
     def test_one_dim_prediction_needs_same_open_eye_and_steady_gaze(self):
         for i in (0, 1):
             a, p, image, face, _ = dim_scene(i)
