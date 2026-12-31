@@ -578,6 +578,37 @@ def _profile_chroma(face, crop, anchors, reference):
     return out
 
 
+def _corner_notch(patch, projected, u, v, width, skin, photo, scale):
+    """Limit a localized green-black dot where a closed lip meets the cheek."""
+    support = _smoothstep((14 - width) / 4) * _smoothstep((min(photo) - .54) / .15)
+    support *= _smoothstep((skin - 42) / 25)
+    if not support:
+        return 0., 0.
+    # A small green defect can be several pixels inward and above the
+    # landmark, so it vanishes in an area average across the corner.
+    b, g, r = cv2.split(patch.astype(np.float32))
+    green = cv2.GaussianBlur(np.minimum(g - b, g - r), (0, 0), .50 * scale)
+    if green.max() <= 1:
+        return 0., 0.
+    # Require lighter neighbours along both axes. A crease that continues
+    # in either direction is left intact.
+    kernel = np.ones((1, 6 * scale + 1), np.uint8)
+    dip = cv2.min(cv2.morphologyEx(projected, cv2.MORPH_BLACKHAT, kernel),
+                  cv2.morphologyEx(projected, cv2.MORPH_BLACKHAT, kernel.T))
+    peak = _smoothstep((green - 1) / 3) * _smoothstep((dip - 15) / 16)
+    stain = cv2.dilate(peak, np.ones((4 * scale + 1,) * 2, np.uint8))
+    stain = cv2.GaussianBlur(stain, (0, 0), .55 * scale)
+    area = _smoothstep((u + 2) / 2) * _smoothstep((min(width - .5, 8) - u) / 2)
+    area = area * _smoothstep((6 - abs(v)) / 2) * stain * support
+    area *= _smoothstep((projected / skin - .20) / .12) * _smoothstep((.91 - projected / skin) / .18)
+    area *= _smoothstep((12 - (r - g)) / 10)
+    lift = area * np.clip((dip - 6) * .75, 0, 36)
+    # A warm lift below adds .47 in red minus green per unit. Keep
+    # the colour adjustment separate to avoid leaving a narrow green rim.
+    warmth = area * np.clip((g - r + 9) / .47, 0, 39)
+    return lift, warmth
+
+
 def _profile_corner(face, anchors, photo=None, *, crop=None):
     """Relieve a dark pit at the visible end after the frontal correction fades."""
     span = anchors[1, 0] - anchors[0, 0]
@@ -656,14 +687,18 @@ def _profile_corner(face, anchors, photo=None, *, crop=None):
                                  (tone + .10) * light)
             remaining = np.maximum(0, ceiling - gray - lift)
             lift += outer * (8 * np.tanh(remaining / 9)) * strength * confidence
+            projected = gray + lift
+            pit, warmth = _corner_notch(patch, projected, u, v, width, light, photo, scale)
+            pit *= strength * confidence
+            warmth *= strength * confidence
             seam = _seam_support(crop, anchors)
             if seam > 0:
-                projected = gray + lift
                 closed = strength * confidence * seam
-                warmth = _lower_lip_light(live, projected, u, v, width, cheek, light, photo)
-                warmth *= closed
-                lift += warmth
+                lower = _lower_lip_light(live, projected, u, v, width, cheek, light, photo) * closed
+                warmth = np.maximum(warmth, lower)
+                pit = np.maximum(pit, lower)
                 lift += closed * _cheek_shadow(patch, live, projected, u, v, width, photo)
+            lift += pit
     if lift.max() < 0.5:
         return face
     result = face.copy()

@@ -28,7 +28,7 @@ from . import expression, mesh_model, stubble, temporal
 from .glints import remove_glints
 from .motion import DimEye, ProfileSeam, Registration, match_exposure, side_view
 from .occlusion import ObscuredFace, draw_foreground, foreground
-from .profile import ProfileCheck, _RESIZE_STRIPS, _reduce
+from .profile import ProfileCheck, _RESIZE_STRIPS, _reduce, covered_feature
 from .profile_render import (
     _far_eye, _lash_dot, _nose_motion, _profile_corner, _profile_edge, _profile_lip,
     _corner_colour, _profile_chroma,
@@ -1464,8 +1464,15 @@ class SwapEngine:
         # eyes or the nose supplies no evidence of a clear return.
         gap = np.minimum(points, np.array(frame.shape[1::-1]) - 1 - points).min()
         height = np.linalg.norm(points[3:].mean(0) - points[:2].mean(0))
-        if gap < 1.5 * height:
-            anchors = points[:3] @ matrix[:, :2].T + matrix[:, 2]
+        deep_profile = (height * 512 >= 32 * max(frame.shape[:2])
+                        and np.linalg.norm(points[1] - points[0]) < .4 * height)
+        edge = gap < 1.5 * height
+        if not (edge or deep_profile):
+            return points, crop, matrix
+        anchors = points @ matrix[:, :2].T + matrix[:, 2]
+        if deep_profile and covered_feature(crop, anchors):
+            raise ObscuredFace("面部遮挡过多，请移开遮挡物")
+        if edge:
 
             def clipped(point):
                 patch = cv2.getRectSubPix(crop, (9, 9), tuple(point))
@@ -1474,11 +1481,9 @@ class SwapEngine:
             if clipped(anchors[2]) or (clipped(anchors[0]) and clipped(anchors[1])):
                 if int(crop.max()) - int(crop.min()) > 60:
                     raise ObscuredFace("面部遮挡过多，请移开遮挡物")
-        elif (height * 512 >= 32 * max(frame.shape[:2])
-              and np.linalg.norm(points[1] - points[0]) < .4 * height):
+        else:
             # In a deep profile only one eye and lip corner are visible.
             # Check the original pixels even after colour-corrected detection.
-            anchors = points @ matrix[:, :2].T + matrix[:, 2]
             near = int(anchors[2, 0] < anchors[:2, 0].mean())
             for index in (near, 2, 3 + near):
                 patch = cv2.getRectSubPix(crop, (9, 9), tuple(anchors[index]))

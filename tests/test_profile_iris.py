@@ -29,6 +29,92 @@ def eye_scene(index=1):
 
 
 class IrisTests(TestCase):
+    def dark_reference(self, i):
+        anchors, x, pts, _, live, photo = eye_scene(i)
+        # Both sides of the reflected observation support an open lid.
+        _, _, other, *_ = eye_scene(1 - i)
+        pts += other
+        # Only the relative shading map survives the low exposure.
+        ref = ex.photo_irises(np.rint(.39 * photo).astype(np.uint8), pts)
+        self.assertIsNone(ref[i].iris)
+        self.assertIsNotNone(ref[i].dim)
+        narrow = pts.copy()
+        narrow[ex._TOP[i], 1] = 50.7
+        narrow[ex._BOTTOM[i], 1] = 53.3
+        target = np.full_like(live, (100, 114, 136))
+        return anchors, x, pts, live, ref, narrow, target
+
+    def test_dark_photo_supplies_contrast_only_with_live_opening_and_gaze(self):
+        for i in (0, 1):
+            a, x, p, live, ref, narrow, target = self.dark_reference(i)
+            original = ref[i].dim.copy()
+            for scale in (1, 4):
+                face = cv2.resize(target, (128 * scale,) * 2)
+                before = face.copy()
+                with patch.object(ex, "_profile_measure", return_value=(.16, narrow)):
+                    out = ex.profile_iris(None, live, face, a, (i, 1., .17, (.375, p)), ref)
+                # A visible pupil should not become a black spot.
+                ratio = float(out[52 * scale, x * scale, 1]) / target[52, x, 1]
+                self.assertGreater(ratio, .70)
+                self.assertLess(ratio, .92)
+                _, dip = ex._iris_position(ex._eye_strip(out, narrow, i))
+                self.assertGreater(dip, 10)
+                self.assertLess(dip, 30)
+                safe = np.ones(face.shape[:2], bool)
+                safe[46*scale:59*scale, (x-10)*scale:(x+11)*scale] = False
+                np.testing.assert_array_equal(out[safe], face[safe])
+                np.testing.assert_array_equal(face, before)
+                np.testing.assert_array_equal(ref[i].dim, original)
+
+    def test_dark_photo_uses_current_exposure_but_limits_bright_flashes(self):
+        a, x, p, live, ref, narrow, target = self.dark_reference(1)
+
+        def at(gain):
+            frame = cv2.convertScaleAbs(live, alpha=gain)
+            with patch.object(ex, "_profile_measure", return_value=(.16, narrow)):
+                out = ex.profile_iris(None, frame, target, a, (1, 1., .17, (.375, p)), ref)
+            return int(out[52, x, 1])
+
+        self.assertLess(at(.75), at(1.))
+        self.assertEqual(at(1.25), at(1.40))
+
+    def test_dark_photo_does_not_open_blinks_or_cover_an_existing_pupil(self):
+        for i in (0, 1):
+            a, x, p, live, ref, narrow, target = self.dark_reference(i)
+            disagree = p.copy()
+            disagree[ex._TOP[1-i]] = disagree[ex._BOTTOM[1-i]]
+            glance = p.copy()
+            glance[468+5*i, 0] = x + 5
+            for src, points, face, opened, gap in (
+                (live, p, target, .08, .16),
+                (live, disagree, target, .375, .16),
+                (live, glance, target, .375, .16),
+                (target, p, target, .375, .16),
+                (live, p, live, .375, .16),
+                (live, p, target, .375, .06),
+                (live, p, target, .375, .36),
+            ):
+                with patch.object(ex, "_profile_measure", return_value=(gap, narrow)):
+                    out = ex.profile_iris(None, src, face, a, (i, 1., .17, (opened, points)), ref)
+                self.assertIs(out, face)
+
+    def test_gaze_rejects_scan_jitter_without_delaying_a_glance(self):
+        a, x, p, face, live, photo = eye_scene()
+        ref = ex.photo_irises(photo, p)
+
+        def center(dip, landmark):
+            points = p.copy()
+            points[473, 0] = x + landmark * 16
+            with patch.object(ex, "_profile_measure", return_value=(.27, p)), \
+                    patch.object(ex, "_profile_gaze", return_value=(.5 + dip, 25, 1.)):
+                output = ex.profile_iris(None, live, face, a, (1, 1., .17, (.375, points)), ref)
+            diff = (face - output).sum(axis=(0, 2))
+            self.assertGreater(diff.sum(), 0)
+            return np.average(np.arange(128) - x, weights=diff)
+
+        self.assertLess(abs(center(.05, 0) - center(-.05, 0)), .6)
+        self.assertGreater(center(.12, .12) - center(-.12, -.12), 2.8)
+
     def test_lower_scan_confirms_faint_gaze_only_at_the_same_position(self):
         for i in (0, 1):
             _, _, points, _, frame, _ = eye_scene(i)

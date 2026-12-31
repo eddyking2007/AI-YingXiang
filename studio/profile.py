@@ -78,6 +78,46 @@ def agree(primary, other):
     return (primary + other) * np.float32(0.5)
 
 
+def covered_feature(crop, anchors):
+    """Find a small, flat panel crossing the visible eye, nose or lip."""
+    near = int(anchors[2, 0] < anchors[:2, 0].mean())
+    for i in (near, 2, 3 + near):
+        # A landmark can fall on the interpolated edge of the object.
+        # Allow one pixel of uncertainty without crossing a sharp edge.
+        patch = cv2.getRectSubPix(crop, (45, 45), tuple(anchors[i]))
+        centre = patch[22, 22].astype(float)
+        for u, v in ((22, 22), (21, 22), (23, 22), (22, 21), (22, 23)):
+            tone = patch[v, u].astype(float)
+            if np.max(np.abs(tone - centre)) > 20:
+                continue
+            core = patch[v-4:v+5, u-4:u+5]
+            lo, hi = tuple(tone - 5), tuple(tone + 5)
+            similar = cv2.inRange(core, lo, hi)
+            if cv2.countNonZero(similar) * 2 > similar.size:
+                break
+        else:
+            continue
+        # Require a distinct, enclosed object. Flat shadows, a dark frame
+        # border and a uniform exposure change can all pass the core test.
+        flat = cv2.morphologyEx(cv2.inRange(patch, lo, hi), cv2.MORPH_OPEN, None)
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(flat)
+        label = int(labels[v, u])
+        if not label:
+            continue
+        x, y, w, h, area = stats[label]
+        if x == 0 or y == 0 or x + w == 45 or y + h == 45:
+            continue
+        obj = cv2.compare(labels, label, cv2.CMP_EQ)
+        _, (a, b), _ = cv2.minAreaRect(cv2.findNonZero(obj))
+        if min(a, b) < 8 or area < .80 * (a + 1) * (b + 1):
+            continue
+        ring = cv2.dilate(obj, None, iterations=5) - cv2.dilate(obj, None, iterations=2)
+        similar = cv2.inRange(patch, tuple(tone - 20), tuple(tone + 20))
+        if cv2.countNonZero(similar & ring) < .5 * cv2.countNonZero(ring):
+            return True
+    return False
+
+
 def _far_side_conflict(shape, primary, gate, first, second):
     """Both strong observations agree on the visible side but widen the hidden one."""
     height, visible = gate

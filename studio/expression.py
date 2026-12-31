@@ -237,6 +237,12 @@ def _dim_iris(net, crop, face, anchors, eye, shading, dim):
     strength *= ease((.32 - present / max(1., level)) / .10)
     if strength < .04:
         return face
+    return _shade_opening(face, points, i, shading, centre, position, level, gap, opened,
+                          strength, dim=dim)
+
+
+def _shade_opening(face, points, i, shading, centre, position, level, gap, opened, strength,
+                   *, dim=None, dark_photo=False):
     left, right = points[_ENDS[i]]
     dx, dy = right - left
     width = np.hypot(dx, dy)
@@ -246,7 +252,8 @@ def _dim_iris(net, crop, face, anchors, eye, shading, dim):
         return face
     if dim is not None and dim.sample is not None and dim.sample[0] == i:
         position = dim.gaze(i, opened, position)
-    x = left[0] + (.32 * centre + .68 * position) * dx
+    fraction = .70 * centre + .30 * position if dark_photo else .32 * centre + .68 * position
+    x = left[0] + fraction * dx
     # Restrict shading to the measured lids. Outside the iris, gently
     # remove excess skin colour without painting a white sclera.
     scale = len(face) // 128
@@ -265,7 +272,18 @@ def _dim_iris(net, crop, face, anchors, eye, shading, dim):
     tone = cv2.remap(shading, 32 + (76 + 2 * clipped) * (xx + x0 - x) / width, 18 + 17 * v,
                      cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     light = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)[..., None]
-    target = level * (.43 + .88 * tone + .09 * clipped * (.82 - tone))
+    if dark_photo:
+        # Heavy makeup can join the lashes to the iris in the photograph.
+        # Taper the clipped centre towards the photo's own lighter flanks.
+        # This suppresses isolated bright notches along the lower lid.
+        disc = np.hypot(5.8 * (xx + x0 - x) / width, 2.15 * (v + .05))
+        center = np.median(shading[13:20, 29:36])
+        flank = np.float32(np.percentile(shading[12:24, 10:55], 88))
+        ramp = center + (flank - center) * ease((disc - .65) / .60)
+        tone = .46 * cv2.GaussianBlur(tone, (0, 0), .21 * scale) + .54 * ramp
+        target = level * .57 * (1 + tone)
+    else:
+        target = level * (.43 + .88 * tone + .09 * clipped * (.82 - tone))
     change = target[..., None] - light - .58 * (patch - light)
     result = face.copy()
     result[region] = cv2.add(face[region], (.71 * strength * mask)[..., None] * change, dtype=cv2.CV_8U)
@@ -334,6 +352,36 @@ def _iris_deficit(band, level, present, span, aperture, position):
     return max(missing, support)
 
 
+def _dark_photo_eye(crop, face, eye, shading, centre, position, points, aperture, band, strength):
+    """Use relative shading only when the visible eye has lost its centre."""
+    i, _, _, (opened, live) = eye
+    # Check the other half of the reflected eye measurement. A blink or
+    # a disagreement in the current frame must cancel the correction.
+    mirrored = live.copy()
+    mirrored[:, 0] *= 1.10
+    other = _lid_gap(mirrored, 1 - i)
+    if other is None or min(opened, other) <= .23:
+        return face
+    strength *= ease((.08 - abs(opened - other)) / .04)
+    strength *= ease((min(opened, other) - .23) / .05)
+    strength *= ease((opened - aperture - .025) / .045) * ease((aperture - .10) / .035)
+    # Ignore the dark outer corners but protect any existing central iris.
+    trough = np.minimum(band[5:18], band[23:36]) - band[14:27]
+    level = float(band.mean())
+    strength *= ease((18 - float(trough.max())) / 4)
+    strength *= ease((8 - float(trough[4:9].max())) / 8)
+    strength *= ease((level - 70) / 26) * ease((158 - level) / 30)
+    if strength < .04:
+        return face
+    # The first pass sometimes darkens one side more than the other.
+    # Follow the live exposure within a narrow range of the generated
+    # eye. No appearance or colour from the camera enters the texture.
+    exposure = float(_eye_strip(crop, live, i).mean())
+    level = float(np.clip(.94 * exposure, .93 * level, 1.16 * level))
+    return _shade_opening(face, points, i, shading, centre, position, level, aperture, opened,
+                          .94 * strength, dark_photo=True)
+
+
 def profile_iris(net, crop, face, anchors, eye, irises, *, dim=None):
     """Restore missing contrast inside a washed-out, open synthetic eye."""
     if eye is None or not irises:
@@ -347,11 +395,22 @@ def profile_iris(net, crop, face, anchors, eye, irises, *, dim=None):
         result = _dim_iris(net, crop, face, anchors, eye, reference.dim, dim)
         if result is not face:
             return result
-    if reference.iris is None:
+    dark_photo = reference.iris is None
+    if dark_photo and (reference.dim is None or span >= 20):
         return face
     position, contrast, gaze_weight = _profile_gaze(crop, live, i, opened, span)
     strength = weight * ease((opened - .21) / .07) * ease((31 - span) / 4)
     strength *= gaze_weight
+    # The darkest dip can jump between adjacent pixel columns in a
+    # turn. Use the subpixel iris landmark only if it agrees with the
+    # measured dip. A glance need not wait for a previous frame.
+    left, right = live[_ENDS[i]]
+    if right[0] <= left[0]:
+        return face
+    centre = (live[468 + 5*i, 0] - left[0]) / (right[0] - left[0])
+    match = ease((.16 - abs(position - centre)) / .07) * ease((20 - span) / 4)
+    if dark_photo:
+        strength *= match * ease((.21 - abs(position - .5)) / .07)
     if strength < .04:
         return face
     small = cv2.resize(face, (128, 128), interpolation=cv2.INTER_AREA)
@@ -360,6 +419,9 @@ def profile_iris(net, crop, face, anchors, eye, irises, *, dim=None):
         return face
     aperture, points = synthetic
     band = _eye_strip(face, points, i)
+    if dark_photo:
+        return _dark_photo_eye(crop, face, eye, reference.dim, centre, position,
+                               points, aperture, band, strength)
     _, present = _iris_position(band)
     level = float(band[12:29].mean())
     # When turning back into shadow, a washed-out sclera can be dimmer
@@ -381,7 +443,7 @@ def profile_iris(net, crop, face, anchors, eye, irises, *, dim=None):
     dx, dy = right - left
     width = np.hypot(dx, dy)
     top, bottom = points[_TOP[i]], points[_BOTTOM[i]]
-    cx = left[0] + position * dx
+    cx = left[0] + (position + .8 * match * (centre - position)) * dx
     cy = (top[:, 1] + bottom[:, 1]).mean() * .5
     if not (10 <= width <= 24 and dx > .85*width and 16 < cx < 112 and 24 < cy < 80):
         return face
@@ -402,7 +464,11 @@ def profile_iris(net, crop, face, anchors, eye, irises, *, dim=None):
     centre = float(np.median(reference.iris[10:21, 10:21]))
     shading = .35 * shading + .65 * centre
     shading *= 1 - .23 * ease((centre - .32) / .30) * ease((.72 - radius) / .46)
-    lid = ease((1.34 - np.abs(v) / (.5 * width * aperture)) / .68)
+    # A subpixel change in lid height should not cut a straight line
+    # through the restored disc at a steep angle.
+    foreshortened = ease((20 - span) / 4)
+    height = np.abs(v) / (.5 * width * aperture)
+    lid = ease((1.34 + .14 * foreshortened - height) / (.68 + .35 * foreshortened))
     mask *= lid
     light = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
     mask *= ease((light - (level - 62)) / 56)
@@ -412,6 +478,9 @@ def profile_iris(net, crop, face, anchors, eye, irises, *, dim=None):
     # Some bright outputs have a turquoise cast. Limit desaturation to
     # the same opening and leave the skin and actual lash line alone.
     tint = .78 * strength * lid * ease((cyan - 4) / 24) * ease((1.72 - radius) / .68)
+    green = tone[..., 1] - np.maximum(tone[..., 2], tone[..., 0])
+    fringe = .86 * foreshortened * lid * ease(green / 11) * ease((2.25 - radius) / .86)
+    tint = np.maximum(tint, strength * fringe)
     tone += (light[..., None] - tone) * tint[..., None]
     # Avoid an abrupt black spot when the photograph clips the pupil to
     # the luminance floor. Use a fixed bound per photo, independent of pose.
