@@ -29,6 +29,102 @@ def eye_scene(index=1):
 
 
 class IrisTests(TestCase):
+    def single_iris(self, i):
+        a, x, p, white, live, _ = eye_scene(i)
+        _, _, second, _, _, photo = eye_scene(1 - i)
+        p += second
+        ref = ex.photo_irises(photo, second)
+        self.assertEqual(set(ref), {1 - i})
+        white[49:56, x-4:x+5] = (155, 190, 153)
+        return a, x, p, white, live, ref
+
+    def test_one_photo_iris_restores_a_blank_open_eye_and_keeps_a_glint(self):
+        for i in (0, 1):
+            a, x, p, white, live, ref = self.single_iris(i)
+            shading = ref[1 - i].iris.copy()
+            for scale in (1, 4):
+                face = cv2.resize(white, (128 * scale,) * 2, interpolation=cv2.INTER_NEAREST)
+                glint = (51 * scale, (x + 1) * scale)
+                face[glint] = (250, 255, 246)
+                original = face.copy()
+                with patch.object(ex, "_profile_measure", return_value=(.32, p)):
+                    out = ex.profile_iris(None, live, face, a, (i, 1., .17, (.375, p)), ref)
+                blue, green, red = map(int, out[52 * scale, x * scale])
+                self.assertLess(green, 150)
+                self.assertLess(green - max(blue, red), 10)
+                np.testing.assert_array_equal(out[glint], original[glint])
+                np.testing.assert_array_equal(out[:48*scale], original[:48*scale])
+                np.testing.assert_array_equal(out[57*scale:], original[57*scale:])
+                np.testing.assert_array_equal(face, original)
+                np.testing.assert_array_equal(ref[1 - i].iris, shading)
+
+    def test_other_photo_eye_never_reverses_or_holds_the_live_gaze(self):
+        for i in (0, 1):
+            a, x, p, white, live, ref = self.single_iris(i)
+            for shift in (-2, -1, 0, 1, 2, -2):
+                points = p.copy()
+                points[468 + 5*i, 0] += shift
+                frame = live.copy()
+                frame[49:56, x-6:x+7] = 177
+                frame[49:56, x+shift-1:x+shift+2] = 71
+                with patch.object(ex, "_profile_measure", return_value=(.32, p)):
+                    out = ex.profile_iris(None, frame, white, a, (i, 1., .17, (.375, points)), ref)
+                change = white[..., 1].astype(float) - out[..., 1]
+                center = np.average(np.arange(128) - x, weights=change.sum(axis=0))
+                self.assertAlmostEqual(center, shift, delta=.5)
+
+    def test_paired_iris_requires_clear_gaze_and_two_open_lid_readings(self):
+        for i in (0, 1):
+            a, x, p, white, live, ref = self.single_iris(i)
+            disagree = p.copy()
+            disagree[ex._TOP[1 - i]] = disagree[ex._BOTTOM[1 - i]]
+            glance = p.copy()
+            glance[468 + 5 * i, 0] += 4
+            glare = live.copy()
+            glare[49:56, x-4:x-1] = 255
+            for src, points, face, opened, gap in (
+                (live, p, white, .08, .32),
+                (live, disagree, white, .375, .32),
+                (live, glance, white, .375, .32),
+                (glare, p, white, .375, .32),
+                (white, p, white, .375, .32),
+                (live, p, live, .375, .32),
+                (live, p, white, .375, .12),
+                (live, p, white // 2, .375, .32),
+            ):
+                with patch.object(ex, "_profile_measure", return_value=(gap, p)):
+                    out = ex.profile_iris(None, src, face, a, (i, 1., .17, (opened, points)), ref)
+                self.assertIs(out, face)
+
+    def test_corner_shadow_does_not_switch_paired_iris_on_and_off(self):
+        for side in (-1, 1):
+            scan = np.full(41, 160, np.float32)
+            scan[20 + 8 * side] = 126
+            for offset in np.linspace(-.05, .05, 11):
+                self.assertEqual(ex._paired_deficit(scan, .5 + offset), 1.)
+            scan[19:22] = 112
+            self.assertEqual(ex._paired_deficit(scan, .5), 0.)
+
+    def test_paired_iris_returns_gradually_after_a_blink_during_a_turn(self):
+        for i in (0, 1):
+            a, x, p, white, live, ref = self.single_iris(i)
+            a[1 - i, 0] += (1 - 2*i) * 12
+            # Both corners of the eye are visible again.
+            white[49:56, x-6:x+7] = (155, 190, 153)
+            eye = (i, 1., .25, (.375, p))
+            levels = []
+            for gap in (.07, .13, .23):
+                with patch.object(ex, "_profile_measure", return_value=(gap, p)):
+                    out = ex.profile_iris(None, live, white, a, eye, ref)
+                    levels.append(int(out[52, x, 1]))
+            self.assertEqual(levels[0], int(white[52, x, 1]))
+            self.assertGreater(levels[0], levels[1])
+            self.assertGreater(levels[1], levels[2])
+            # At this angle an off-centre iris is no longer a corner shadow.
+            white[49:56, x+3:x+5] = 142
+            with patch.object(ex, "_profile_measure", return_value=(.23, p)):
+                self.assertIs(ex.profile_iris(None, live, white, a, eye, ref), white)
+
     def dark_reference(self, i):
         anchors, x, pts, _, live, photo = eye_scene(i)
         # Both sides of the reflected observation support an open lid.

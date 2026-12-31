@@ -58,6 +58,17 @@ class ProfilePanelTests(TestCase):
         crop[81:100, 61:80] = 150
         self.locate(crop)
 
+    def test_corner_pushed_just_outside_a_small_panel(self):
+        for tone in (0, 90, 255):
+            crop = self.crop.copy()
+            # The visible corner is at x=70. The panel ends at x=68,
+            # leaving an interpolated pixel and the estimated lip clear.
+            crop[84:96, 57:69] = tone
+            for mirror in (False, True):
+                with self.subTest(tone=tone, mirror=mirror):
+                    with self.assertRaises(swap.ObscuredFace):
+                        self.locate(crop, mirror=mirror)
+
     def test_checks_original_pixels_after_colour_corrected_detection(self):
         original = self.crop.copy()
         original[81:99, 61:79] = (65, 92, 71)

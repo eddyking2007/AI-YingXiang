@@ -78,13 +78,35 @@ def agree(primary, other):
     return (primary + other) * np.float32(0.5)
 
 
+def lower_clearance(points, shape, height):
+    """An upright, narrow profile with only the chin near the bottom edge."""
+    h, w = shape[:2]
+    x, y = points.T
+    # Three quarters of the eye-to-mouth span leaves about 30 pixels
+    # below the lips in the aligned crop. Keep the full margin elsewhere.
+    # The narrow-eye and size checks also require the independent
+    # foreground and small-background tests in _live_alignment.
+    return (min(x.min(), w - 1 - x.max(), y.min()) >= height
+            and y[3:].mean() - y[:2].mean() >= .85 * height
+            and h - 1 - y.max() >= .75 * height
+            and np.linalg.norm(points[1] - points[0]) < .4 * height
+            and height * 512 >= 32 * max(w, h))
+
+
 def covered_feature(crop, anchors):
     """Find a small, flat panel crossing the visible eye, nose or lip."""
     near = int(anchors[2, 0] < anchors[:2, 0].mean())
-    for i in (near, 2, 3 + near):
+    lip = anchors[3 + near]
+    probes = [anchors[near], anchors[2], lip]
+    # A covered corner can be pushed just beyond the object's sharp edge.
+    # Probe up to two pixels towards the mouth, staying on the visible
+    # side even in profile. Keep the same size, fill and contrast checks.
+    inward = anchors[4 - near] - lip
+    probes.append(lip + inward * (2 / max(8., np.linalg.norm(inward))))
+    for point in probes:
         # A landmark can fall on the interpolated edge of the object.
         # Allow one pixel of uncertainty without crossing a sharp edge.
-        patch = cv2.getRectSubPix(crop, (45, 45), tuple(anchors[i]))
+        patch = cv2.getRectSubPix(crop, (45, 45), tuple(point))
         centre = patch[22, 22].astype(float)
         for u, v in ((22, 22), (21, 22), (23, 22), (22, 21), (22, 23)):
             tone = patch[v, u].astype(float)

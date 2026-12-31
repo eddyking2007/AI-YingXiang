@@ -73,6 +73,51 @@ class CpuProfileReturnTests(TestCase):
         self.assertEqual(shifted.kwargs, dict(inset=True, phase=8))
         self.assertEqual(self.engine._live_side, 320)
 
+    def test_lower_return_verifies_nose_then_checks_the_whole_background(self):
+        # The mouth is 80 px from the bottom, with 100 px between eyes
+        # and lips. Keep ordinary CPU live sampling on the first pass.
+        hint, result = self.profile + [0, 289], self.wider + [0, 289]
+        self.engine._locate.side_effect = [hint, hint]
+        self.check.confirm.side_effect = [None, result]
+        # Non-flat pixels at every anchor avoid simulating an occluder.
+        self.frame[::2] = 229
+        points, _, _ = self.engine._live_alignment(self.frame, view=self.frame)
+        np.testing.assert_array_equal(points, result)
+        self.assertEqual([c.args[1] for c in self.engine._locate.call_args_list], [320, 416])
+        nose, background = self.check.reject_multiple.call_args_list
+        self.assertIs(nose.args[0], self.frame)
+        self.assertEqual(nose.kwargs["max_side"], 704)
+        np.testing.assert_array_equal(nose.kwargs["returning"], result[2])
+        self.assertIs(background.args[0], self.frame)
+        self.assertEqual(background.kwargs, dict(small_background=True))
+
+    def test_lower_return_requires_margin_on_both_estimates(self):
+        hint = self.profile + [0, 289]
+        for unsafe in (hint + [0, 6], hint - [320, 0], self.profile - [0, 175]):
+            self.engine._locate.side_effect = [unsafe]
+            self.check.confirm.side_effect = [None]
+            with self.assertRaises(swap.DetectionMiss):
+                self.engine._locate_live(self.frame)
+        # Consistent but now just too close to the bottom after refinement.
+        self.engine._locate.side_effect = [hint, hint]
+        self.check.confirm.side_effect = [None, self.wider + [0, 295]]
+        with self.assertRaises(swap.DetectionMiss):
+            self.engine._locate_live(self.frame)
+        self.check.reject_multiple.assert_not_called()
+
+    def test_lower_return_does_not_retry_a_missing_nose_or_second_person(self):
+        hint, result = self.profile + [0, 289], self.wider + [0, 289]
+        for error in (profile._NoseBoundary("框外"), ValueError("多人")):
+            self.check.reject_multiple.reset_mock()
+            self.check.reject_multiple.side_effect = error
+            self.engine._locate.side_effect = [hint, hint]
+            self.check.confirm.side_effect = [None, result]
+            with self.assertRaisesRegex(ValueError, str(error)) as raised:
+                self.engine._locate_live(self.frame)
+            self.assertEqual(isinstance(raised.exception, swap.DetectionMiss),
+                             isinstance(error, profile._NoseBoundary))
+            self.check.reject_multiple.assert_called_once()
+
     def test_subpixel_box_miss_cannot_render_or_hide_a_second_face(self):
         check = self.engine._profile = profile.ProfileCheck.__new__(profile.ProfileCheck)
         check.detector = Mock()

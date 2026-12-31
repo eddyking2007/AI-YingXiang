@@ -49,6 +49,93 @@ def predict(live, face, anchors, *estimates, history=None):
 
 
 class ProfileCloseTests(TestCase):
+    def test_false_teeth_on_a_closed_profile_even_if_the_mesh_spans_both_lips(self):
+        for scale in (1, 4):
+            for mirror in (False, True):
+                for row in (91, 93):
+                    with self.subTest(scale=scale, mirror=mirror, row=row):
+                        anchors, live, face = scene(mirror=mirror)
+                        start = 55 if mirror else 62
+                        face[face[..., 1] == 24] = (81, 87, 146)
+                        face[row:row+3, start:start+10] = (174, 181, 196)
+                        big = cv2.resize(face, (128*scale,)*2, interpolation=cv2.INTER_NEAREST)
+                        saved = big.copy()
+                        state = ProfileSeam(None)
+                        out = predict(live, big, anchors, mesh(.3), mesh(13, y=94.), history=state)
+                        self.assertIsNotNone(state.sample)
+                        self.assertGreater(state.sample[-1], .9)
+                        small = cv2.resize(out, (128, 128), interpolation=cv2.INTER_AREA)
+                        strip = small[89:96, start+2:start+8, 1]
+                        self.assertLess(np.percentile(strip, 95), 135)
+                        np.testing.assert_array_equal(out[:70*scale], saved[:70*scale])
+                        np.testing.assert_array_equal(big, saved)
+
+    def test_big_gap_needs_both_a_closed_camera_and_pale_band_between_warm_lips(self):
+        anchors, live, face = scene()
+        for camera, width, colour, opening, gap in (
+            (None, 2, (164, 181, 194), .4, 13.),
+            (None, 9, (149, 168, 229), .4, 13.),
+            (None, 9, (164, 181, 194), 5., 13.),
+            (None, 9, (164, 181, 194), .4, 17.),
+            ((174, 190, 199), 9, (164, 181, 194), .4, 13.),
+            ((17, 23, 52), 9, (164, 181, 194), .4, 13.),
+        ):
+            with self.subTest(camera=camera, width=width, colour=colour, opening=opening, gap=gap):
+                current, rendered = live.copy(), face.copy()
+                if camera is not None:
+                    current[91:94, 61:69] = camera
+                rendered[89:95, 59:74] = (81, 87, 146)
+                rendered[91:94, 63:63+width] = colour
+                state = ProfileSeam(None)
+                out = predict(current, rendered, anchors, mesh(opening), mesh(gap), history=state)
+                self.assertIsNone(state.sample)
+                np.testing.assert_array_equal(rendered, out)
+
+    def test_bright_profile_requires_a_narrow_crease_and_outer_lip_confirmation(self):
+        anchors, live, face = scene()
+        anchors[1, 0] = 69
+        live[88:97, 60:70] = (101, 125, 157)
+        live[91:93, 60:70] = (66, 77, 112)
+        teeth = face.copy()
+        teeth[89:95, 59:74] = (81, 87, 146)
+        teeth[91:94, 63:72] = (164, 181, 194)
+        still = ProfileSeam(None)
+        out = predict(live, teeth, anchors, mesh(1.), mesh(9.), history=still)
+        self.assertIsNotNone(still.sample)
+        self.assertLess(out[92, 66, 1], 130)
+        # A new opening overrides any history, even with a stationary head.
+        for width, colour, gap, rendered in (
+            (2, (66, 77, 112), 3., teeth),
+            (2, (66, 77, 112), 1., face),
+            (5, (66, 77, 112), 1., teeth),
+            (5, (78, 89, 124), 1., teeth),
+            (2, (92, 92, 94), 1., teeth),
+            (2, (190, 196, 209), 1., teeth),
+            (2, (13, 16, 46), 1., teeth),
+        ):
+            with self.subTest(width=width, colour=colour, gap=gap):
+                camera = live.copy()
+                camera[91:91+width, 60:70] = colour
+                state = ProfileSeam(SimpleNamespace(rigid=1., seam=still.sample))
+                current = predict(camera, rendered, anchors, mesh(gap), mesh(9.), history=state)
+                self.assertIsNone(state.sample)
+                np.testing.assert_array_equal(current, rendered)
+
+    def test_bright_crease_survives_a_turn_without_a_cut_at_the_profile_boundary(self):
+        anchors, live, face = scene()
+        live[88:97, 60:70] = (101, 125, 157)
+        live[91:93, 60:70] = (66, 77, 112)
+        face[89:95, 59:74] = (81, 87, 146)
+        face[91:94, 63:72] = (164, 181, 194)
+        levels = []
+        for span in range(13, 31):
+            anchors[:2, 0] = [64 - span / 2, 64 + span / 2]
+            result = predict(live, face, anchors, mesh(1.), mesh(9.))
+            levels.append(float(result[91:94, 65:70, 1].mean()))
+        self.assertLess(max(levels[:11]), 100)
+        self.assertLess(max(abs(np.diff(levels))), 40)
+        self.assertEqual(levels[-1], 181)
+
     def test_stationary_seam_needs_independent_evidence_in_this_frame(self):
         for mirror in (False, True):
             anchors, live, face = scene(mirror=mirror)

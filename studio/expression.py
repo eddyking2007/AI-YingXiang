@@ -321,8 +321,8 @@ def photo_irises(crop, points):
     return result or None
 
 
-def _profile_gaze(crop, live, i, opened, span):
-    position, contrast = _iris_position(_eye_strip(crop, live, i))
+def _profile_gaze(crop, live, i, opened, span, *, band=None):
+    position, contrast = _iris_position(_eye_strip(crop, live, i) if band is None else band)
     # A thin eyelid can obscure the pupil on the first scan line. Cross-check
     # just below it when both the eye opening and the first scan support it.
     gaze_weight = ease((contrast - 10) / 8)
@@ -352,18 +352,38 @@ def _iris_deficit(band, level, present, span, aperture, position):
     return max(missing, support)
 
 
-def _dark_photo_eye(crop, face, eye, shading, centre, position, points, aperture, band, strength):
-    """Use relative shading only when the visible eye has lost its centre."""
-    i, _, _, (opened, live) = eye
+def _open_lid_agreement(live, i, opened):
     # Check the other half of the reflected eye measurement. A blink or
     # a disagreement in the current frame must cancel the correction.
     mirrored = live.copy()
     mirrored[:, 0] *= 1.10
     other = _lid_gap(mirrored, 1 - i)
-    if other is None or min(opened, other) <= .23:
-        return face
-    strength *= ease((.08 - abs(opened - other)) / .04)
-    strength *= ease((min(opened, other) - .23) / .05)
+    if other is None:
+        return 0.
+    return ease((.08 - abs(opened - other)) / .04) * ease((min(opened, other) - .23) / .05)
+
+
+def _paired_deficit(band, gaze):
+    """Check the expected iris, independent of the shadow in the eye corner."""
+    # Scan a soft window around the live gaze. A genuine iris dips below
+    # both flanks. Average each flank over a tenth of the eye width so
+    # one glint or a ringing edge cannot substitute for a bright flank.
+    distance = np.abs(np.arange(11, 30) / 40 - gaze)
+    flank = np.convolve(band, np.full(5, .2), mode="valid")
+    trough = np.minimum(flank[:19], flank[18:]) - band[11:30]
+    weights = ease((.11 - distance) / .08)
+    local = float((trough * weights).max())
+    core = float(np.average(band[11:30], weights=weights))
+    peak = float(band[8:33].max())
+    support = ease((core - 92) / 26) * ease((core / max(peak, 1.) - .68) / .12)
+    support *= ease((.31 * peak - float(trough.max())) / 10)
+    return support * ease((12 - local) / 8) * ease((240 - peak) / 18)
+
+
+def _dark_photo_eye(crop, face, eye, shading, centre, position, points, aperture, band, strength):
+    """Use relative shading only when the visible eye has lost its centre."""
+    i, _, _, (opened, live) = eye
+    strength *= _open_lid_agreement(live, i, opened)
     strength *= ease((opened - aperture - .025) / .045) * ease((aperture - .10) / .035)
     # Ignore the dark outer corners but protect any existing central iris.
     trough = np.minimum(band[5:18], band[23:36]) - band[14:27]
@@ -388,17 +408,21 @@ def profile_iris(net, crop, face, anchors, eye, irises, *, dim=None):
         return face
     i, weight, _, (opened, live) = eye
     span = anchors[1, 0] - anchors[0, 0]
-    if i not in irises or not .21 < opened < .53 or not 9 < span < 31:
+    if not .21 < opened < .53 or not 9 < span < 31:
         return face
-    reference = irises[i]
-    if span < 22 and reference.dim is not None:
+    paired = i not in irises
+    reference = irises.get(1 - i if paired else i)
+    if reference is None or (paired and reference.iris is None):
+        return face
+    if not paired and span < 22 and reference.dim is not None:
         result = _dim_iris(net, crop, face, anchors, eye, reference.dim, dim)
         if result is not face:
             return result
     dark_photo = reference.iris is None
     if dark_photo and (reference.dim is None or span >= 20):
         return face
-    position, contrast, gaze_weight = _profile_gaze(crop, live, i, opened, span)
+    camera_band = _eye_strip(crop, live, i)
+    position, contrast, gaze_weight = _profile_gaze(crop, live, i, opened, span, band=camera_band)
     strength = weight * ease((opened - .21) / .07) * ease((31 - span) / 4)
     strength *= gaze_weight
     # The darkest dip can jump between adjacent pixel columns in a
@@ -408,9 +432,18 @@ def profile_iris(net, crop, face, anchors, eye, irises, *, dim=None):
     if right[0] <= left[0]:
         return face
     centre = (live[468 + 5*i, 0] - left[0]) / (right[0] - left[0])
-    match = ease((.16 - abs(position - centre)) / .07) * ease((20 - span) / 4)
-    if dark_photo:
-        strength *= match * ease((.21 - abs(position - .5)) / .07)
+    foreshortened = ease((20 - span) / 4)
+    match = ease((.16 - abs(position - centre)) / .07)
+    if paired:
+        # These checks all describe the same live eye. Cap the response by
+        # the weakest reading instead of compounding the loss on reopening.
+        strength = min(strength, match, ease((.21 - abs(position - .5)) / .07),
+                       _open_lid_agreement(live, i, opened))
+        strength *= ease((240 - float(camera_band.max())) / 18)
+    else:
+        match *= foreshortened
+        if dark_photo:
+            strength *= match * ease((.21 - abs(position - .5)) / .07)
     if strength < .04:
         return face
     small = cv2.resize(face, (128, 128), interpolation=cv2.INTER_AREA)
@@ -422,28 +455,37 @@ def profile_iris(net, crop, face, anchors, eye, irises, *, dim=None):
     if dark_photo:
         return _dark_photo_eye(crop, face, eye, reference.dim, centre, position,
                                points, aperture, band, strength)
-    _, present = _iris_position(band)
     level = float(band[12:29].mean())
-    # When turning back into shadow, a washed-out sclera can be dimmer
-    # than a normally lit eye. Compare with the cheek just below it. Only
-    # extend the correction if gaze is clear and no second iris is visible.
-    bright = ease((24 - span) / 5) * ease((level - 117) / 20)
     left, right = points[_ENDS[i]]
-    if bright < 1 and present < 10 and contrast > 11:
-        mid = (left + right) * .5
-        skin = cv2.getRectSubPix(small, (13, 7), (float(mid[0]), float(mid[1] + 8)))
-        cheek = cv2.mean(cv2.cvtColor(skin, cv2.COLOR_BGR2GRAY))[0]
-        relative = ease((level - .64 * cheek) / max(12., cheek * .15))
-        relative *= ease((level - 76) / 26) * ease((10 - present) / 7)
-        bright = max(bright, relative * ease((contrast - 11) / 5))
-    strength *= ease((aperture - .10) / .07) * bright
-    strength *= _iris_deficit(band, level, present, span, aperture, position)
+    gaze = position + .8 * match * (centre - position)
+    if paired:
+        # On return from profile the entire strip is visible again. Allow
+        # a partially reopened eye only if there is no iris anywhere on it.
+        side = ease((aperture - .15) / .08)
+        front = ease((aperture - .10) / .08) * ease((8 - _iris_position(band)[1]) / 7)
+        visible = foreshortened * side + (1 - foreshortened) * front
+        strength = min(strength, visible) * _paired_deficit(band, gaze)
+    else:
+        _, present = _iris_position(band)
+        # When turning back into shadow, a washed-out sclera can be dimmer
+        # than a normally lit eye. Compare with the cheek just below it. Only
+        # extend the correction if gaze is clear and no second iris is visible.
+        bright = ease((24 - span) / 5) * ease((level - 117) / 20)
+        if bright < 1 and present < 10 and contrast > 11:
+            mid = (left + right) * .5
+            skin = cv2.getRectSubPix(small, (13, 7), (float(mid[0]), float(mid[1] + 8)))
+            cheek = cv2.mean(cv2.cvtColor(skin, cv2.COLOR_BGR2GRAY))[0]
+            relative = ease((level - .64 * cheek) / max(12., cheek * .15))
+            relative *= ease((level - 76) / 26) * ease((10 - present) / 7)
+            bright = max(bright, relative * ease((contrast - 11) / 5))
+        strength *= ease((aperture - .10) / .07) * bright
+        strength *= _iris_deficit(band, level, present, span, aperture, position)
     if strength < .04:
         return face
     dx, dy = right - left
     width = np.hypot(dx, dy)
     top, bottom = points[_TOP[i]], points[_BOTTOM[i]]
-    cx = left[0] + (position + .8 * match * (centre - position)) * dx
+    cx = left[0] + gaze * dx
     cy = (top[:, 1] + bottom[:, 1]).mean() * .5
     if not (10 <= width <= 24 and dx > .85*width and 16 < cx < 112 and 24 < cy < 80):
         return face
@@ -455,7 +497,12 @@ def profile_iris(net, crop, face, anchors, eye, irises, *, dim=None):
     u = xx + np.float32(x - cx)
     v = yy + np.float32(y - cy) - u * (dy / dx)
     p, q = u / (.17 * width), v / (.19 * width)
-    shading = cv2.remap(reference.iris, np.float32(15 + 15*p), np.float32(15 + 15*q),
+    # If makeup or shadow hid this eye in the photo, borrow only the
+    # other iris's relative tone. Never mirror the gaze, lid or catchlight.
+    iris = reference.iris
+    if paired:
+        iris = cv2.GaussianBlur(iris, (0, 0), 4.)
+    shading = cv2.remap(iris, np.float32(15 + 15*p), np.float32(15 + 15*q),
                         cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     radius = np.hypot(p, q)
     mask = ease((1.20 - radius) / .88)
@@ -466,12 +513,15 @@ def profile_iris(net, crop, face, anchors, eye, irises, *, dim=None):
     shading *= 1 - .23 * ease((centre - .32) / .30) * ease((.72 - radius) / .46)
     # A subpixel change in lid height should not cut a straight line
     # through the restored disc at a steep angle.
-    foreshortened = ease((20 - span) / 4)
     height = np.abs(v) / (.5 * width * aperture)
     lid = ease((1.34 + .14 * foreshortened - height) / (.68 + .35 * foreshortened))
     mask *= lid
     light = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
     mask *= ease((light - (level - 62)) / 56)
+    if paired:
+        # An isolated glasses glint can be much smaller than the scan band.
+        # Preserve it in both the luminance and the tint passes.
+        strength = np.float32(strength) * ease((245 - light) / 22)
     result = face.copy()
     tone = patch.astype(np.float32)
     cyan = np.minimum(tone[..., 0], tone[..., 1]) - tone[..., 2]
@@ -967,27 +1017,73 @@ def profile_samples(net, crop, anchors, history):
     return eye, lip
 
 
+def _fold_evidence(crop, x, y, direction, evidence):
+    """Reject wide shadows and check stronger side lighting for a narrow crease."""
+    u, v = _grid(9, 6, 1)
+    strip = cv2.remap(crop, x + direction * (u - 7), y + v - 4, cv2.INTER_LINEAR)
+    _, green, red = cv2.split(strip.astype(np.float32))
+    low = green.min(axis=0)
+    # A uniform oral cavity can have the same trough in every column.
+    # Check its width independently of the reflected mesh and history.
+    peak = green.max(axis=0)
+    width = np.sum(green - low < .48 * (peak - low), axis=0)
+    if np.count_nonzero((width > 4) & (low < .8 * peak)) >= 4:
+        return 0.
+    if evidence >= .025:
+        return evidence
+    high = np.minimum(green[:2].mean(axis=0), green[-2:].mean(axis=0))
+    depth = high - low
+    # Teeth, a dark cavity, a grey obstruction or two separate creases
+    # should never turn into a positive lip observation.
+    if ((red - green).min() < 13 or low.min() < .56 * green.max()
+            or low.min() < 50 or green.max() > 230):
+        return 0.
+    middle = green.argmin(axis=0)
+    if (np.max(abs(middle - 4)) > 2 or np.ptp(middle) > 2
+            or np.max(np.sum(green - low < .48 * depth, axis=0)) > 4):
+        return 0.
+    relative = depth / high
+    return float(ease((float(relative.min()) - .029) / .035)
+                 * ease((float(relative.mean()) - .055) / .04))
+
+
 def _live_seam(net, crop, anchors, history):
     """Check the current camera view without changing the tracking state."""
     span = anchors[1, 0] - anchors[0, 0]
     shift = anchors[2, 0] - anchors[:2, 0].mean()
-    if not (9 < span < 23 and abs(shift) > 11):
+    if not (9 < span < 30 and abs(shift) > 11):
         return None
     direction = 1 if shift > 0 else -1
     x, y = map(float, anchors[4 if direction > 0 else 3])
     if not (40 < x < 90 and 81 < y < 103):
         return None
-    strength = float(ease((23 - span) / 5) * ease((abs(shift) - 11) / 3))
+    strength = float(ease((abs(shift) - 11) / 3))
     evidence = _seam_evidence(crop, x, y, direction)
+    narrow = evidence < .025
+    evidence = _fold_evidence(crop, x, y, direction, evidence)
+    # As the far lip comes into view the visible crease gets longer.
+    # Shift the reflection axis gradually instead of cutting on the turn.
+    turn = float(ease((span - 14) / 7))
+    if narrow:
+        strength *= float(ease((30 - span) / 7)) * (1 - .1 * turn)
+    else:
+        strength *= float(ease((23 - span) / 5))
     strength *= evidence
     if strength < .025:
         return None
     # Sample inside the live lip to avoid the background at the notch.
     # In the synthesis keep both protruding lips in the measuring window.
-    live = _side_lip(net, crop, x, direction, -1.4)
+    live = _side_lip(net, crop, x, direction, 2.6 - 1.25 * turn if narrow else -1.4)
     if live is None:
         return None
     _, end, seam, opened = live
+    if narrow:
+        # Verify the outer tips as well as the interior crease. This is
+        # only evidence against a broad tooth band, never against speech.
+        strength *= float(ease((2.45 + .9 * turn - opened) / .95) * ease((3.5 - abs(seam - y)) / 1.5))
+        if strength < .025 or abs(end - seam) > 3:
+            return None
+        return x, y, direction, live, strength, True
     # A subpixel shift can move the reflection axis into the cheek and
     # leave a false gap in an otherwise still, closed profile. Only use
     # a second view of the *current* lips, never a past mouth position.
@@ -1002,7 +1098,39 @@ def _live_seam(net, crop, anchors, history):
     strength *= float(ease((3.15 - opened) / 1.35) * ease((6 - abs(seam - y)) / 2))
     if strength < .025 or abs(end - seam) > 5:
         return None
-    return x, y, direction, live, strength
+    return x, y, direction, live, strength, False
+
+
+def _tooth_band(image, x, y, direction, rendered):
+    """Locate a narrow pale ridge between two warmer lips on a closed profile."""
+    corner, start, centre, gap = rendered
+    # A reflected mesh sometimes spans both lips instead of the opening.
+    # A large gap alone cannot distinguish this from a speaking mouth.
+    if not 7 < gap < 16 or abs(start - centre) > 6:
+        return rendered, 0.
+    u, v = _grid(17, 9, 1)
+    strip = cv2.remap(image, x + direction * (u - 7), y + v - 8, cv2.INTER_LINEAR)
+    _, green, red = cv2.split(strip.astype(np.float32))
+    warm = red - green
+    light = green[4:-4] - np.maximum(green[:-8], green[8:])
+    flank = np.minimum(warm[:-8], warm[8:])
+    # Require a single band across several neighbouring columns. A
+    # highlight on one lip or a bright wall at the tip is insufficient.
+    evidence = ease((light - 15) / 21) * ease((flank - warm[4:-4] - 1) / 5)
+    evidence *= ease((flank - 5) / 9)
+    peak = float(cv2.mean(evidence.max(axis=0))[0])
+    support = float(ease((peak - .36) / .29))
+    if support <= 0:
+        return rendered, 0.
+    weights = evidence * np.maximum(light, 0)
+    ridge = y + float((weights * (v[4:-4] - 8)).sum() / weights.sum())
+    spread = float((weights * (v[4:-4] - 8 - (ridge - y))**2).sum() / weights.sum())
+    support *= float(ease((5 - abs(ridge - centre)) / 1.8) * ease((16 - gap) / 2)
+                     * ease((gap - 7) / 1.4) * ease((5 - spread) / 2.5))
+    # Move the surfaces from the visible stripe, not the low mesh
+    # midpoint. Cover the inner end without stretching the lip tip.
+    estimate = (min(corner - 2, -14.), ridge - 2., ridge, min(12., gap + 1.5))
+    return tuple(a + support * (b - a) for a, b in zip(rendered, estimate)), support
 
 
 def profile_close(net, crop, face, anchors, *, history=None, colour=None, measured=None):
@@ -1010,15 +1138,19 @@ def profile_close(net, crop, face, anchors, *, history=None, colour=None, measur
     sample = measured.result() if measured is not None else _live_seam(net, crop, anchors, history)
     if sample is None:
         return face
-    x, y, direction, live, strength = sample
+    x, y, direction, live, strength, narrow = sample
     _, _, seam, opened = live
     small = cv2.resize(face, (128, 128), interpolation=cv2.INTER_AREA)
-    rendered = _side_lip(net, small, x, direction, 3.)
+    span = anchors[1, 0] - anchors[0, 0]
+    offset = 3. + 1.4 * float(ease((span - 15) / 7)) if narrow else 3.
+    rendered = _side_lip(net, small, x, direction, offset)
     if rendered is None:
         return face
+    regular = 0. if narrow else float(ease((11 - rendered[3]) / 1.5))
+    rendered, band = _tooth_band(small, x, y, direction, rendered)
     corner, start, centre, gap = rendered
     strength *= float(ease((gap - 2.5) / 2.3) * ease((gap - opened - 1.3) / 2.3))
-    strength *= float(ease((11 - gap) / 1.5) * ease((6 - abs(centre - seam)) / 2))
+    strength *= max(band, regular) * float(ease((6 - abs(centre - seam)) / 2))
     # A marginal synthetic gap may fluctuate on a motionless, clearly
     # closed mouth. Allow the rigid tracker to smooth it before discarding
     # a weak correction, but never revive a zero or an unverified seam.
@@ -1028,12 +1160,12 @@ def profile_close(net, crop, face, anchors, *, history=None, colour=None, measur
         # The two gap estimates can drift in opposite directions. Bound
         # history by the live opening alone, without compounding both
         # measurement errors. At 3 px only this frame can drive closure.
-        ceiling = max(strength, float(ease((3. - opened) / 1.2)))
+        ceiling = strength if narrow else max(strength, float(ease((3. - opened) / 1.2)))
         live, rendered, strength = history.smooth(direction, live, rendered, strength)
         strength = min(strength, ceiling)
     if strength < .025:
         return face
-    result = _meet_lips(face, x, y, direction, live, rendered, strength, colour)
+    result = _meet_lips(face, x, y, direction, live, rendered, strength, colour, band=band)
     if history is not None:
         history.sample = direction, live, rendered, strength
     return result
@@ -1139,7 +1271,24 @@ def _profile_fold(mix, cheek, u, v, line, corner, weight, direction, scale):
     mix[..., 2] += .19 * tint * ease((u + 12) / 5) * ease((3 - u) / 3)
 
 
-def _meet_lips(face, x, y, direction, live, rendered, strength, colour=None):
+def _corner_notch(mix, u, v, scale, weight, cheek):
+    """Soften the remnant of an open smile only if both sides are brighter."""
+    light = cv2.cvtColor(mix, cv2.COLOR_BGR2GRAY)
+    mean = cv2.blur(mix, (2 * scale + 1,) * 2)
+    cols = np.arange(mix.shape[1])
+    left = np.take(mean, cols - 3 * scale, axis=1, mode="clip")
+    right = np.take(mean, cols + 3 * scale, axis=1, mode="clip")
+    base = cv2.cvtColor(np.minimum(left, right), cv2.COLOR_BGR2GRAY)
+    red = mix[..., 2] - mix[..., 1]
+    warm = np.minimum(left[..., 2] - left[..., 1], right[..., 2] - right[..., 1])
+    region = ease((5 - abs(u + 8)) / 2.4) * ease((4.5 - abs(v)) / 2.5)
+    region *= ease((warm - 9) / 9) * ease((.23 * cheek - red) / 15) * ease((red - 2) / 10)
+    change = region * ease((base - light - 1) / 14) * weight
+    change = cv2.blur(change, (scale + 1 + scale % 2,) * 2)
+    mix += np.clip(.5 * (left + right) - mix, 0, 34) * (.79 * change)[..., None]
+
+
+def _meet_lips(face, x, y, direction, live, rendered, strength, colour=None, *, band=0.):
     """Resample two surfaces independently so the background is not pinched into a line."""
     _, end, seam, _ = live
     corner, start, centre, gap = rendered
@@ -1161,7 +1310,7 @@ def _meet_lips(face, x, y, direction, live, rendered, strength, colour=None):
     stripes = max(total - net / 5 for total, net in zip(across[:3], change[:3]))
     reach = float(ease((17 - max(texture, stripes)) / 9))
     edge = ease((3.5 + 8 * reach - u) / (3.5 + 1.5 * reach))
-    band = ease((u - corner + 4) / 9) * edge
+    region = ease((u - corner + 4) / 9) * edge
     target = centre + max(-2.7, min(2.7, seam - centre)) * .92
     # Follow the live opening while keeping the shape of the generated
     # corner. Straightening it completely can erase a characteristic smile.
@@ -1170,7 +1319,7 @@ def _meet_lips(face, x, y, direction, live, rendered, strength, colour=None):
     # Follow the slight upslope from the lower lip towards its tip.
     line += .38 * ease((u + 10) / 6) - .88 * ease((u + 4) / 7)
     v = yy + y0 - line
-    radius = band * ease((18 - abs(v)) / 15)
+    radius = region * ease((18 - abs(v)) / 15)
     move = start + (centre - start) * along - line
     # Clamp the influence at the perimeter even at extreme pitch.
     radius *= ease((21 - abs(yy - 21)) / 4)
@@ -1183,7 +1332,8 @@ def _meet_lips(face, x, y, direction, live, rendered, strength, colour=None):
     # moves. Limit the extra travel to 2.5 percent of the measured gap.
     short = float(ease((corner + 12) / 3))
     travel = gap * (.28 + .09 * ease((u + 1) / 5) + .025 * short) * along
-    thickness = .022 + .013 * float(ease((8 - gap) / 2))
+    # The wider tooth measurement already accounts for lip thickness.
+    thickness = (.022 + .013 * float(ease((8 - gap) / 2))) * (1 - band)
     move -= thickness * gap * v * ease((u + 7) / 6)
 
     def layer(side):
@@ -1220,6 +1370,8 @@ def _meet_lips(face, x, y, direction, live, rendered, strength, colour=None):
     result = face.copy()
     adjusted = (mix + lift[..., None]) * (1 - shadow[..., None])
     _profile_fold(adjusted, cheek, u, v, line - y0, corner, weight, direction, z)
+    if band > 0:
+        _corner_notch(adjusted, u, v, z, weight * band, cheek)
     if colour is not None:
         light = cv2.cvtColor(adjusted, cv2.COLOR_BGR2GRAY)
         _profile_lip_colour(adjusted, light, cheek, u, v, weight, z, colour)

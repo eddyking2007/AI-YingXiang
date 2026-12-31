@@ -1605,7 +1605,7 @@ class SwapEngine:
                     return confirmed, crop, matrix
                 except DetectionMiss:
                     pass
-            from .profile import _NoseBoundary, _profile, agree
+            from .profile import _NoseBoundary, _profile, agree, lower_clearance
             primary = _profile(points)
             can_confirm = confirmed is not None or primary is None
             if self._live_side == _LIVE_GPU:
@@ -1619,20 +1619,26 @@ class SwapEngine:
             height = np.linalg.norm(points[3:].mean(0) - points[:2].mean(0))
             gap = np.minimum(points, [w - 1, h - 1] - points).min()
             edge = gap < 1.5 * height
+            lower = gap < height
             if (self._live_side != _LIVE_CPU or max(w, h) < 1.5 * min(w, h)
-                    or np.rint(height) <= 48 or gap < height
+                    or np.rint(height) <= 48
+                    or (lower and (primary is None or not lower_clearance(points, frame.shape, height)))
                     or height * (448 if edge else 512) < 32 * max(w, h)):
                 raise
             retry = self._inset_alignment(frame, points, can_confirm=can_confirm, padded=edge)
             refined = retry[0]
             gate = _profile(refined)
             if (gate is None or np.linalg.norm(refined[gate[1]] - points[gate[1]]) > .12 * height
+                    or (lower and not lower_clearance(refined, frame.shape, gate[0]))
                     or (primary is not None and agree(points, refined) is None)
                     or (confirmed is not None and agree(confirmed, refined) is None)):
                 raise
             # Require independent full-field evidence at the proposed nose.
+            # A low profile can put the nose just outside the 640 grid's
+            # box. Sample more densely before the separate 768 veto, with
+            # no fallback if the box misses or another person is present.
             try:
-                check.reject_multiple(frame, returning=refined[2], max_side=640)
+                check.reject_multiple(frame, returning=refined[2], max_side=704 if lower else 640)
             except _NoseBoundary as error:
                 # Keep the original transient miss. Turning it into a
                 # hard cover would also hide the next valid frame.
