@@ -1,6 +1,7 @@
 """Exercise generated face motion using synthetic meshes, no camera or model."""
 
 from unittest import TestCase
+from unittest.mock import patch
 
 import cv2
 import numpy as np
@@ -99,6 +100,36 @@ class DynamicExpressionTests(TestCase):
             out = img.copy()
             ex.smile_corners(out, other, p, ANCHORS, None)
             np.testing.assert_array_equal(out, img)
+
+    def test_already_exaggerated_smile_keeps_the_generated_mouth_and_history(self):
+        rest = ex._smile_shape(smile_mesh())
+        for width, lift, gap, history in ((39, 4, 9, None), (32, 2, 0, rest)):
+            live = smile_mesh(width, lift, gap)
+            rendered = smile_mesh(width + 4, lift + 3, gap)
+            self.assertIsNotNone(ex._geometry(rendered, ANCHORS))
+            for scale in (1, 4):
+                face = generated(scale, gap)
+                before = face.copy()
+                kept = ex.smile_corners(face, live, rendered, ANCHORS, history)
+                self.assertEqual(kept, history)
+                np.testing.assert_array_equal(face, before)
+
+    def test_smile_lift_and_pull_fade_independently_as_the_output_overshoots(self):
+        live = smile_mesh(39, 4, 9)
+
+        def amounts(width, lift):
+            with patch.object(ex, '_pull_corners') as warp:
+                ex.smile_corners(generated(1), live, smile_mesh(width, lift, 9), ANCHORS, None)
+                return warp.call_args.args[2:]
+
+        higher = np.array([amounts(39, height) for height in (4, 5, 6, 7)])
+        wider = np.array([amounts(width, 4) for width in (39, 40, 41, 42, 43)])
+        self.assertTrue(np.all(np.diff(higher[:, 0]) < 0))
+        self.assertTrue(np.all(np.diff(wider[:, 1]) < 0))
+        self.assertEqual(higher[-1, 0], 0)
+        self.assertEqual(wider[-1, 1], 0)
+        np.testing.assert_allclose(higher[:, 1], higher[0, 1])
+        np.testing.assert_allclose(wider[:, 0], wider[0, 0])
 
     def test_soft_lip_gap_requires_vertical_separation_and_supported_light(self):
         img = generated(1, 4)

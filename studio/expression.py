@@ -2298,9 +2298,15 @@ def smile_corners(face, live, generated, anchors, previous):
     strength = max(subtle, broad) * ease((7 - shift) / 4)
     if strength < .04:
         return previous
-    lift = np.clip(.92 + 6 * (rise - rendered[1]), .55, 1.35)
-    pull = np.clip(.86 + 4 * (width - rendered[0]), .60, 1.25)
-    _pull_corners(face, generated, float(strength * lift), float(strength * pull))
+    # A generated smile can already exceed the live smile on just one
+    # axis. Tolerate small mesh differences, then taper that axis to zero
+    # instead of forcing a minimum extra stretch on every speaking frame.
+    rise_gap = rise - rendered[1]
+    width_gap = width - rendered[0]
+    lift = np.clip(.92 + 6 * rise_gap, .55, 1.35) * ease((rise_gap + .07) / .05)
+    pull = np.clip(.86 + 4 * width_gap, .60, 1.25) * ease((width_gap + .10) / .07)
+    if lift or pull:
+        _pull_corners(face, generated, float(strength * lift), float(strength * pull))
     return previous
 
 

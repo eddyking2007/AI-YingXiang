@@ -97,6 +97,59 @@ class ProfileTests(TestCase):
         with self.assertRaises(DetectionMiss):
             self.engine._live_alignment(self.fr)
 
+    def test_collapsed_eye_pair_needs_a_tighter_independent_fit(self):
+        # A steep turn at the lower edge. The live eye pair has collapsed
+        # around its centre, the full-field inset can separate it again.
+        fr = np.full((720, 1280, 3), 105, np.uint8)
+        hint = np.float32([[496, 537], [502, 537], [463, 586], [499, 635], [503, 635]])
+        inset = np.float32([[492, 534], [514, 536], [466, 584], [490, 638], [505, 638]])
+        final = np.float32([[487, 537], [511, 539], [466, 583], [488, 634], [504, 635]])
+        for flipped in (False, True):
+            def orient(p):
+                if not flipped:
+                    return p
+                return p[[1, 0, 2, 4, 3]] * [-1, 1] + [1279, 0]
+
+            def attempt(proposal, confirmed):
+                self.engine._locate.side_effect = [_NarrowEyes(orient(hint)), proposal.copy()]
+                self.engine._profile.confirm.return_value = confirmed
+                return self.engine._locate_live(fr)
+
+            result = orient(final)
+            self.assertIs(attempt(inset, result)[0], result)
+            for bad in (None, final + [4, 0], final - [3, 0], final[[1, 0, 2, 3, 4]]):
+                with self.assertRaises(DetectionMiss):
+                    attempt(inset, None if bad is None else orient(bad))
+            for index in (0, 1, 2, 3, 4):
+                shifted = inset.copy()
+                shifted[index, 0] += 18
+                with self.assertRaises(DetectionMiss):
+                    attempt(shifted, result)
+
+    def test_accelerated_miss_checks_raw_obstruction_and_second_person_before_hold(self):
+        view = np.full((720, 1280, 3), 155, np.uint8)
+        frame = view.copy()
+        frame[227:273, 387:433] = 20
+        profile = np.float32([[390, 250], [410, 250], [370, 295], [392, 350], [408, 350]])
+        narrow = profile.copy()
+        narrow[:2, 0] = (399, 407)
+        self.engine._inset_alignment = Mock(side_effect=DetectionMiss("不稳定"))
+        self.engine._profile.confirm.return_value = None
+        veto = self.engine._profile.reject_multiple
+        for hint in (profile, _NarrowEyes(narrow)):
+            self.engine._locate.side_effect = [hint] * 3
+            veto.reset_mock()
+            with self.assertRaisesRegex(ValueError, "遮挡"):
+                self.engine._live_alignment(frame, view=view)
+            veto.assert_not_called()
+            veto.side_effect = ValueError("多人")
+            with self.assertRaisesRegex(ValueError, "多人"):
+                self.engine._live_alignment(view, view=view)
+            veto.assert_called_once_with(view, small_background=True)
+            veto.side_effect = None
+            with self.assertRaises(DetectionMiss):
+                self.engine._live_alignment(view, view=view)
+
     def test_shifted_grid_needs_a_fresh_confirmation_and_valid_alignment(self):
         self.engine._locate.side_effect = [self.uncertain, self.side]
         check = self.engine._profile.confirm

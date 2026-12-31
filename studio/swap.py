@@ -24,7 +24,7 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 
-from . import contour, expression, mesh_model, stubble, temporal
+from . import contour, expression, fringe, mesh_model, stubble, temporal
 from .glints import remove_glints
 from .motion import DimEye, ProfileSeam, Registration, match_exposure, side_view
 from .occlusion import ObscuredFace, draw_foreground, foreground
@@ -328,6 +328,20 @@ def _oblique_view(anchors, direction, views):
     turned = _smoothstep((32 - width) / 7) * _smoothstep((abs(shift) - 11) / 2)
     extent = .60 + .175 * _smoothstep((25 - width) / 8)
     return max(direction, float(1.20 + .20 * extent * turned))
+
+
+def _front_agreement(latent, pair, views):
+    """Verify a centred pair against both shifted photo crops once."""
+    if pair is None or -1 not in views or 1 not in views:
+        return 0.
+    score = min(float((pair * view).sum()) for view in (views[-1], views[1]))
+    similarity = float((pair * latent).sum())
+    if not (.94 < similarity <= 1.001 and .86 < score <= 1.001):
+        return 0.
+    # Do not amplify a poor mirror or an effectively identical one.
+    distance = float(np.linalg.norm(pair - latent))
+    return float(_smoothstep((score - .86) / .06) * _smoothstep((similarity - .94) / .035)
+                 * _smoothstep((distance - .06) / .06))
 
 
 def _reference_input(latent, profile, gain, *, direction=None):
@@ -782,6 +796,7 @@ def _match_light(face, crop, profile=None):
     mask = np.rint(alpha * (1 - 0.94 * fade * edge)).astype(np.uint8)
     mask = _temple_mask(toned, crop, mask, residual, profile)
     mask = _forehead_mask(toned, crop, mask, profile)
+    mask = fringe.protect(toned, crop, mask, profile)
     return toned, contour.follow_turn(toned, crop, mask, _soft_alpha(), profile)
 
 
@@ -1298,6 +1313,7 @@ class SwapEngine:
         self._image, self._identity = sorted(self._swapper.get_inputs(), key=lambda node: -len(node.shape))
         self._latent = self._profile_latent = None
         self._turn_views = {}
+        self._front_support = 0.
         self._lip_tone = None
         self._lip_colour = None
         self._corner_colour = None
@@ -1506,6 +1522,7 @@ class SwapEngine:
         self._irises = None
         self._latent = self._profile_latent = None
         self._turn_views = {}
+        self._front_support = 0.
         self._lip_tone = None
         self._lip_colour = None
         self._corner_colour = None
@@ -1539,6 +1556,7 @@ class SwapEngine:
                 self._turn_views = self._calibrate_turns(sample, self._turn_views)
             except Exception:
                 _LOG.warning("转头校准失败，继续使用原照片特征", exc_info=True)
+            self._front_support = _front_agreement(latent, self._profile_latent, self._turn_views)
             self._nose_tone = _photo_nose(sample, anchors)
             self._corner_colour = _corner_colour(sample, anchors)
             self._eye_colour = _photo_eye_colour(sample, anchors)
@@ -1643,7 +1661,7 @@ class SwapEngine:
         except _NarrowEyes as error:
             if check is None or self._live_side != _LIVE_GPU:
                 raise
-            return self._inset_alignment(frame, error.points)
+            return self._checked_inset(frame, error.points, hold_source)
         try:
             crop, matrix = _align(frame, points, 128)
         except DetectionMiss:
@@ -1660,7 +1678,8 @@ class SwapEngine:
             primary = _profile(points)
             can_confirm = confirmed is not None or primary is None
             if self._live_side == _LIVE_GPU:
-                return self._inset_alignment(frame, points, can_confirm=can_confirm, confirmed=confirmed)
+                return self._checked_inset(frame, points, hold_source,
+                                           can_confirm=can_confirm, confirmed=confirmed)
 
             # A wide CPU image occupies just 180 of 320 rows at 16:9.
             # A single strong profile can lose eye separation as it pans
@@ -1707,6 +1726,16 @@ class SwapEngine:
             return retry
         return points, crop, matrix
 
+    def _checked_inset(self, frame, points, hold_source, **options):
+        # The accelerated path can fail before the crop is made, too.
+        # Check the original camera pixels before allowing any short hold.
+        try:
+            return self._inset_alignment(frame, points, **options)
+        except DetectionMiss:
+            if _check_missed_profile(hold_source, points):
+                self._profile.reject_multiple(frame, small_background=True)
+            raise
+
     def _inset_alignment(self, frame, primary, *, can_confirm=True, confirmed=None, padded=False):
         from .profile import _profile, agree
 
@@ -1750,11 +1779,23 @@ class SwapEngine:
             if nose > 0:
                 secondary = secondary[[1, 0, 2, 4, 3]]
                 secondary[:, 0] = frame.shape[1] - 1 - secondary[:, 0]
-            if np.max(np.linalg.norm(secondary - primary, axis=1)) > 0.12 * height:
+            error = np.linalg.norm(secondary - primary, axis=1)
+            if error.max() > 0.12 * height:
                 if narrow is not None:
                     # Preserve immediate cover for an invalid narrow hint.
                     # DetectionMiss would permit a hold of the previous frame.
                     raise narrow
+                # At full yaw the first detector can collapse both eyes
+                # around a reliable midpoint. Only that hint is ambiguous.
+                # Never move the nose/lips or retry a disputed valid pose.
+                if (not phase and self._live_side == _LIVE_GPU and can_confirm
+                        and np.linalg.norm(primary[1] - primary[0]) < 10
+                        and error[:2].max() <= .14 * height and error[2:].max() <= .12 * height
+                        and np.linalg.norm((secondary[:2] - primary[:2]).mean(0)) <= .06 * height
+                        and _profile(secondary) is not None):
+                    fitted = self._confirm_collapsed_eyes(frame, primary, secondary, height)
+                    if fitted is not None:
+                        return fitted
                 raise DetectionMiss("侧脸位置不稳定，请稍微转向镜头")
             if narrow is not None:
                 if ((secondary[1] - secondary[0]) @ across <= 0.05 * height**2
@@ -1825,6 +1866,24 @@ class SwapEngine:
                     raise ObscuredFace("面部遮挡过多，请移开遮挡物")
                 return points, crop, matrix
             return fused, crop, matrix
+
+    def _confirm_collapsed_eyes(self, frame, primary, secondary, height):
+        """An independent fit must satisfy the original limit on every point."""
+        from .profile import agree
+
+        if (height * 448 < 32 * max(frame.shape[:2])
+                or np.minimum(primary, np.array(frame.shape[1::-1]) - 1 - primary).min() < .8 * height):
+            return None
+        fused = self._profile.confirm(frame, secondary, workers=getattr(self, "_workers", None), inset=True)
+        if (fused is None or agree(secondary, fused) is None
+                or np.linalg.norm(fused[1] - fused[0]) < 10
+                or np.linalg.norm(fused - primary, axis=1).max() > .12 * height
+                or np.linalg.norm(fused - secondary, axis=1).max() > .08 * height):
+            return None
+        crop, matrix = _align(frame, fused, 128)
+        _check_frame_margin(frame.shape, fused, matrix, False)
+        self._profile.reject_multiple(frame, small_background=True)
+        return fused, crop, matrix
 
     def _edge_on_alignment(self, frame, primary, secondary, height, visible, fused=None):
         """Confirm an interior profile using full-field auxiliary samples.
@@ -2062,20 +2121,32 @@ class SwapEngine:
                 view = _oblique_view(anchors, direction, getattr(self, "_turn_views", None))
             reference = _reference_input(
                 self._latent, self._turn_reference(anchors, view), gain, direction=view)
-            if beard:
-                # Reinforce the photo when neutralizing a strong beard.
-                # Leave the tracking ramp and the side selection unchanged.
-                reference = reference * (1 + .18 * beard)
-            elif obstruction is None:
-                boost = _turn_strength(previous, anchors, crop, gain)
-                # A verified second view can support a small floor on the
-                # straight descriptor. Keep its direction, skip identical
-                # or unavailable views, and never stack two boosts.
+            if obstruction is None:
+                # A faint shadow can toggle the beard estimate during speech.
+                # Do not let that turn off the support for this pose.
+                boost = max(.18 * beard, _turn_strength(previous, anchors, crop, gain))
+                # At small yaw use a little of the reflected photo when
+                # both shifted views agree. Return continuously to the
+                # original direction before the profile transition.
                 span = anchors[1, 0] - anchors[0, 0]
                 pair = getattr(self, "_profile_latent", None)
                 if pair is not None and span > 28 and gain < 1.15:
                     support = min(.06, float(np.linalg.norm(pair - self._latent)))
                     front = _smoothstep((span - 28) / 6) * _smoothstep((1.15 - gain) / .12)
+                    agreement = getattr(self, "_front_support", 0.)
+                    if agreement and view < 1.20:
+                        # _oblique_view starts at 1.20 when the two pose
+                        # thresholds meet. Fade out before crossing either
+                        # boundary, including when the tracked gain lags.
+                        yaw = abs(anchors[2, 0] - anchors[:2, 0].mean())
+                        leaving = _smoothstep((34 - span) / 2) * _smoothstep((yaw - 9) / 2)
+                        weight = float(front * _smoothstep((1.20 - view) / .10)
+                                       * agreement * (1 - leaving))
+                        primary = self._latent.astype(np.float32, copy=False)
+                        mix = .5 * weight
+                        mixed = _normalized((1 - mix) * primary + mix * pair)
+                        reference = (mixed * gain).astype(reference.dtype, copy=False)
+                        support += .04 * weight
                     boost = max(boost, support * float(front))
                 if boost:
                     reference = reference * (1 + boost)
