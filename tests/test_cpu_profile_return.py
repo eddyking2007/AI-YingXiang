@@ -220,6 +220,70 @@ class CpuProfileReturnTests(TestCase):
         with self.assertRaisesRegex(ValueError, "多人"):
             self.engine._locate_live(self.frame)
 
+    def test_failed_inset_cannot_hold_over_a_panel_or_distant_person(self):
+        self.engine._inset_alignment = Mock(side_effect=swap.DetectionMiss("不稳定"))
+        self.engine._locate.return_value = self.profile
+        self.check.confirm.return_value = None
+        view = np.full_like(self.frame, 155)
+        self.frame[:] = view
+        self.frame[227:273, 387:433] = 20
+        with self.assertRaises(swap.ObscuredFace):
+            self.engine._live_alignment(self.frame, view=view)
+        self.check.reject_multiple.assert_not_called()
+        self.check.reject_multiple.side_effect = ValueError("多人")
+        with self.assertRaisesRegex(ValueError, "多人"):
+            self.engine._live_alignment(view, view=view)
+        self.check.reject_multiple.assert_called_once_with(view, small_background=True)
+        # With no obstruction, retain the ordinary transient miss.
+        self.check.reject_multiple.side_effect = None
+        with self.assertRaises(swap.DetectionMiss):
+            self.engine._live_alignment(view, view=view)
+
+    def test_lower_inset_needs_full_chin_space_and_two_confirmations(self):
+        self.frame[:] = np.random.default_rng(7).integers(90, 180, self.frame.shape, dtype=np.uint8)
+        hint = self.profile + [0, 280]
+        self.engine._locate.side_effect = [hint] * 3
+        self.check.confirm.return_value = hint
+        self.check.refine_return.return_value = self.wider + [0, 280]
+        points, *_ = self.engine._locate_live(self.frame)
+        np.testing.assert_array_equal(points, self.check.refine_return.return_value)
+        self.assertTrue(self.check.refine_return.call_args.kwargs["lower"])
+        for inset, shift in ((False, 280), (True, 282)):
+            p = self.profile + [0, shift]
+            self.engine._locate.side_effect = [p] * 3
+            self.check.confirm.side_effect = [p, p if inset else None, p]
+            with self.assertRaises(swap.DetectionMiss):
+                self.engine._locate_live(self.frame)
+        self.check.refine_return.assert_called_once()
+
+    def test_denser_pair_can_resolve_a_subpixel_visible_eye_conflict(self):
+        check = profile.ProfileCheck.__new__(profile.ProfileCheck)
+        check.reject_multiple = Mock()
+        hint = self.profile - [240, 0]
+        outlier, valid = hint.copy(), hint.copy()
+        outlier[1, 0] += 12.3
+        valid[1, 0] += 11.5
+        self.assertIsNone(profile.agree(hint, outlier))
+        dense = profile.agree(hint, valid)
+        self.assertIsNotNone(dense)
+        first = None, (outlier, valid)
+        check._sample_pair = Mock(side_effect=[first, (dense, (valid, valid))])
+
+        def attempt():
+            return check.refine_return(self.frame, hint, hint, hint, hint, both_insets=True)
+
+        points = attempt()
+        np.testing.assert_allclose(points, (hint + hint + valid) / 3)
+        self.assertEqual(check.reject_multiple.call_count, 2)
+        check.reject_multiple.reset_mock()
+        for alternate in ((None, None), (dense, (valid, outlier)), (hint, (hint, hint))):
+            check._sample_pair.side_effect = [first, alternate]
+            self.assertIsNone(attempt())
+        for missing_or_unstable in (None, (outlier, outlier), (outlier, hint)):
+            check._sample_pair.side_effect = [(None, missing_or_unstable)]
+            self.assertIsNone(attempt())
+        check.reject_multiple.assert_not_called()
+
 
 class WeakBackgroundTests(TestCase):
     def setUp(self):

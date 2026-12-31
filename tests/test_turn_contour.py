@@ -7,7 +7,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from studio.contour import follow_turn, orbital_detail, steady
+from studio.contour import _follow, follow_turn, orbital_detail, steady
 from studio.motion import Registration
 from studio.swap import _soft_alpha
 
@@ -106,6 +106,25 @@ class TurnContourTests(TestCase):
 
 
 class TurnShadingTests(TestCase):
+    def test_blink_motion_does_not_drag_the_old_shadow_onto_still_skin(self):
+        flow = np.zeros((64, 64, 2), np.float32)
+        flow[..., 1] = -2
+        prior = np.full((64, 64), 120, np.float32)
+        shade = np.zeros_like(prior)
+        shade[28:30] = -10
+
+        def sample(live):
+            with patch('cv2.calcOpticalFlowFarneback', side_effect=[flow, -flow]):
+                return _follow(live, prior, shade, np.zeros_like(shade))[31, 32]
+
+        # A consistent translation with no blink still follows the flow.
+        self.assertLess(sample(prior), -9)
+        blink = prior.copy()
+        blink[24:28] -= 35
+        self.assertGreater(sample(blink), -6)
+        blink[30:33] -= 30
+        self.assertEqual(sample(blink), 0)
+
     def setUp(self):
         self.gray = np.random.default_rng(113).integers(70, 165, (128, 128), dtype=np.uint8)
         self.face = cv2.cvtColor(self.gray + 15, cv2.COLOR_GRAY2BGR)

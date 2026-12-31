@@ -439,6 +439,39 @@ def _dark_photo_eye(crop, face, eye, shading, centre, position, points, aperture
                           .94 * strength, dark_photo=True)
 
 
+def _warm_eye_tint(tone, light, points, live, i, x, y, radius, level):
+    """Limit a broad amber cast to the visible eye during iris recovery."""
+    # On reopening, the pre-restoration mesh often sees a thinner slit
+    # than the live lids. Use both contours and taper before the corners.
+    corners = points[_ENDS[i]]
+    shift = np.linalg.norm(corners - live[_ENDS[i]], axis=1).max()
+    width = np.linalg.norm(corners[1] - corners[0])
+    aligned = ease((.25 - shift / max(1., width)) / .10)
+    if not aligned:
+        return 0.
+    upper, lower = (.7 * live[ids] + .3 * points[ids] for ids in _CURVES[i])
+    if np.any(np.diff(upper[:, 0]) <= 0) or np.any(np.diff(lower[:, 0]) <= 0):
+        return 0.
+    top = np.interp(x[0], *upper.T).astype(np.float32)
+    bottom = np.interp(x[0], *lower.T).astype(np.float32)
+    left, right = upper[0, 0], upper[-1, 0]
+    u = (x - .5 * (left + right)) / (right - left)
+    v = (y - .5 * (top + bottom)) / np.maximum(.1, bottom - top)
+    inside = ease((1 - np.hypot(u / .42, v / .50)) / .53)
+    inside *= ease((bottom - top - .5) / .75)
+    # Leave dark pupils, highlights and a naturally warm iris alone.
+    # The cast must also be present across the surrounding sclera.
+    blue, green, red = cv2.split(tone)
+    amber = (red + green) * .5 - blue
+    cast = ease((amber - .10 * light) / np.maximum(10., .075 * light))
+    cast *= ease((red - green - 2) / 9) * ease((green - blue - 2) / 6)
+    cast *= ease((light / max(level, 1.) - .71) / .26) * ease((245 - light) / 24)
+    cast *= .68 + .32 * ease((radius - .4) / .7)
+    sclera = inside * ease((radius - 1.) / .40)
+    coverage = float((cast * sclera).sum() / max(1., sclera.sum()))
+    return .67 * cast * inside * np.float32(aligned * ease((coverage - .25) / .35))
+
+
 def profile_iris(net, crop, face, anchors, eye, irises, *, dim=None):
     """Restore missing contrast inside a washed-out, open synthetic eye."""
     if eye is None or not irises:
@@ -569,6 +602,8 @@ def profile_iris(net, crop, face, anchors, eye, irises, *, dim=None):
     green = tone[..., 1] - np.maximum(tone[..., 2], tone[..., 0])
     fringe = .86 * foreshortened * lid * ease(green / 11) * ease((2.25 - radius) / .86)
     tint = np.maximum(tint, strength * fringe)
+    warm = _warm_eye_tint(tone, light, points, live, i, xx + x, yy + y, radius, level)
+    tint = np.maximum(tint, ease(strength / .58) * warm)
     tone += (light[..., None] - tone) * tint[..., None]
     # Avoid an abrupt black spot when the photograph clips the pupil to
     # the luminance floor. Use a fixed bound per photo, independent of pose.

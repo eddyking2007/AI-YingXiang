@@ -306,7 +306,8 @@ class ProfileCheck:
             if second is not None:
                 inspect_window(second)
 
-    def refine_return(self, frame, primary, shifted, coarse, inset, *, workers=None, both_insets=False):
+    def refine_return(self, frame, primary, shifted, coarse, inset, *, workers=None,
+                      both_insets=False, lower=False):
         """Resolve two confirmed current-frame views that failed ordinary alignment."""
         gate = _profile(primary)
         if gate is None or agree(primary, inset) is None:
@@ -317,9 +318,12 @@ class ProfileCheck:
         height, visible = gate
         h, w = frame.shape[:2]
         gap = np.minimum(primary, [w - 1, h - 1] - primary).min()
-        # Leave closer faces covered. Further inland the normal edge-on
-        # checks already ran, so never retry a rejection from that path.
-        if not height <= gap < 1.5 * height or height * 448 < 32 * max(w, h):
+        # The lower-edge CPU path has already screened the original hint.
+        # Check the shifted view against the ordinary chin margin too.
+        if lower and (not both_insets or not lower_clearance(primary, frame.shape, height)):
+            return None
+        if (gap >= 1.5 * height or (not lower and gap < height)
+                or height * 448 < 32 * max(w, h)):
             return None
         # Two valid inset phases provide a stable scale. Check the complete
         # field at the intermediate 32-sample grid before combining them.
@@ -330,7 +334,27 @@ class ProfileCheck:
         if (both_insets and agree(primary, shifted) is not None
                 and np.linalg.norm(primary - shifted, axis=1).max() <= .06 * height):
             anchor = consensus
+        if lower and anchor is not consensus:
+            return None
         result, pair = self._sample_pair(frame, anchor, gate, workers, detail=True, midscale=both_insets)
+        if (pair is not None and anchor is consensus
+                and (result is None or any(agree(primary, p) is None for p in pair))
+                and height * 448 > 32 * max(w, h)
+                and np.linalg.norm(pair[0] - pair[1], axis=1).max() <= .06 * height
+                and agree(*pair) is not None and any(agree(anchor, p) is not None for p in pair)):
+            # Two strong observations at 32 samples can straddle the
+            # visible-eye limit. Keep the rejected pair as a veto only.
+            # Require denser full-field measurements consistent with
+            # both camera hints, both confirmed insets and all four views.
+            result, dense = self._sample_pair(frame, anchor, gate, workers, detail=True)
+            if result is None or dense is None:
+                return None
+            if any(agree(hint, p) is None for hint in (primary, shifted, coarse, inset) for p in dense):
+                return None
+            views = np.stack((*pair, *dense))
+            if np.linalg.norm(views[:, None] - views, axis=-1).max() > .06 * height:
+                return None
+            pair = dense
         if result is None or pair is None:
             return None
         if anchor is not primary and any(agree(primary, p) is None for p in pair):

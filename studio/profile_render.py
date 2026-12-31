@@ -66,6 +66,80 @@ def _photo_eye_colour(crop, anchors):
     return max(0., *values)
 
 
+def _socket(image, eye, direction, cheek, scale):
+    """Measure the local yellow cast below the lid relative to the cheek."""
+    def sample(x, y):
+        at = ((float(x) + .5) * scale - .5, (float(y) + .5) * scale - .5)
+        area = cv2.getRectSubPix(image, (9 * scale, 5 * scale), at)
+        b, g, r, _ = cv2.mean(area)
+        light = .114 * b + .587 * g + .299 * r
+        return light - b, light
+    patch, low = sample(eye[0] + 6 * direction, eye[1] + 7)
+    skin, high = sample(*cheek)
+    return patch - skin, skin, min(low, high), max(low, high)
+
+
+def _photo_socket(crop, anchors):
+    if not (30 < anchors[1, 0] - anchors[0, 0] < 44
+            and abs(anchors[2, 0] - anchors[:2, 0].mean()) < 6):
+        return None
+    values = []
+    for eye, direction in zip(anchors[:2], (-1, 1)):
+        cast, skin, lo, hi = _socket(crop, eye, direction, eye + (0, 20), 1)
+        if not (52 < lo <= hi < 235 and 2 < skin < 48 and abs(cast) < 25):
+            return None
+        # A bright reference can have twice the colour contrast of the
+        # same skin in a dim room. Save a ratio and bound near-neutral skin.
+        values.append(cast / max(10., skin))
+    return max(0., *values)
+
+
+def _under_eye(face, crop, anchors, photo):
+    """Cool a spurious yellow patch without recolouring the iris or lashes."""
+    if photo is None:
+        return face
+    span = anchors[1, 0] - anchors[0, 0]
+    yaw = anchors[2, 0] - anchors[:2, 0].mean()
+    if not (6 < span < 26 and abs(yaw) > 8):
+        return face
+    direction = 1 if yaw < 0 else -1
+    eye = anchors[int(yaw < 0)]
+    x, y = eye
+    cheek = anchors[2] + (24 * direction, 3)
+    if not (32 < x < 96 and 34 < y < 66 and 15 < cheek[0] < 112 and 16 < cheek[1]-y < 32):
+        return face
+    scale = len(face) // 128
+    cast, base, lo, hi = _socket(face, eye, direction, cheek, scale)
+    live, skin, a, b = _socket(crop, eye, direction, cheek, 1)
+    normal = max(photo * base, live, 0.)
+    extra = cast - normal
+    if extra <= 3 or min(skin, base) <= 1:
+        return face
+    strength = _smoothstep((26-span)/9) * _smoothstep((abs(yaw)-8)/5) * _smoothstep((span-6)/5)
+    strength *= _smoothstep((min(a, lo)-46)/34) * _smoothstep((240-max(b, hi))/18)
+    strength *= _smoothstep((min(base, skin)-1)/6) * _smoothstep((extra-3)/6)
+    if strength < .02:
+        return face
+    left, top = round(x)-24, round(y)
+    box = np.s_[top*scale:(top+20)*scale, left*scale:(left+48)*scale]
+    tile = face[box]
+    u = ((np.arange(48*scale, dtype='f') + .5)/scale + left - .5 - float(x)) * direction
+    v = (np.arange(20*scale, dtype='f')[:, None] + .5)/scale + top - .5 - float(y)
+    weight = _smoothstep((15-abs(u-6))/9) * _smoothstep((v-3)/3) * _smoothstep((17-v)/6)
+    blue, green, red = cv2.split(tile.astype(np.float32))
+    light = .114*blue + .587*green + .299*red
+    surplus = light - blue - np.float32(base+normal+1)
+    weight *= _smoothstep((light-38)/28) * _smoothstep((230-light)/30)
+    weight *= _smoothstep((red-green-3)/10) * _smoothstep((42-surplus)/19)
+    gain = weight * np.float32(strength) * np.clip(surplus, 0, min(15., extra))
+    if gain.max() < .5:
+        return face
+    # Keep red minus green and BT.601 luminance fixed.
+    out = face.copy()
+    out[box] = cv2.add(tile, cv2.merge((.886*gain, -.114*gain, -.114*gain)), dtype=cv2.CV_8U)
+    return out
+
+
 def _corner_depth(image, x, y):
     # A real, thin mouth seam can be darker than a generated wide shadow.
     # Compare the width of the dark band as well as its centre. Let the
@@ -387,11 +461,11 @@ def _profile_tone(face, crop, anchors, photo, *, balance=None):
     # differences, brightness and highlight protection in camera space.
     skin_tone = cheek if balance is None else _skin_sample(
         face, x - side * 23, y + 3, scale, balance=balance)[0]
-    strength *= _smoothstep((min(skin, light, a, b) - 60) / 60) * _smoothstep((skin_tone - 6) / 10)
+    strength *= _smoothstep((min(skin, light, a, b) - 48) / 45) * _smoothstep((skin_tone - 6) / 10)
     strength *= _smoothstep((246 - max(light, skin, a, b)) / 24)
     amount = np.float32(strength * _smoothstep((excess - 4) / 7) * min(14, (excess - 3) * .80))
     wing_amount = strength * _smoothstep((ring - 1) / 4) * min(14., .95 * ring)
-    wing_amount *= _smoothstep((min(wing_light, source_light) - 60) / 46)
+    wing_amount *= _smoothstep((min(wing_light, source_light) - 48) / 39)
     wing_amount *= _smoothstep((246 - max(wing_light, source_light)) / 24)
     if max(amount, wing_amount) < .5:
         return face
@@ -579,6 +653,100 @@ def _corner_colour(photo, points):
         b, g, r, _ = cv2.mean(patch)
         result.append((r - g) / max(45., .114 * b + .587 * g + .299 * r))
     return tuple(result)
+
+
+def _corner_pit(light):
+    """Measure an isolated indentation, rejecting a continuous dark seam."""
+    smoothed = cv2.blur(light, (3, 3))
+    # The enclosing window has at least five pixels of unused border.
+    horizontal = np.minimum(np.roll(smoothed, 5, 1), np.roll(smoothed, -5, 1))
+    vertical = np.minimum(np.roll(smoothed, 4, 0), np.roll(smoothed, -4, 0))
+    return np.minimum(1.5*(horizontal-smoothed), vertical-smoothed)
+
+
+def _finish_corner(face, crop, anchors, reference):
+    """Treat a residual cold corner after the final mouth geometry is known."""
+    if reference is None:
+        return face
+    span = anchors[1, 0] - anchors[0, 0]
+    shift = anchors[2, 0] - anchors[:2, 0].mean()
+    index = int(shift < 0)
+    x, y = anchors[3 + index]
+    if not (7 < span < 26 and abs(shift) > 7 and 38 < x < 90 and 78 < y < 105
+            and reference[index] > .10):
+        return face
+    side = 1 - 2 * index
+    scale = len(face) // 128
+    skin, level = _skin_sample(face, x-10*side, y, scale)
+    edge, source = _skin_sample(crop, x, y-1)
+    if min(skin, edge) <= 7 or min(level, source) < 41:
+        return face
+    strength = _smoothstep((26-span)/8) * _smoothstep((abs(shift)-7)/6) * _smoothstep((span-7)/4)
+    strength *= _smoothstep((edge-7)/8) * _smoothstep((skin-9)/10)
+    strength *= _smoothstep((reference[index]-.10)/.11)
+    if strength < .02:
+        return face
+    left, top = round(x)-17, round(y)-15
+    box = np.s_[top*scale:(top+30)*scale, left*scale:(left+34)*scale]
+    cut = face[box]
+    small = cv2.resize(cut, (34, 30), interpolation=cv2.INTER_AREA).astype(np.float32)
+    live = crop[top:top+30, left:left+34].astype(np.float32)
+    luma = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    camera = cv2.cvtColor(live, cv2.COLOR_BGR2GRAY)
+    blue, green, red = cv2.split(small)
+    colour = red-green
+    # The selected photo caps warmth. A desaturated reference, grey beard,
+    # blocked region or cold illumination must not lead to painted-on lips.
+    target = min(.23, .91*skin/level, .72*reference[index])
+    gap = cv2.blur(np.float32(target)*luma-colour, (3, 3))
+    if gap.max() < 2:
+        return face
+    # Alignment matrices use double precision. Keep both fields float32
+    # so that their joint resize also works in enhanced mode.
+    u = (np.arange(34, dtype='f') + left - float(x))*side
+    v = np.arange(30, dtype='f')[:, None] + top - float(y)
+    weight = _smoothstep((11-abs(u))/5) * _smoothstep((9-abs(v+1))/4)
+    weight *= _smoothstep((gap-1)/7) * _smoothstep((cv2.blur(colour, (5, 5))-1)/6)
+    weight *= _smoothstep((23-abs(green-blue))/8) * _smoothstep((colour+5)/8)
+    weight *= _smoothstep((luma/level-.34)/.22) * _smoothstep((1.15-luma/level)/.18)
+    support = _smoothstep((camera/source-.55)/.25) * _smoothstep((live[..., 2]-live[..., 1]-4)/10)
+    weight *= cv2.blur(support, (5, 5)) * np.float32(strength)
+    if weight.max() < .025:
+        return face
+    # Only lift a compact neutral pit with no corresponding camera shadow.
+    pit = _corner_pit(luma) - np.maximum(0, _corner_pit(camera))
+    evidence = _smoothstep((pit-6)/15) * _smoothstep((14-colour)/8)
+    area = cv2.GaussianBlur(cv2.dilate(evidence, None), (5, 5), .8)
+    lift = area * np.clip(.85*pit+4, 0, 30)
+    # A wide, grey extension can merge into the lip line. Require the
+    # outer cheek to be brighter and the camera not to show this shadow.
+    jaw = _skin_sample(crop, x-10*side, y)[1]
+    offset = cv2.blur((level-luma)-(jaw-camera), (5, 5))
+    outside = _smoothstep((3-u)/5) * _smoothstep((u+11)/5)
+    darker = _smoothstep((level-cv2.blur(luma, (5, 5))-4)/11)
+    muted = _smoothstep((20-colour)/9) * _smoothstep((colour-1)/6)
+    extra = np.clip((offset-6)*.60, 0, 14) * darker * muted * outside
+    lift = np.maximum(lift, extra)
+    # The three-pixel average can mistake the end of a deep lip crease
+    # for a pit. Protect the pixels beside the line from a bright halo.
+    darkest = cv2.erode(luma, None)
+    lift *= 1 - _smoothstep((luma-darkest-24)/22) * _smoothstep((.55-darkest/level)/.21)
+    # Recheck limits at the output resolution to preserve fine dark lines,
+    # teeth and isolated highlights in a restored 512-pixel face.
+    if scale != 1:
+        weight, lift = cv2.split(cv2.resize(cv2.merge((weight, lift)), cut.shape[1::-1]))
+        blue, green, red = cv2.split(cut.astype(np.float32))
+        luma = .114*blue + .587*green + .299*red
+        colour = red-green
+    weight *= _smoothstep((luma-34)/24) * _smoothstep((225-luma)/32)
+    weight *= _smoothstep((1.12-luma/level)/.14) * _smoothstep((23-abs(blue-green))/8)
+    add = weight * np.clip(np.float32(target)*luma-colour, 0, 20)
+    neutral = weight*lift - .299*add
+    if np.max(add + weight*lift) < .5:
+        return face
+    result = face.copy()
+    result[box] = cv2.add(cut, cv2.merge((neutral, neutral, neutral+add)), dtype=cv2.CV_8U)
+    return result
 
 
 def _profile_chroma(face, crop, anchors, reference):

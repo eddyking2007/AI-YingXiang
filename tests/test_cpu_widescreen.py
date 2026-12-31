@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from studio.swap import DetectionMiss, SwapEngine, _ARC, _NoCandidate
+from studio.swap import DetectionMiss, ObscuredFace, SwapEngine, _ARC, _NoCandidate, _WeakCandidate
 from tools.self_check import _check_movement
 
 
@@ -22,6 +22,32 @@ class WidescreenTests(TestCase):
 
     def sizes(self):
         return [args[0][1]["image"].shape[-1] for args in self.net.run.call_args_list]
+
+    @patch("studio.swap._landmarks")
+    def test_weak_pair_can_end_a_hold_only_at_the_same_border(self, decode):
+        edge = _ARC + (60, 84)
+        centre = _ARC + (60, 28)
+        for first, second, clipped in ((edge, edge, True), (centre, centre, False),
+                                       (edge, centre, False), (edge, _ARC - (0, 49), False)):
+            with self.subTest(clipped=clipped):
+                decode.side_effect = [_WeakCandidate(first), _WeakCandidate(second + (0, 12))]
+                with self.assertRaises(ValueError) as caught:
+                    self.engine._locate(self.image, 320)
+                self.assertEqual(isinstance(caught.exception, DetectionMiss), not clipped)
+        decode.side_effect = [_WeakCandidate(edge), centre + (0, 12)]
+        np.testing.assert_allclose(self.engine._locate(self.image, 320), 2 * centre)
+
+    @patch("studio.swap._landmarks")
+    def test_weak_profile_is_checked_for_obstruction_in_camera_coordinates(self, decode):
+        frame = np.full((720, 1280, 3), 100, np.uint8)
+        p = np.float32([[480, 526], [490, 533], [447, 567], [466, 619], [474, 623]]) * .25
+        blocked = frame.copy()
+        blocked[607:647, 453:493] = 255
+        for source, shift, error in ((frame, 0, _WeakCandidate), (blocked, 0, ObscuredFace),
+                                     (blocked, 6, _WeakCandidate)):
+            decode.side_effect = [_WeakCandidate(p), _WeakCandidate(p + (shift, 12))]
+            with self.assertRaises(error):
+                self.engine._locate_live(frame, hold_source=source)
 
     @patch("studio.swap._landmarks")
     def test_only_two_empty_cpu_results_allow_one_full_field_larger_pass(self, decode):

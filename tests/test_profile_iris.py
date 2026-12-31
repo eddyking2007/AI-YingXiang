@@ -29,6 +29,59 @@ def eye_scene(index=1):
 
 
 class IrisTests(TestCase):
+    def curved_lids(self, i):
+        a, x, p, white, live, photo = eye_scene(i)
+        u = np.arange(-8, 9, 2)
+        for ids, sign in zip(ex._CURVES[i], (-1, 1)):
+            p[ids, 0] = x + u
+            p[ids, 1] = 52 + sign * 3 * (1 - (u / 8)**2)
+        return a, x, p, white, live, photo
+
+    def test_amber_eye_correction_preserves_brightness_lids_and_skin(self):
+        for i in (0, 1):
+            a, x, p, face, live, photo = self.curved_lids(i)
+            ref = ex.photo_irises(photo, p)
+            face[:] = (68, 89, 119)
+            face[48:57, x-5:x+6] = (128, 146, 181)
+            for scale in (1, 4):
+                target = face.repeat(scale, 0).repeat(scale, 1)
+                eye = (i, 1., .17, (.34, p))
+                with patch.object(ex, "_profile_measure", return_value=(.27, p)):
+                    out = ex.profile_iris(None, live, target, a, eye, ref)
+                    with patch.object(ex, "_warm_eye_tint", return_value=0.):
+                        before = ex.profile_iris(None, live, target, a, eye, ref)
+                y, col = 52 * scale + scale // 2, (x-3) * scale + scale // 2
+                b, g, r = map(int, out[y, col])
+                self.assertLess((r + g) / 2 - b, 20)
+                self.assertGreater(r, b)
+                np.testing.assert_allclose(cv2.cvtColor(out, cv2.COLOR_BGR2GRAY),
+                                           cv2.cvtColor(before, cv2.COLOR_BGR2GRAY), atol=1)
+                ys, xs = np.where(np.any(out != before, axis=2))
+                self.assertGreater(len(xs), 0)
+                xx, yy = (xs + .5) / scale - .5, (ys + .5) / scale - .5
+                top, bottom = (np.interp(xx, *p[ids].T) for ids in ex._CURVES[i])
+                self.assertTrue(np.all((top < yy) & (yy < bottom)))
+
+    def test_brown_iris_alone_and_reflections_do_not_trigger_desaturation(self):
+        _, x, p, *_ = self.curved_lids(0)
+        xx, yy = ex._grid(15, 15, 1)
+        radius = np.hypot(xx - 7, yy - 7) / 3
+        tone = np.full((15, 15, 3), 143, np.float32)
+        tone[radius <= 1] = (111, 135, 168)
+
+        def tint(live=p):
+            light = cv2.cvtColor(tone, cv2.COLOR_BGR2GRAY)
+            return ex._warm_eye_tint(tone, light, p, live, 0, xx + x - 7, yy + 45, radius, 143.)
+
+        self.assertFalse(np.any(tint()))
+        tone[:] = (126, 144, 177)
+        tone[7, 7] = (226, 247, 255)
+        self.assertGreater(tint()[7, 4], .2)
+        self.assertEqual(tint()[7, 7], 0.)
+        self.assertFalse(np.any(tint(p + np.float32([0, 5]))))
+        p[ex._CURVES[0][0][3], 0] = x + 8
+        self.assertFalse(np.any(tint()))
+
     def single_iris(self, i):
         a, x, p, white, live, _ = eye_scene(i)
         _, _, second, _, _, photo = eye_scene(1 - i)

@@ -131,10 +131,24 @@ def _follow(live, prior, history, shade):
     # Do not propagate across an unreliable round trip, moving eyelid,
     # change of expression or newly visible edge of the face.
     error = np.linalg.norm(offset + warp(flow(prior, live)), axis=2)
-    support = ease((1.75 - error) / 1.42) * ease((7 - np.linalg.norm(offset, axis=2)) / 3)
+    speed = np.linalg.norm(offset, axis=2)
+    support = ease((1.75 - error) / 1.42) * ease((7 - speed) / 3)
     residual = abs(live - warp(prior))
-    support *= ease((15 - residual) / 10) * ease((12 - cv2.blur(residual, (3, 3))) / 8)
+    local = cv2.blur(residual, (3, 3))
+    support *= ease((15 - residual) / 10) * ease((12 - local) / 8)
     support *= np.min(np.minimum(where, 63 - where), axis=2) >= 1
+    # A blink can drag the flow field down over a still cheek. Where the
+    # aligned camera pixels agree without that motion, sample the shading
+    # closer to its original position. Never revive a rejected track.
+    raw = abs(live - prior)
+    fixed = cv2.blur(raw, (3, 3))
+    above = cv2.blur(raw, (9, 8), anchor=(4, 7))
+    quiet = ease((9 - fixed) / 6) * ease((speed - .1) / .6)
+    quiet *= ease((local + .8 - .70 * fixed) / 2)
+    quiet *= ease((abs(offset[..., 1]) - .25) / .6)
+    quiet *= ease((_GRID[..., 1] - 24) / 5) * ease((40 - _GRID[..., 1]) / 6)
+    quiet *= ease((above - 3) / 7)
+    where -= quiet[..., None] * offset
     delta = warp(history) - shade
     support *= ease((24 - abs(delta)) / 13)
     return support * cv2.GaussianBlur(delta, (3, 3), .38)

@@ -284,6 +284,28 @@ class MotionTests(TestCase):
         self.assertIsNone(engine._registration)
         self.assertIsNone(engine._latent)
 
+    def test_hold_on_a_miss_needs_detail_near_the_previous_face(self):
+        engine = SwapEngine.__new__(SwapEngine)
+        engine._live_side = 320
+        engine._latent = object()
+        engine._locate = Mock(side_effect=DetectionMiss("失检"))
+        matrix = np.float32([[1, 0, -128], [0, 1, -48]])
+        frame = np.full((240, 384, 3), 127, np.uint8)
+        moved = cv2.GaussianBlur(self.crop, (5, 5), 1) + 8
+        history = Registration.remember(self.crop, self.points + (128, 48), matrix, frame.shape)
+        matrix[:, 2] = 0
+        # Content elsewhere in the image cannot justify a frozen preview.
+        frame[:128, :128] = self.crop
+        for patch, hold in ((self.crop, True), (moved, True), (self.crop[::-1], False),
+                            (np.full_like(self.crop, 125), False)):
+            frame[58:186, 116:244] = patch
+            engine._registration = history
+            self.assertIsNone(engine.process(frame))
+            self.assertEqual(engine.tracking_miss, hold)
+            self.assertIsNone(engine._registration)
+        self.assertFalse(Registration.remember(
+            self.crop * 0, self.points, self.unit, frame.shape).lost_detail(moved))
+
     def test_yaw_allowed_in_live_frame_but_not_reference_photo(self):
         points = np.float32([[61, 51], [72, 52], [52, 72], [64, 92], [71, 93]])
         for p in (points, points[[1, 0, 2, 4, 3]] * [-1, 1] + [128, 0]):

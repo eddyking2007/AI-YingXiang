@@ -31,7 +31,7 @@ from .occlusion import ObscuredFace, draw_foreground, foreground
 from .profile import ProfileCheck, _RESIZE_STRIPS, _reduce, covered_feature
 from .profile_render import (
     _far_eye, _lash_dot, _nose_motion, _profile_corner, _profile_edge, _profile_lip,
-    _cheek_spot, _corner_colour, _profile_chroma,
+    _cheek_spot, _corner_colour, _finish_corner, _profile_chroma, _photo_socket, _under_eye,
     _closed_wing, _photo_eye_colour, _profile_cheek, _profile_eye_colour,
     _photo_nose, _profile_shadow, _profile_tip, _profile_tone, _smoothstep,
 )
@@ -50,6 +50,22 @@ class DetectionMiss(ValueError):
 
 class _NoCandidate(DetectionMiss):
     """An empty detector result, distinct from a weak or ambiguous face."""
+
+
+class _WeakCandidate(DetectionMiss):
+    """A weak observation can veto a hold, but cannot supply an alignment."""
+
+    def __init__(self, points):
+        super().__init__("面部不清晰，请正对镜头")
+        self.points = points
+        self.repeated = None
+
+    def edges(self, width, height, dx=0, dy=0):
+        points = self.points - np.float32([dx, dy])
+        extent = np.linalg.norm(points[3:].mean(0) - points[:2].mean(0))
+        # Compare in detector coordinates, excluding letterbox padding.
+        room = np.r_[points.min(0), (width-1, height-1) - points.max(0)]
+        return room < .17 * extent
 
 
 class _NarrowEyes(ValueError):
@@ -535,6 +551,22 @@ def _sample(frame, matrix, size):
         big = cv2.warpAffine(frame, grid, (2 * size, 2 * size))
         return cv2.resize(big, (size, size), interpolation=cv2.INTER_AREA)
     return cv2.warpAffine(frame, matrix, (size, size))
+
+
+def _check_missed_profile(frame, points):
+    """Veto reuse of a prior frame if a panel covers a rejected profile."""
+    if frame is None or points is None or not np.isfinite(points).all():
+        return False
+    height = np.linalg.norm(points[3:].mean(0) - points[:2].mean(0))
+    if (height * 512 < 32 * max(frame.shape[:2])
+            or np.linalg.norm(points[1] - points[0]) >= .4 * height):
+        return False
+    scale = 40 / height
+    grid = np.column_stack((np.eye(2) * scale, 64 - points.mean(0) * scale))
+    anchors = points @ grid[:, :2].T + grid[:, 2]
+    if covered_feature(_sample(frame, grid, 128), anchors):
+        raise ObscuredFace("面部遮挡过多，请移开遮挡物")
+    return True
 
 
 @lru_cache(maxsize=1)
@@ -1189,7 +1221,7 @@ def _landmarks(outputs: list[np.ndarray], side: int) -> np.ndarray:
         raise DetectionMiss("没有检测到人脸")
     index = int(np.asarray(selected).item())
     if scores[index] < 0.60:
-        raise DetectionMiss("面部不清晰，请正对镜头")
+        raise _WeakCandidate(points[index])
     # NMS can switch between nearby anchors from frame to frame. Average
     # only mutually consistent estimates for this detection, after rejecting
     # multiple people. No stale landmarks are carried across frames.
@@ -1273,6 +1305,7 @@ class SwapEngine:
         self._chin_level = 0.
         self._stubble = None
         self._eye_colour = None
+        self._socket_cast = None
         self._nose_tone = None
         self.status = "请选择一张单人正面照"
         self._restorer = None
@@ -1336,6 +1369,17 @@ class SwapEngine:
                 raise
             try:
                 points = locate(dx, dy)
+            except _WeakCandidate as second:
+                # When both full views put a feature against the same
+                # boundary, the person may already be leaving the frame.
+                # End the previous preview instead of holding it on screen.
+                if isinstance(first, _WeakCandidate):
+                    if (first.edges(rw, rh) & second.edges(rw, rh, dx, dy)).any():
+                        raise ValueError("面部靠近画面边缘，请移到镜头中央") from second
+                    repeat = second.points - np.float32([dx, dy])
+                    if np.linalg.norm(first.points - repeat, axis=1).max() <= 3:
+                        second.repeated = repeat / scale
+                raise
             except _NoCandidate:
                 # With a 16:9 camera the 320px CPU pass sees only 180
                 # rows of content. Try the dynamic CPU graph once at 416
@@ -1469,6 +1513,7 @@ class SwapEngine:
         self._chin_level = 0.
         self._stubble = None
         self._eye_colour = None
+        self._socket_cast = None
         self._nose_tone = None
         try:
             points = self._locate(photo_bgr, 640)
@@ -1497,6 +1542,7 @@ class SwapEngine:
             self._nose_tone = _photo_nose(sample, anchors)
             self._corner_colour = _corner_colour(sample, anchors)
             self._eye_colour = _photo_eye_colour(sample, anchors)
+            self._socket_cast = _photo_socket(sample, anchors)
             if getattr(self, "_mesh", None) is not None:
                 mesh = expression.measure(self._mesh, sample)
                 self.photo_advice = expression.photo_advice(mesh, anchors)
@@ -1516,7 +1562,7 @@ class SwapEngine:
     def _live_alignment(self, frame, *, view=None, checks=None):
         if view is None:
             view = _apply_gain(frame, _cast_gain(frame))
-        points, crop, matrix = self._locate_live(view)
+        points, crop, matrix = self._locate_live(view, hold_source=frame)
         if view is not frame:
             # Reuse only coordinates. Occlusion, expression and colour
             # matching must all see the actual camera pixels.
@@ -1584,12 +1630,16 @@ class SwapEngine:
                     checks.append(workers.submit(profile.reject_multiple, view))
         return points, crop, matrix
 
-    def _locate_live(self, frame):
+    def _locate_live(self, frame, *, hold_source=None):
         # A miss, a point off screen, multiple faces or a failed reference
         # photo never enters the profile rescue path.
         check = getattr(self, "_profile", None)
         try:
             points = self._locate(frame, self._live_side)
+        except _WeakCandidate as error:
+            if _check_missed_profile(hold_source, error.repeated) and check is not None:
+                check.reject_multiple(frame, small_background=True)
+            raise
         except _NarrowEyes as error:
             if check is None or self._live_side != _LIVE_GPU:
                 raise
@@ -1622,11 +1672,21 @@ class SwapEngine:
             edge = gap < 1.5 * height
             lower = gap < height
             if (self._live_side != _LIVE_CPU or max(w, h) < 1.5 * min(w, h)
-                    or np.rint(height) <= 48
-                    or (lower and (primary is None or not lower_clearance(points, frame.shape, height, hint=True)))
-                    or height * (448 if edge else 512) < 32 * max(w, h)):
+                    or np.rint(height) <= 48):
                 raise
-            retry = self._inset_alignment(frame, points, can_confirm=can_confirm, padded=edge)
+            try:
+                if (height * (448 if edge else 512) < 32 * max(w, h)
+                        or (lower and (primary is None
+                                       or not lower_clearance(points, frame.shape, height, hint=True)))):
+                    raise
+                retry = self._inset_alignment(frame, points, can_confirm=can_confirm, padded=edge)
+            except DetectionMiss:
+                # A failed fit would otherwise allow replay of the last
+                # good frame before the ordinary obstruction checks run.
+                # Use the hint only to veto a hold, never to render a face.
+                if _check_missed_profile(hold_source, points):
+                    check.reject_multiple(frame, small_background=True)
+                raise
             refined = retry[0]
             gate = _profile(refined)
             if (gate is None or np.linalg.norm(refined[gate[1]] - points[gate[1]]) > .12 * height
@@ -1743,11 +1803,14 @@ class SwapEngine:
                 # the eyes too close together. Use the confirmed second grid
                 # as the sampling anchor. The full-frame hint only vetoes.
                 gap = np.minimum(primary, np.array(frame.shape[1::-1]) - 1 - primary).min()
-                if first_inset is None or not height <= gap < 1.5 * height:
+                # When both inset fits failed, reserve the full area below
+                # the mouth (about 35 of 40 aligned pixels) on CPU returns.
+                lower = padded and self._live_side == _LIVE_CPU and .875 * height <= gap < height
+                if first_inset is None or not (lower or height <= gap < 1.5 * height):
                     raise
                 points = self._profile.refine_return(
                     frame, secondary, primary, fused, first_inset,
-                    workers=getattr(self, "_workers", None), both_insets=True)
+                    workers=getattr(self, "_workers", None), both_insets=True, lower=lower)
                 if points is None or (confirmed is not None and agree(confirmed, points) is None):
                     raise
                 crop, matrix = _align(frame, points, 128)
@@ -2135,6 +2198,7 @@ class SwapEngine:
                 face = _nose_motion(face, anchors)
                 face = _profile_tone(face, crop, anchors, getattr(self, "_nose_tone", None), balance=balance)
                 face = _profile_eye_colour(face, crop, anchors, getattr(self, "_eye_colour", None))
+                face = _under_eye(face, crop, anchors, getattr(self, "_socket_cast", None))
                 face = _cheek_spot(face, crop, anchors)
                 face = _profile_cheek(face, crop, anchors)
                 if getattr(self, "_mesh", None) is not None:
@@ -2144,6 +2208,7 @@ class SwapEngine:
                             colour=getattr(self, "_lip_colour", None))
                     except Exception:
                         _LOG.warning("侧脸唇线复核失败，保留本帧合成结果", exc_info=True)
+                face = _finish_corner(face, crop, anchors, getattr(self, "_corner_colour", None))
                 if eye is not None and getattr(self, "_irises", None) and self._mesh is not None:
                     try:
                         face = expression.profile_iris(
@@ -2178,6 +2243,12 @@ class SwapEngine:
                 self._registration.seam = seam.sample
         except ValueError as error:
             self.tracking_miss = not checks and isinstance(error, DetectionMiss)
+            if (self.tracking_miss and isinstance(previous, Registration)
+                    and previous.matrix is not None and previous.current(frame_bgr.shape)):
+                try:
+                    self.tracking_miss = not previous.lost_detail(_sample(frame_bgr, previous.matrix, 128))
+                except cv2.error:
+                    self.tracking_miss = False
             self.status = _visibility_message(error, frame_bgr)
             return None
         except Exception as error:

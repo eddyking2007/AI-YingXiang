@@ -310,11 +310,28 @@ class Registration:
     stubble_edges: np.ndarray | None = None
     tone: np.ndarray | None = None
     contour_shade: np.ndarray | None = None
+    matrix: np.ndarray | None = None
 
     @classmethod
     def remember(cls, crop, points, matrix, shape):
         anchors = points @ matrix[:, :2].T + matrix[:, 2]
-        return cls(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), anchors, shape, time.monotonic())
+        return cls(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), anchors, shape, time.monotonic(),
+                   matrix=matrix.copy())
+
+    def lost_detail(self, crop):
+        """Veto a stale preview on a miss. Never use the match to render."""
+        def detail(gray):
+            light = gray.astype(np.float32)
+            return light - cv2.GaussianBlur(light, (11, 11), 2.2)
+
+        # Look for the area between eyes and lips within a small translation.
+        # Correlate detail rather than overall skin tone or a wall's gradient.
+        before = detail(self.gray)[40:94, 45:83]
+        if before.std() < 2:
+            return False
+        latest = detail(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY))[24:110, 29:99]
+        score = cv2.matchTemplate(latest, before, cv2.TM_CCOEFF_NORMED)
+        return not (score.max() >= .22)
 
     def current(self, shape, *, now=None):
         observed = time.monotonic() if now is None else now
