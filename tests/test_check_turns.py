@@ -10,6 +10,47 @@ import numpy as np
 from tools import check_turns as turns
 
 
+class ShakeExposureTests(TestCase):
+    def test_jump_in_light_and_motion_preserves_size_and_source(self):
+        frame = np.full((90, 144, 3), 100, np.uint8)
+        frame[42:48, 69:75] = 200
+        for index, shade in ((0, 98), (8, 77), (9, 109), (22, 93)):
+            result = turns._shake_exposure(frame, index)
+            self.assertEqual(result.shape, frame.shape)
+            self.assertEqual(result.dtype, frame.dtype)
+            self.assertEqual(result[0, 0, 0], shade)
+            self.assertFalse(np.shares_memory(frame, result))
+            y, x = np.where(result[:, :, 0] > 1.5 * shade)
+            self.assertAlmostEqual(y.mean(), 44.5 + 12 * np.cos(.42 * index), delta=.6)
+            self.assertAlmostEqual(x.mean(), 71.5 + 28 * np.sin(.53 * index), delta=.6)
+
+    def test_sampling_keeps_exposure_and_motion_tied_to_input_time(self):
+        camera = Mock()
+        frame = np.full((90, 144, 3), 100, np.uint8)
+        frame[:, 60:70] = 180
+        camera.read.return_value = True, frame
+        engine = Mock(tracking_miss=False, status="ok")
+        engine.process.side_effect = lambda x: x - 20
+        meter = Mock()
+        with (patch.object(turns.cv2, "VideoCapture", return_value=camera),
+              patch.object(turns, "fit", side_effect=lambda f, _: f),
+              patch.object(turns, "marked", side_effect=lambda f, _: f)):
+            turns.replay(engine, "clip", 120, 9, 12, True, flicker=meter,
+                         skip_frames=(127,), shake_exposure=True)
+        self.assertEqual(camera.grab.call_count, 1)
+        self.assertEqual(meter.observe.call_count, 9)
+        for call, i in zip(meter.observe.call_args_list, [*range(7), 8, 9]):
+            self.assertEqual(call.args[1], 120 + i)
+            np.testing.assert_array_equal(call.args[2], turns._shake_exposure(frame[:, ::-1], i))
+        camera.release.assert_called_once()
+
+    def test_reject_unrelated_motion_modes(self):
+        for mode in ("--motion-cycle", "--motion-wide", "--motion-exposure", "--sweep-edges"):
+            with self.assertRaises(SystemExit), redirect_stderr(StringIO()) as error:
+                turns.main([__file__, "--shake-exposure", mode])
+            self.assertIn("--shake-exposure 只适用", error.getvalue())
+
+
 class IrisTests(TestCase):
     def test_offsets_follow_the_visible_eye_and_ignore_scale_and_translation(self):
         from tests.test_lowlight import dim_scene

@@ -72,6 +72,45 @@ def _pose(points):
     return (1 if shift > 0 else -1), np.float32(strength)
 
 
+@lru_cache(maxsize=1)
+def _upper_band():
+    y, x = np.indices((68, 128), dtype=np.float32)
+    return ease((y - 4) / 11) * ease((68 - y) / 19) * ease((58 - abs(x - 64)) / 14)
+
+
+def upper_transition(toned, crop, mask, basic, points):
+    """Keep the upper outline of the generated face where both textures agree."""
+    if points is None:
+        return mask
+    # An already retracted boundary (hair, glasses, a sharp edge) is a
+    # veto. Never bridge such a gap just because its neighbours are skin.
+    part = mask[:68]
+    outer = cv2.dilate(mask[:76], _DILATE)[:68]
+    veto = cv2.dilate(cv2.subtract(basic[:72], mask[:72]), None, iterations=4)[:68]
+    live, model = crop[:76], toned[:76]
+    error = cv2.cvtColor(cv2.absdiff(model, live), cv2.COLOR_BGR2GRAY).astype(np.float32)
+    distance = cv2.GaussianBlur(error, (9, 9), 2.1)[:68]
+    delta = cv2.cvtColor(cv2.subtract(model, live, dtype=cv2.CV_32F), cv2.COLOR_BGR2GRAY)
+    detail = cv2.blur(abs(delta - cv2.GaussianBlur(delta, (11, 11), 2.5)), (7, 7))[:68]
+    shade = cv2.GaussianBlur(delta, (7, 7), 1.6)[:68]
+    support = ease((18 - veto.astype(np.float32)) / 17) * ease((38 - distance) / 23)
+    support *= ease((11 - detail) / 7) * ease((30 + shade) / 17) * ease((37 - shade) / 20)
+    # A strong isolated strand can vanish in a local average. Taper the
+    # actual pixel too, without spreading a new edge across the temple.
+    support *= ease((52 - error[:68]) / 22)
+    gain = cv2.subtract(outer, part) * _upper_band()
+    gain *= np.minimum(1.9 * support, cv2.GaussianBlur(support, (13, 13), 3.))
+    gain *= ease((distance - .25) / 2.5)
+    gain /= np.sqrt(1 + (gain * distance / (255 * 7))**2)
+    # Even a complete withdrawal can be below the absolute veto threshold
+    # in the faint outer fringe. Keep zero transparent and taper down to
+    # it without a one-level toggle between zero and a full dilation.
+    gain = np.minimum(gain, part * np.float32(4))
+    out = mask.copy()
+    out[:68] = cv2.add(part, gain, dtype=cv2.CV_8U)
+    return out
+
+
 @lru_cache(maxsize=2)
 def _zones(side):
     y, x = np.indices((128, 128), dtype=np.float32)
@@ -223,6 +262,13 @@ def _front_band():
     return ease((radius - .10) / .24) * ease((eyes - .62) / .75)
 
 
+@lru_cache(maxsize=1)
+def _upper_motion():
+    x, y = _GRID.transpose(2, 0, 1)
+    rim = ease((abs(x - 31.75) + np.maximum(0, 20 - y) - 11) / 9)
+    return ease((32 - y) / 9) * ease((y - 1) / 8) * rim
+
+
 def _weights(points, previous):
     side, strength = _pose(points)
     front = _front_weight(points)
@@ -277,7 +323,11 @@ def steady(face, gray, mask, points, previous, *, prepared=_PENDING):
         # Share the flow check when a frontal pose turns towards profile.
         # Never add both corrections to the same pixel.
         amount = np.maximum(amount, .78 * front * _front_band())
-    bias = amount * change / np.maximum(.55, alpha)
+    # Keep a moving blend boundary from introducing a second brightness
+    # change. Use only the already verified same-side camera flow.
+    band = max(front, same_side) * _upper_motion()
+    amount = np.maximum(amount, .96 * band)
+    bias = amount * change / np.maximum(.55 - .32 * band, alpha)
     bias = np.clip(bias, -5, 5)
     if np.max(abs(bias)) < .4:
         return face, shade

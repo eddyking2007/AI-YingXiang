@@ -67,15 +67,29 @@ def _lid_gap(points, index):
     return float(gaps.mean())
 
 
+def _photo_opening(points, anchors, *, advice_only=False):
+    """A foreshortened far lid alone can prompt a tip, never change the face."""
+    if not isinstance(points, np.ndarray) or points.shape != (478, 2) or not np.isfinite(points).all():
+        return None
+    span = anchors[1, 0] - anchors[0, 0]
+    shift = anchors[2, 0] - anchors[:2, 0].mean()
+    gaps = [_lid_gap(points, i) for i in (0, 1)]
+    visible = [gap for gap in gaps if gap is not None]
+    if len(visible) == 2:
+        return max(visible)
+    if visible and abs(shift) > .35 * span:
+        return visible[0] if advice_only else gaps[int(shift < 0)]
+    return None
+
+
 def photo_advice(points, anchors):
     """Offer a single, optional tip for the selected still, never live frames."""
     if not isinstance(points, np.ndarray) or points.shape != (478, 2) or not np.isfinite(points).all():
         return ""
     span = anchors[1, 0] - anchors[0, 0]
     offset = abs(anchors[2, 0] - anchors[:2, 0].mean())
-    gaps = [_lid_gap(points, i) for i in (0, 1)]
-    visible = [gap for gap in gaps if gap is not None]
-    if visible and max(visible) < .10 and (len(visible) == 2 or offset > .35 * span):
+    opening = _photo_opening(points, anchors, advice_only=True)
+    if opening is not None and opening < .10:
         return "照片里眼睛看不清，建议换睁眼正脸照。"
     if span < 31 and offset > .44 * span:
         return "照片偏侧，换正脸照更适合左右转头。"

@@ -986,8 +986,19 @@ def _check_skips(skip_frames, start, count):
         raise ValueError("--skip-frames 只能跳过首个和最后一个采样帧之间的原片帧")
 
 
+def _shake_exposure(frame, index):
+    """Move a live clip through a brief light change on the source timeline."""
+    h, w = frame.shape[:2]
+    matrix = cv2.getRotationMatrix2D((w / 2, h / 2), 3 * np.sin(index * .36), 1.)
+    matrix[:, 2] += (28 * np.sin(index * .53), 12 * np.cos(index * .42))
+    moved = cv2.warpAffine(frame, matrix, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+    gain = np.interp(index, [0, 8, 9, 16, 22], [.98, .77, 1.09, 1.03, .93])
+    return cv2.convertScaleAbs(moved, alpha=gain)
+
+
 def replay(engine, clip, start, count, fps, mirror, *, observe=None, returns=(), exposure_seed=None, cast=None,
-           flicker=None, speech=None, reference=None, frame_step=1, skip_frames=(), clip_clock=False):
+           flicker=None, speech=None, reference=None, frame_step=1, skip_frames=(), clip_clock=False,
+           shake_exposure=False):
     """Replay count samples on the source timeline, starting at frame start."""
     if reference is not None and (speech is not None or flicker is not None):
         raise ValueError("参考照片测量需要单独回放")
@@ -999,6 +1010,7 @@ def replay(engine, clip, start, count, fps, mirror, *, observe=None, returns=(),
         if frame_step != 1 or meter is None or returns:
             raise ValueError("--skip-frames 需选择闪烁、口型或参考照片测量，不能与 --frame-step 同用")
         _check_skips(skip_frames, start, count)
+    clip_clock = clip_clock or shake_exposure
     skipped = set(skip_frames)
     camera = cv2.VideoCapture(str(clip))
     waiting = object()
@@ -1049,6 +1061,8 @@ def replay(engine, clip, start, count, fps, mirror, *, observe=None, returns=(),
             if mirror:
                 frame = cv2.flip(frame, 1)
             frame = fit(frame, (1280, 720))
+            if shake_exposure:
+                frame = _shake_exposure(frame, index)
             if rng is not None:
                 # Advance seeded noise on skipped inputs, exactly as in a
                 # dense run. Only selected frames enter the engine or guard.
@@ -1275,6 +1289,8 @@ def main(argv=None):
     sampling.add_argument("--skip-frames", type=_skip_list, default=(), metavar="N,M,...",
                           help="用于闪烁、口型或参考照片测量，跳过指定原片帧号（从 0 开始，英文逗号分隔）")
     parser.add_argument("--mirror", action="store_true")
+    parser.add_argument("--shake-exposure", action="store_true",
+                        help="在视频回放中叠加平移、倾斜和先变暗后突然变亮的光线，按原片帧号推进")
     parser.add_argument("--cast", choices=["warm", "cool", "alternate"],
                         help="模拟偏暖、偏冷或每三帧切换一次的光线，只用于视频回放")
     parser.add_argument("--exposure-seed", type=int,
@@ -1331,6 +1347,8 @@ def main(argv=None):
     if args.frame_step < 1 or (args.frame_step != 1 and not timed):
         parser.error("--frame-step 需为正整数，跳帧只适用于 --measure-flicker、--measure-speech 或 --measure-reference")
     motion = args.motion_cycle or args.motion_exposure or args.motion_wide
+    if args.shake_exposure and (motion or args.sweep_edges):
+        parser.error("--shake-exposure 只适用于视频回放")
     if args.cast and (motion or args.sweep_edges):
         parser.error("--cast 只适用于视频回放")
     if args.exposure_seed is not None and (args.exposure_seed < 0 or args.motion_cycle or args.motion_wide or args.sweep_edges):
@@ -1446,6 +1464,9 @@ def main(argv=None):
     reference = ReferenceMotion() if args.measure_reference else None
     meter = reference or speech or flicker
     diagnostic = {}
+    if args.shake_exposure:
+        diagnostic["shake_exposure"] = True
+        print(f"模拟镜头晃动和曝光变化，原片第 {args.start} 帧为起点，第 {args.start + 9} 帧开始变亮。")
     if reference is not None:
         diagnostic["reference"] = reference
     elif speech is not None:

@@ -55,12 +55,33 @@ class LongAbsenceTests(TestCase):
                 self.assertAlmostEqual(writes[1][0], 4.307)
 
     def test_hung_render_cannot_defer_retries_indefinitely(self):
-        writes = replay(4.19, [], [.18], run_for=1.4)
-        self.assertEqual([k for _, k in writes], [0, 0])
-        # Last negative observation completed at 4.110.
-        bound = 4.11 + video._RENDER_GAP
-        self.assertGreaterEqual(writes[1][0], bound)
-        self.assertLessEqual(writes[1][0], bound + video._FRAME_PERIOD)
+        for delay in (.18, .33):
+            with self.subTest(delay=delay):
+                writes = replay(4.19, [], [delay], run_for=1.4)
+                self.assertEqual([k for _, k in writes], [0, 0])
+                # Last negative observation completed at 4.110.
+                bound = 4.11 + video._RENDER_GAP
+                self.assertGreaterEqual(writes[1][0], bound)
+                self.assertLessEqual(writes[1][0], bound + video._FRAME_PERIOD)
+
+    def test_expensive_or_repeated_cover_leaves_room_for_two_returning_frames(self):
+        # A duplicate at 4.510, 4.310 or 8.310 used to invalidate
+        # both captures even when the renderer never missed a frame.
+        for start, delays, cards in ((4.61, [.33], 1), (4.5, [.19, .42], 1),
+                                    (8.38, [.18, .18, .33], 2)):
+            with self.subTest(delays=delays):
+                writes = replay(start, [(0, .11, 100), (.12, .09, 101)], delays)
+                self.assertAlmostEqual(writes[0][0], .355)
+                self.assertEqual([key for _, key in writes[:cards + 1]], [0] * cards + [101])
+                self.assertAlmostEqual(writes[cards][0], start + .21)
+
+    def test_following_retry_runs_and_discards_both_captures_during_the_write(self):
+        # The 8.610 retry blocks until 8.940. Only 102 and 103 are fresh.
+        returning = [(0, .08, 100), (.15, .08, 101), (.35, .05, 102), (.43, .07, 103)]
+        writes = replay(8.65, returning, [.33])
+        self.assertEqual([key for _, key in writes[:3]], [0, 0, 103])
+        self.assertAlmostEqual(writes[1][0], 8.61)
+        self.assertAlmostEqual(writes[2][0], 9.15)
 
     def test_a_fast_card_after_a_slow_one_cannot_displace_the_confirmed_frame(self):
         # At 1.800 the first positive result starts confirmation. Sending

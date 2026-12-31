@@ -114,6 +114,7 @@ _CAMERA_GAP = 0.45
 _CAMERA_TIMEOUT = 3.0
 _RENDER_GAP = 1.25
 _RENDER_TIMEOUT = 8.0
+_CARD_RETRY = 3 * _RENDER_GAP
 
 
 def _writer_busy(costs):
@@ -571,6 +572,7 @@ class VideoSession(QThread):
             pending_since = None
             retry_until = 0.0
             accept_after = slow_card_at = 0.0
+            card_delay = _CARD_RETRY
             covered_until = 0.0
             route_ready = True
             slow = False
@@ -616,6 +618,7 @@ class VideoSession(QThread):
                     last_written = None
                     write_costs = card_costs = ()
                     covered_until = 0.0
+                    card_delay = _CARD_RETRY
                 route = new_route
                 live = device is not None and not held and not calibration
                 wake_at = clock.deadline(out, live and out is not self.waiting, ready_at=last_completed)
@@ -774,12 +777,15 @@ class VideoSession(QThread):
                 # waited for a verdict. Once it is due and still needed,
                 # don't move the blocking call one tick closer to re-entry.
                 retry_ready = (live and out is self.waiting and slow_card_at and guard.recovering
-                               and guard.confirm_until <= now and last_result >= slow_card_at + 3 * _RENDER_GAP)
-                if not protect and now < deadline and not retry_ready:
-                    continue
+                               and guard.confirm_until <= now and last_result >= slow_card_at + card_delay)
                 fresh = (live and out is not self.waiting and not guard.holding
                          and last_result - last_processed < _CAMERA_GAP)
-                clock.sent(out, now, restart=protect, ready_at=last_completed if fresh else None)
+                # Skipped cover slots advanced the clock without a write.
+                # Start a fresh cadence at the first confirmed composite.
+                resume = fresh and slow_card_at and route_ready
+                if not protect and now < deadline and not retry_ready and not resume:
+                    continue
+                clock.sent(out, now, restart=protect or resume, ready_at=last_completed if fresh else None)
                 if device is not None and self.sharing.is_set():
                     try:
                         muted = held or self.hold.is_set() or released != self.hold.released_at
@@ -796,7 +802,9 @@ class VideoSession(QThread):
                             # another blocking write can consume both returning
                             # frames. Allow one in-flight job and two new ones.
                             new_outage = slow_card_at < timing.seen + _CAMERA_GAP <= now
-                            retry_at = max(slow_card_at + 3 * _RENDER_GAP, guard.confirm_until)
+                            stalled = camera_stalled or slow or now >= last_result + _RENDER_GAP
+                            gap = _CARD_RETRY if stalled else card_delay
+                            retry_at = max(slow_card_at + gap, guard.confirm_until)
                             # During a long absence the retry can fall just
                             # before the first returning frame completes.
                             # Wait for the next verdict or a stream gap.
@@ -804,8 +812,18 @@ class VideoSession(QThread):
                                        and last_result < retry_at and now < last_result + _RENDER_GAP)
                             if not new_outage and (now < retry_at or pending):
                                 continue
+                        prior_card = slow_card_at
                         slow_card_at = self._write(device, frame)
                         done = time.monotonic()
+                        card_delay = _CARD_RETRY
+                        if live and guard.recovering and slow_card_at:
+                            # Skip one duplicate if the visible cover consumed
+                            # 5% of its retry window or blocked twice. Include
+                            # the skipped write's estimated cost to stay near
+                            # the following slot. A new outage still preempts.
+                            cost = slow_card_at - now
+                            if prior_card or cost >= .05 * _CARD_RETRY:
+                                card_delay = min(_RENDER_TIMEOUT, 2 * _CARD_RETRY + cost)
                         covered_until = 0.0
                         covering = live and guard.recovering and frame is self.waiting and not slow_card_at
                         card_costs = (*card_costs[-1:], done - now) if covering else ()

@@ -376,6 +376,51 @@ def _reference_input(latent, profile, gain, *, direction=None, damping=0.):
     return (blended * magnitude).astype(latent.dtype, copy=False)
 
 
+class _ClosedPhoto(NamedTuple):
+    amount: float
+    front: np.ndarray
+    turn: np.ndarray
+
+    def apply(self, reference, view):
+        # Amplifying a shut eye in the photo can overpower a clearly
+        # open live eye. Retain the original pose ramp and its timing.
+        mix = _smoothstep((view - 1.24) / .16)
+        target = _normalized(self.front + mix * (self.turn - self.front))
+        base = reference.astype(np.float32, copy=False)
+        return (base + self.amount * (target - base)).astype(reference.dtype, copy=False)
+
+    def retry(self, reference):
+        # This vector is only used for the same-frame eyelid recovery.
+        direction = _normalized(reference.astype(np.float32, copy=False))
+        return (reference + self.amount * (.83 * direction - reference)).astype(reference.dtype)
+
+
+def _closed_photo(mesh, anchors, pair, views):
+    """Re-centre a side portrait with shut lids, using its own verified crops."""
+    gap = expression._photo_opening(mesh, anchors)
+    if gap is None or gap >= .15 or pair is None or -1 not in views or 1 not in views:
+        return None
+    span = anchors[1, 0] - anchors[0, 0]
+    shift = anchors[2, 0] - anchors[:2, 0].mean()
+    if not 10 < span < 48:
+        return None
+    # The nose lies off centre on an oblique still. Pick the sampling
+    # offset that brings it back towards the middle, independent of which
+    # way the performer turns. The still may itself be mirrored.
+    side = -1 if shift > 0 else 1
+    near, far = views[side], views[-side]
+    amount = _smoothstep((.15 - gap) / .065)
+    amount *= _smoothstep((abs(shift) / span - .18) / .22)
+    agreement = min(float((pair * near).sum()), float((pair * far).sum()))
+    amount *= _smoothstep((agreement - .86) / .06)
+    if not .01 <= amount <= 1:
+        return None
+    turn = _normalized(pair + np.float32(.82) * (near - far))
+    if (turn * pair).sum() < .86:
+        return None
+    return _ClosedPhoto(float(amount), near, turn)
+
+
 def _eye_reference(reference, latent, profile, gain, view, damping, shading):
     """Retain contrast in the existing eye retry for a shadowed photo."""
     if (damping <= .25 or profile is None or view <= 1.20 or gain <= 1.20
@@ -834,6 +879,7 @@ def _match_light(face, crop, profile=None):
     mask = fringe.protect(toned, crop, mask, profile)
     mask = contour.follow_turn(toned, crop, mask, _soft_alpha(), profile)
     mask = contour.follow_front(toned, crop, mask, _soft_alpha(), profile)
+    mask = contour.upper_transition(toned, crop, mask, _soft_alpha(), profile)
     # A single newly visible sample must not switch on the entire colour
     # field and the residual-dependent boundary in one frame.
     if support < 260 and profile is not None:
@@ -1597,6 +1643,7 @@ class SwapEngine:
         """Cache the reference. A failed change clears all descriptors."""
         self.reset_tracking()
         self.photo_advice = ""
+        self._closed_photo = None
         self._irises = None
         self._latent = self._profile_latent = None
         self._turn_views = {}
@@ -1646,6 +1693,8 @@ class SwapEngine:
                 self._lip_tone = expression.photo_tone(sample, mesh, anchors)
                 self._lip_colour = expression.photo_lip_colour(sample, mesh, anchors)
                 self._irises = expression.photo_irises(sample, mesh)
+                if not self._irises:
+                    self._closed_photo = _closed_photo(mesh, anchors, self._profile_latent, self._turn_views)
                 self._beard_limit, self._chin_level = expression.photo_beard_limits(sample, mesh, anchors)
                 if self._beard_limit:
                     self._stubble = stubble.reference(sample, mesh, photo_bgr, matrix)
@@ -2263,6 +2312,9 @@ class SwapEngine:
                     boost = max(boost, support * float(front))
                 if boost:
                     reference = reference * (1 + boost)
+                closed = getattr(self, "_closed_photo", None)
+                if closed is not None:
+                    reference = closed.apply(reference, view)
             workers = getattr(self, "_workers", None)
             eye = lip = probes = None
             speech_recovered = False
@@ -2330,6 +2382,8 @@ class SwapEngine:
                             shading = (getattr(self, "_irises", None) or {}).get(measured[0])
                             detail = _eye_reference(
                                 reference, self._latent, turn_vector, gain, view, damping, shading)
+                            if closed is not None:
+                                detail = closed.retry(detail)
                             return self._predict_face(image, detail, crop, balance, zoom)
 
                         face = expression.recover_profile_eye(
