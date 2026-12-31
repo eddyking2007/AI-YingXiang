@@ -50,7 +50,7 @@ def _blur(field):
     return cv2.GaussianBlur(field, (0, 0), 1.5)
 
 
-def stabilize(face, gray, previous):
+def stabilize(face, gray, previous, *, turn=0.):
     """Adjust the current image only. A lost match starts a new history."""
     scale = face.shape[0] // 128
     generated = cv2.cvtColor(face, cv2.COLOR_BGR2GRAY)
@@ -109,11 +109,20 @@ def stabilize(face, gray, previous):
     safe = np.clip((24 - residual) / 8, 0, 1) * np.minimum(1, 4 * confidence)
     field += np.clip(safe * correction, -7, 7)
 
-    # Restore some current-frame contrast only on moving, corrected
-    # regions. Never feed this back or accentuate a dark lip crease.
+    # On a turn the double blur above can leave a moving shadow behind
+    # the cheekbone. Use a shorter filter on well tracked surfaces, and
+    # release it on a blink, a moving lip or a poor match. Keep it out of
+    # the history so turning back to the camera restores frontal tone.
+    sharpening = .1
+    if turn > 0:
+        stable = np.clip((confidence-.45)/.45, 0, 1) * np.clip((9-residual)/6, 0, 1)
+        stable *= turn * np.clip((18-abs(change))/9, 0, 1) * np.clip((abs(change)-1.5)/4, 0, 1)
+        local = _blur(.91 * confidence * np.clip(.3*coarse + .7*change, -10, 10))
+        correction += stable * (local - diffuse + .30 * active * support * detail)
+        sharpening = .1 - .05*stable
     move = min(1., max(0., (motion - .48) / .85))
     contrast = current - cv2.GaussianBlur(current, (0, 0), 3.45)
-    correction += move * np.minimum(1, 3 * support) * active * np.clip(.1 * contrast, -1, 3)
+    correction += move * np.minimum(1, 3 * support) * active * np.clip(sharpening * contrast, -1, 3)
     correction *= safe
     if np.max(abs(correction)) <= .5:
         return face, field

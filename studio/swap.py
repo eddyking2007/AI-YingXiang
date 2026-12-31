@@ -31,7 +31,7 @@ from .occlusion import ObscuredFace, draw_foreground, foreground
 from .profile import ProfileCheck, _RESIZE_STRIPS, _reduce, covered_feature
 from .profile_render import (
     _far_eye, _lash_dot, _nose_motion, _profile_corner, _profile_edge, _profile_lip,
-    _corner_colour, _profile_chroma,
+    _cheek_spot, _corner_colour, _profile_chroma,
     _closed_wing, _photo_eye_colour, _profile_cheek, _profile_eye_colour,
     _photo_nose, _profile_shadow, _profile_tip, _profile_tone, _smoothstep,
 )
@@ -607,6 +607,63 @@ def _bgr_field(values):
     return cv2.cvtColor(values, cv2.COLOR_GRAY2BGR)
 
 
+@lru_cache(maxsize=2)
+def _temple_fields(side):
+    # The visible temple lies above the existing cheek extension. Keep
+    # the opposite silhouette fixed and end the blend before the eye.
+    y, x = np.indices((52, 64), dtype=np.float32)
+    x += 0 if side > 0 else 64
+    u = (64 - x) * side
+    outer = cv2.remap(_soft_alpha(), .84*(x-64) + 64 + 4*side,
+                      .78*(y-64) + 64, cv2.INTER_LINEAR)
+    zone = _smoothstep(u/10) * _smoothstep((54-u)/11)
+    zone *= _smoothstep((y-6)/15) * _smoothstep((46-y)/12)
+    # The brow itself is often legitimately darker than the live brow.
+    end = 32 + 18*_smoothstep((u-10)/20)
+    guard = _smoothstep((u-2)/13) * _smoothstep((54-u)/10)
+    guard *= _smoothstep((y-6)/12) * _smoothstep((end-y)/9)
+    return outer, zone, guard
+
+
+def _temple_mask(toned, crop, mask, residual, profile):
+    """Follow the near temple on deep turns without extending a false fringe."""
+    if profile is None:
+        return mask
+    span = profile[1, 0] - profile[0, 0]
+    shift = profile[2, 0] - profile[:2, 0].mean()
+    if not (0 < span < 27 and abs(shift) > 8):
+        return mask
+    strength = _smoothstep((27-span)/15) * _smoothstep((abs(shift)-8)/7)
+    strength *= _smoothstep((profile[:2, 1].min()-44)/5)
+    side = 1 if shift > 0 else -1
+    area = np.s_[:52, :64] if side > 0 else np.s_[:52, 64:]
+    outer, zone, guard = _temple_fields(side)
+    error = residual[area].astype(np.float32)
+    support = _smoothstep((47-error)/26)
+    current = mask[area]
+    blend = current + np.float32(strength)*zone*support*cv2.subtract(outer, current)
+
+    # A shifted generated hairline can form an isolated diagonal streak.
+    # Measure the local dip in the difference, so a real strand in both
+    # images or a broad lighting change alone does not erase the temple.
+    live = cv2.cvtColor(crop[area], cv2.COLOR_BGR2GRAY)
+    model = cv2.cvtColor(toned[area], cv2.COLOR_BGR2GRAY)
+    dark = cv2.GaussianBlur(cv2.subtract(live, model, dtype=cv2.CV_32F), (3, 3), .7)
+    dip = dark - cv2.GaussianBlur(dark, (19, 19), 4.5)
+    rise = cv2.GaussianBlur(np.maximum(dip, 0), (5, 5), 1.)
+    line = np.minimum(np.maximum(dark, 0)/19, rise/10)
+    spread = cv2.GaussianBlur(cv2.dilate(line, None), (7, 7), 1.5)
+    blend *= 1 - np.float32(strength)*guard*(1 - 1/(1+spread**2))
+    # On a fast return the far eye can reappear in one frame. Limit
+    # the additional contribution smoothly to about 12 luma levels.
+    extra = np.maximum(0, blend-current)
+    local = cv2.GaussianBlur(error, (9, 9), 2.)
+    blend -= extra*(1 - 1/np.sqrt(1 + (extra*local/(255*12))**2))
+    result = mask.copy()
+    result[area] = np.rint(blend).astype(np.uint8)
+    return result
+
+
 def _forehead_mask(toned, crop, mask, profile):
     """Exclude a second hairline invented over a smooth profile forehead."""
     if profile is None:
@@ -618,14 +675,17 @@ def _forehead_mask(toned, crop, mask, profile):
     strength = _smoothstep((27 - span) / 9) * _smoothstep((shift - 7) / 5)
     strength *= _smoothstep((profile[:2, 1].min() - 44) / 5)
 
-    # Estimate the shadow that will remain after the normal edge fade.
+    # Estimate the shadow against a fixed taper. Measuring through the
+    # moving temple correction makes a nearly static hairline alternate
+    # between visible and hidden as the edge moves a fraction of a pixel.
     # Stop above the eyebrows, allowing six more rows for a skin sample.
     camera = cv2.cvtColor(crop[6:34, 30:99], cv2.COLOR_BGR2GRAY)
     generated = cv2.cvtColor(toned[6:34, 30:99], cv2.COLOR_BGR2GRAY)
     dark = cv2.subtract(camera, generated, dtype=cv2.CV_32F)
     opacity = mask[6:28, 30:99]
-    visible = cv2.blur(cv2.multiply(dark[:-6], opacity, scale=1 / 255, dtype=cv2.CV_32F), (5, 3))
-    if visible.max() <= 10:
+    baseline = _soft_alpha()[6:28, 30:99]
+    visible = cv2.blur(cv2.multiply(dark[:-6], baseline, scale=1 / 255, dtype=cv2.CV_32F), (5, 3))
+    if visible.max() <= 10 or not np.any((dark[:-6] > 0) & (opacity > 0)):
         return mask
 
     # A broad strip of generated hair above a return to matched skin.
@@ -638,11 +698,11 @@ def _forehead_mask(toned, crop, mask, profile):
     evidence[4:] *= _smoothstep((above[:-4] - 8) / 12)
     evidence[:4] = 0
     support = cv2.blur(evidence, (9, 5)) * _smoothstep((cv2.dilate(visible, None) - 10) / 9)
-    if support.max() <= .24:
+    if support.max() <= .16:
         return mask
 
     # Roll the existing edge back to the hairline, not a hole inside it.
-    band = _smoothstep((support.max(axis=0, keepdims=True) - .24) / .26)
+    band = _smoothstep((support.max(axis=0, keepdims=True) - .16) / .44)
     band = cv2.dilate(band, np.ones((1, 21), np.uint8))
     band = cv2.GaussianBlur(band, (13, 1), 2.25)
     x = np.arange(69, dtype=np.float32) - 34
@@ -688,6 +748,7 @@ def _match_light(face, crop, profile=None):
     edge = cv2.LUT(residual, edge_curve)
     fade = cv2.LUT(alpha, fade_curve)
     mask = np.rint(alpha * (1 - 0.94 * fade * edge)).astype(np.uint8)
+    mask = _temple_mask(toned, crop, mask, residual, profile)
     return toned, _forehead_mask(toned, crop, mask, profile)
 
 
@@ -1481,6 +1542,12 @@ class SwapEngine:
             if clipped(anchors[2]) or (clipped(anchors[0]) and clipped(anchors[1])):
                 if int(crop.max()) - int(crop.min()) > 60:
                     raise ObscuredFace("面部遮挡过多，请移开遮挡物")
+            # At 320 a distant person can change the foreground fit
+            # just enough to pass normal alignment and skip recovery.
+            # Also veto separate small face proposals on this path.
+            profile = getattr(self, "_profile", None)
+            if deep_profile and getattr(self, "_live_side", None) == _LIVE_CPU and profile is not None:
+                profile.reject_multiple(view, small_background=True)
         else:
             # In a deep profile only one eye and lip corner are visible.
             # Check the original pixels even after colour-corrected detection.
@@ -1538,14 +1605,42 @@ class SwapEngine:
                     return confirmed, crop, matrix
                 except DetectionMiss:
                     pass
-            if self._live_side != _LIVE_GPU:
+            from .profile import _NoseBoundary, _profile, agree
+            primary = _profile(points)
+            can_confirm = confirmed is not None or primary is None
+            if self._live_side == _LIVE_GPU:
+                return self._inset_alignment(frame, points, can_confirm=can_confirm, confirmed=confirmed)
+
+            # A wide CPU image occupies just 180 of 320 rows at 16:9.
+            # A single strong profile can lose eye separation as it pans
+            # across the grid. Re-centre the whole image in the padding
+            # only for a large, fully visible face. No crop or upscaling.
+            h, w = frame.shape[:2]
+            height = np.linalg.norm(points[3:].mean(0) - points[:2].mean(0))
+            gap = np.minimum(points, [w - 1, h - 1] - points).min()
+            edge = gap < 1.5 * height
+            if (self._live_side != _LIVE_CPU or max(w, h) < 1.5 * min(w, h)
+                    or np.rint(height) <= 48 or gap < height
+                    or height * (448 if edge else 512) < 32 * max(w, h)):
                 raise
-            from .profile import _profile
-            can_confirm = confirmed is not None or _profile(points) is None
-            return self._inset_alignment(frame, points, can_confirm=can_confirm, confirmed=confirmed)
+            retry = self._inset_alignment(frame, points, can_confirm=can_confirm, padded=edge)
+            refined = retry[0]
+            gate = _profile(refined)
+            if (gate is None or np.linalg.norm(refined[gate[1]] - points[gate[1]]) > .12 * height
+                    or (primary is not None and agree(points, refined) is None)
+                    or (confirmed is not None and agree(confirmed, refined) is None)):
+                raise
+            # Require independent full-field evidence at the proposed nose.
+            try:
+                check.reject_multiple(frame, returning=refined[2], max_side=640)
+            except _NoseBoundary as error:
+                # Keep the original transient miss. Turning it into a
+                # hard cover would also hide the next valid frame.
+                raise DetectionMiss(str(error)) from error
+            return retry
         return points, crop, matrix
 
-    def _inset_alignment(self, frame, primary, *, can_confirm=True, confirmed=None):
+    def _inset_alignment(self, frame, primary, *, can_confirm=True, confirmed=None, padded=False):
         from .profile import _profile, agree
 
         # At large yaw even a large face can project the eyes <10px apart.
@@ -1574,12 +1669,15 @@ class SwapEngine:
         # A well-sized side view can move between detector grid cells. When
         # only the geometry fails, try one shifted placement in the padding.
         # Never retry a miss, a disagreement, or a multi-person detection.
-        can_shift = self._live_side >= _LIVE_CPU + 8
+        # A returning CPU profile can need the shifted grid. Keep the
+        # content at 320 and use the dynamic CPU graph's extra padding.
+        side = _LIVE_GPU if padded else self._live_side
+        can_shift = side >= _LIVE_CPU + 8
         first_inset = None
         for phase in (0, 8):
             narrow = None
             try:
-                secondary = self._locate(view, self._live_side, inset=True, phase=phase)
+                secondary = self._locate(view, side, inset=True, phase=phase)
             except _NarrowEyes as error:
                 secondary, narrow = error.points, error
             if nose > 0:
@@ -2030,6 +2128,7 @@ class SwapEngine:
                 face = _nose_motion(face, anchors)
                 face = _profile_tone(face, crop, anchors, getattr(self, "_nose_tone", None), balance=balance)
                 face = _profile_eye_colour(face, crop, anchors, getattr(self, "_eye_colour", None))
+                face = _cheek_spot(face, crop, anchors)
                 face = _profile_cheek(face, crop, anchors)
                 if getattr(self, "_mesh", None) is not None:
                     try:
@@ -2049,7 +2148,10 @@ class SwapEngine:
                 face = draw_foreground(face, obstruction)
             else:
                 gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-                face, field = temporal.stabilize(face, gray, previous)
+                span = anchors[1, 0] - anchors[0, 0]
+                shift = abs(anchors[2, 0] - anchors[:2, 0].mean())
+                turn = _smoothstep((34-span)/7) * _smoothstep((shift-4)/6)
+                face, field = temporal.stabilize(face, gray, previous, turn=float(turn))
             result = _composite(frame_bgr, face, matrix, mask, prepared=background)
             if obstruction is None:
                 self._registration = Registration.remember(crop, points, matrix, frame_bgr.shape)

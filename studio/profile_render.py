@@ -212,6 +212,74 @@ def _cheek_bands(image, points, scale):
     return shade, red, green, min(a[0], b[0], d[0]), max(a[0], b[0], d[0])
 
 
+def _cheek_spot(face, crop, anchors):
+    """Attenuate a dark magenta island appearing only on the generated cheek."""
+    span = anchors[1, 0] - anchors[0, 0]
+    shift = anchors[2, 0] - anchors[:2, 0].mean()
+    if not (0 < span < 25 and abs(shift) > 8):
+        return face
+    side = 1 if shift > 0 else -1
+    eye, lip = anchors[[0, 3] if side > 0 else [1, 4]]
+    dx, dy = lip - eye
+    if not (25 < dy < 57 and abs(dx) < 23 and 40 < eye[0] < 88):
+        return face
+
+    # Compare a small core with its surround in the 128px alignment.
+    # Keep the sampling grid fixed as landmarks pass a half-pixel boundary.
+    left = 6 if side > 0 else 50
+    scale = len(face) // 128
+    box = np.s_[42*scale:104*scale, left*scale:(left+72)*scale]
+    patch = face[box]
+    small = cv2.resize(patch, (72, 62), interpolation=cv2.INTER_AREA).astype(np.float32)
+
+    def contrast(image):
+        ring = (441*cv2.blur(image, (21, 21)) - 169*cv2.blur(image, (13, 13))) / 272
+        b, g, r = cv2.split(cv2.blur(image, (7, 7)) - ring)
+        return (b+r)*.5-g, -.114*b-.587*g-.299*r, r-g
+
+    generated = contrast(small)
+    if generated[0].max() <= 3.5:
+        return face
+    camera = contrast(crop[42:104, left:left+72].astype(np.float32))
+    purple, shade, red = (a - np.maximum(b, 0) for a, b in zip(generated, camera))
+    evidence = _smoothstep((purple-3.5)/3.5) * _smoothstep((shade-7)/9) * _smoothstep((red-2)/6)
+    if not evidence.any():
+        return face
+    y, x = np.indices(evidence.shape, dtype=np.float32)
+    v = (y + 42 - eye[1]) / dy
+    u = (eye[0] + dx*v - x - left) * side
+    evidence *= _smoothstep((u-5)/5) * _smoothstep((30-u)/6)
+    evidence *= _smoothstep((v-.20)/.18) * _smoothstep((.81-v)/.15)
+    # Require support across an area. A single dark pore or lip edge
+    # must not switch on a whole cheek correction.
+    area = _smoothstep((cv2.blur(evidence, (7, 7))-.06)/.28)
+    if not area.any():
+        return face
+    area = cv2.dilate(area, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))
+    weight = cv2.GaussianBlur(area, (13, 13), 1.7)
+    weight *= _smoothstep((25-span)/7) * _smoothstep((abs(shift)-8)/5)
+    weight *= _smoothstep((u+1)/6) * _smoothstep((36-u)/9)
+    weight *= _smoothstep((v-.12)/.16) * _smoothstep((.92-v)/.14)
+    # Exclude the entire spot from the colour estimate. A moving annulus
+    # would sample the opposite edge and leave a dark ring. Subtract at
+    # output resolution so the original fine detail survives enhancement.
+    valid = 1 - cv2.GaussianBlur(area, (9, 9), 1.5)
+    total = cv2.GaussianBlur(valid, (31, 31), 6.)
+    predicted = cv2.GaussianBlur(small*valid[..., None], (31, 31), 6.)
+    predicted /= np.maximum(total[..., None], .01)
+    _, green, red = cv2.split(small)
+    weight *= _smoothstep((red-green+1)/10) * _smoothstep((green-15)/32)
+    weight *= _smoothstep((total-.01)/.06)
+    if scale > 1:
+        predicted = cv2.resize(predicted, None, fx=scale, fy=scale)
+        weight = cv2.resize(weight, None, fx=scale, fy=scale)
+    blur = cv2.GaussianBlur(patch.astype(np.float32), (0, 0), .32*scale)
+    correction = np.clip(predicted-blur, -4, 37) * (.96*weight[..., None])
+    result = face.copy()
+    result[box] = cv2.add(patch, correction, dtype=cv2.CV_8U)
+    return result
+
+
 def _profile_cheek(face, crop, anchors):
     """Reduce an extra grey-green stripe below the visible cheekbone on turns."""
     span = anchors[1, 0] - anchors[0, 0]
@@ -428,7 +496,9 @@ def _seam_support(crop, anchors):
         return 0.
     grid = np.repeat(line.astype(np.float32)[None], 7, axis=0)
     grid[:, :, 1] += np.arange(-3, 4, dtype=np.float32)[:, None]
-    strip = cv2.remap(crop, grid, None, cv2.INTER_LINEAR)
+    # Rounding twice (interpolation and grayscale) can change the minimum
+    # by a whole level and toggle lower-lip relief on a tiny pose change.
+    strip = cv2.remap(crop.astype(np.float32), grid, None, cv2.INTER_LINEAR)
     gray = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY)
     spread = float(np.ptp(gray.min(axis=0))) / max(1., gray.mean())
     return float(_smoothstep((.17 - spread) / .038))
@@ -530,7 +600,10 @@ def _profile_chroma(face, crop, anchors, reference):
     live, _ = _skin_sample(crop, x, y)
     if live < 6:
         return face
-    mid, level = _skin_sample(face, x, y - 1, z)
+    # At full yaw the landmark sits between cheek and lip. Measure just
+    # inside the lip so cheek colour cannot hide a small green patch.
+    inner = x + 1.5 * side
+    mid, level = _skin_sample(face, inner, y - 1, z)
     if mid >= level * .19 or level < 34:
         return face
     skin, lum = _skin_sample(face, x - side * 8, y, z)
@@ -541,14 +614,18 @@ def _profile_chroma(face, crop, anchors, reference):
     patch = face[box]
     b, g, r = cv2.split(patch.astype(np.float32))
     red = r - g
-    # Average over a patch to reject single-pixel upsampling fringes.
+    # Keep the search window aligned to that same subpixel location.
+    # Require near-neutral or missing red across a neighbourhood, not
+    # just a weakly warm lip or a single upsampling fringe.
     average = cv2.blur(red, (2 * z + 1,) * 2)
-    low = cv2.minMaxLoc(average[3*z:15*z, 5*z:15*z])[0]
-    if low >= 7:
+    center = ((10 + inner - cx) * z - .5, (9 + y - cy) * z - .5)
+    low = cv2.minMaxLoc(cv2.getRectSubPix(average, (10 * z, 12 * z), center))[0]
+    if low >= 3:
         return face
     # A neutral patch can also be a grey beard. Require a green excess
     # relative to blue as well as missing red in this same neighbourhood.
-    green = cv2.mean((g - b)[6*z:12*z, 7*z:13*z])[0]
+    corner = ((10 + x - cx) * z - .5, center[1])
+    green = cv2.mean(cv2.getRectSubPix(g - b, (6 * z, 6 * z), corner))[0]
     if green <= 1:
         return face
     confidence = _smoothstep((reference[index] - .085) / .07) * _smoothstep((live - 6) / 8)
@@ -556,7 +633,7 @@ def _profile_chroma(face, crop, anchors, reference):
     confidence *= _smoothstep((27 - span) / 6) * _smoothstep((abs(shift) - 9) / 4)
     confidence *= _smoothstep((.58 - mid / skin) / .19)
     confidence *= _smoothstep((.19 - mid / level) / .09)
-    confidence *= _smoothstep((7 - low) / 4) * _smoothstep((1.10 - level / lum) / .14)
+    confidence *= _smoothstep((3 - low) / 5) * _smoothstep((1.10 - level / lum) / .14)
     u = ((np.arange(20 * z, dtype=np.float32) + .5) / z + cx - x - 10.5) * side
     v = (np.arange(20 * z, dtype=np.float32)[:, None] + .5) / z + cy - y - 10.5
     mask = _smoothstep((8 - abs(u)) / 3) * _smoothstep((8 - abs(v + 1)) / 3)
@@ -607,6 +684,28 @@ def _corner_notch(patch, projected, u, v, width, skin, photo, scale):
     # the colour adjustment separate to avoid leaving a narrow green rim.
     warmth = area * np.clip((g - r + 9) / .47, 0, 39)
     return lift, warmth
+
+
+def _upper_corner_shadow(patch, live, projected, u, v, width, cheek, skin, photo):
+    """Limit a cool shadow above the crease when the camera sees lit skin."""
+    support = _smoothstep((min(photo) - .54) / .15) * _smoothstep((17 - width) / 3)
+    support *= _smoothstep((skin - 42) / 25)
+    if not support:
+        return 0.
+    b, g, r = cv2.split(patch.astype(np.float32))
+    area = _smoothstep((u + 2) / 3) * _smoothstep((min(width, 9) - u) / 3)
+    area = area * _smoothstep((.15 - v) / 1.8) * _smoothstep((8 + v) / 2.5)
+    area *= _smoothstep((8 - (r - g)) / 10) * _smoothstep((projected / skin - .35) / .17)
+    area *= _smoothstep((live / max(1., cheek) - .76) / .16)
+    # Leave neutral shading and saturated makeup intact.
+    chroma = np.maximum(abs(r - g), abs(b - g))
+    area *= _smoothstep((18 - chroma) / 6)
+    pigment = float((chroma * area).sum()) / max(1., float(area.sum()))
+    support *= _smoothstep((pigment - 1) / 3)
+    # The camera can veto the change. The photo sets a conservative
+    # luminance floor after accounting for any existing notch relief.
+    floor = min(.70, .90 * min(photo)) * skin
+    return support * area * np.clip((floor - projected) * .8, 0, 12)
 
 
 def _profile_corner(face, anchors, photo=None, *, crop=None):
@@ -698,6 +797,8 @@ def _profile_corner(face, anchors, photo=None, *, crop=None):
                 warmth = np.maximum(warmth, lower)
                 pit = np.maximum(pit, lower)
                 lift += closed * _cheek_shadow(patch, live, projected, u, v, width, photo)
+            lift += strength * confidence * _upper_corner_shadow(
+                patch, live, projected + pit, u, v, width, cheek, light, photo)
             lift += pit
     if lift.max() < 0.5:
         return face

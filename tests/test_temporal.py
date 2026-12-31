@@ -73,6 +73,27 @@ class TemporalTests(TestCase):
         self.assertLess(max(response[1:]), 3.)
         self.assertEqual(response[-1], 0.)
 
+    def test_alternating_shadow_follows_a_pan_without_flashing_at_full_contrast(self):
+        y, x = np.mgrid[:128, :128].astype(np.float32)
+        for radius in (4, 6, 8):
+            previous = self.prior()
+            samples = []
+            for j in range(12):
+                # The texture moves one pixel per frame. Only the
+                # synthetic shadow reverses sign on alternating frames.
+                camera = np.roll(self.gray, j, axis=1)
+                expected = np.roll(self.face, j, axis=1)
+                spot = np.exp(-((x-48-j)**2 + (y-67)**2) / radius**2)
+                bias = np.rint(spot*8*(-1)**j).astype(int)
+                current = (expected.astype(int) + bias[..., None]).astype(np.uint8)
+                result, tone = temporal.stabilize(current, camera, previous, turn=1.)
+                _, frontal = temporal.stabilize(current, camera, previous)
+                np.testing.assert_array_equal(tone, frontal)
+                previous = SimpleNamespace(gray=camera, rigid=0., tone=tone)
+                samples.append((result.astype(np.float32)-expected)[spot > .7].mean())
+                self.assertLessEqual(cv2.norm(result, current, cv2.NORM_INF), 7.)
+            self.assertLess(np.abs(np.diff(samples)).mean(), 4.5)
+
     def test_temporal_detail_and_contrast_cannot_fill_an_unmatched_patch(self):
         prior = self.prior()
         confidence = np.ones((44, 44), np.float32)

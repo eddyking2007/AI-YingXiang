@@ -172,6 +172,10 @@ def _alternate_window(frame, scores, valid, lo, hi, i, scale, offset):
     return pick
 
 
+class _NoseBoundary(ValueError):
+    """One strong face, but the nose misses its side by at most one sample."""
+
+
 class ProfileCheck:
     """One auxiliary detector per video worker. Each pass sets its input size."""
 
@@ -322,7 +326,7 @@ class ProfileCheck:
             self.reject_multiple(frame, workers=workers, returning=points[2], max_side=640)
         return points
 
-    def reject_multiple(self, frame, *, workers=None, returning=None, max_side=768):
+    def reject_multiple(self, frame, *, workers=None, returning=None, max_side=768, small_background=False):
         """Veto a distant second face without accepting any new location."""
         h, w = frame.shape[:2]
         ratio = min(1., max_side / max(h, w))
@@ -331,30 +335,41 @@ class ProfileCheck:
         # As in _sample_pair, each pass sets its own input size. This is
         # the worker's auxiliary detector, never the live SCRFD graph.
         self.detector.setInputSize(size)
-        if returning is not None:
-            # Only on the extra recovery path, require a single strong face
-            # at the proposed nose and no separate small-face proposal.
-            # This runs before scheduling any background detector work.
+        if returning is not None or small_background:
+            # An ordinary edge profile only needs a veto for a second
+            # person. A recovered profile also needs a positive match
+            # at its proposed nose. Neither path changes the live threshold.
             threshold = self.detector.getScoreThreshold()
             try:
                 self.detector.setScoreThreshold(.01)
                 _, rows = self.detector.detect(image)
             finally:
                 self.detector.setScoreThreshold(threshold)
+            if rows is None and returning is None:
+                return
             if rows is None or not np.isfinite(rows).all():
                 raise ValueError("未能确认单人入镜")
             strong = rows[rows[:, 14] >= threshold]
+            if returning is None and not len(strong):
+                return
             if len(strong) != 1:
                 raise ValueError("请保持单人入镜")
             x, y, bw, bh = strong[0, :4]
-            nx, ny = returning * ratio
-            if not (x <= nx <= x + bw and y <= ny <= y + bh):
-                raise ValueError("侧脸位置不稳定，请稍微转向镜头")
             for u, v, a, b in rows[:, :4]:
                 if u < x + bw and x < u + a and v < y + bh and y < v + b:
                     continue
                 if 8 <= max(a, b) <= 32:
                     raise ValueError("请保持单人入镜")
+            if returning is None:
+                return
+            nx, ny = returning * ratio
+            if not (x <= nx <= x + bw and y <= ny <= y + bh):
+                # A profile nose can land a fraction of a pixel beyond
+                # either side. Still reject it. Only distinguish this
+                # boundary case after ruling out a second face above.
+                if x - 1 <= nx <= x + bw + 1 and y <= ny <= y + bh:
+                    raise _NoseBoundary("侧脸位置不稳定，请稍微转向镜头")
+                raise ValueError("侧脸位置不稳定，请稍微转向镜头")
             return
         _, rows = self.detector.detect(image)
         if rows is not None and len(rows) > 1:
