@@ -50,45 +50,58 @@ def _blur(field):
     return cv2.GaussianBlur(field, (0, 0), 1.5)
 
 
-def stabilize(face, gray, previous, *, turn=0.):
-    """Adjust the current image only. A lost match starts a new history."""
-    scale = face.shape[0] // 128
-    generated = cv2.cvtColor(face, cv2.COLOR_BGR2GRAY)
-    if scale != 1:
-        generated = cv2.resize(generated, (128, 128), interpolation=cv2.INTER_AREA)
-    light = _mean(gray)
-    current = _mean(generated)
-    # Remember a difference, not a second picture. Retain the full 44 px
-    # bandwidth until after motion compensation. Smoothing before the warp
-    # would give moving shadows and facial features the same history.
-    field = current - light
+def prepare(gray, previous):
+    """Track this crop independently of synthesis. A rejected match is final."""
     if previous is None or previous.tone is None:
-        return face, field
+        return None
     prior = previous.gray
     # The rigid tracker has already compensated camera exposure for
     # geometry. Do not apply the old tone adjustment on a light change.
     center = np.s_[36:100, 32:96]
     if previous.rigid > .75 and abs(cv2.mean(gray[center])[0] - cv2.mean(prior[center])[0]) >= .5:
-        return face, field
+        return None
     motion = cv2.mean(cv2.absdiff(gray[_AREA], prior[_AREA]))[0]
     if motion > 22:
-        return face, field
+        return None
     try:
         warp = _track(gray, prior)
     except cv2.error:
-        return face, field
+        return None
     if warp is None:
-        return face, field
+        return None
     where, confidence = warp
+    light = _mean(gray)
     prior_light = _mean(prior)
     before = cv2.remap(prior_light, where, None, cv2.INTER_CUBIC)
     residual = abs(before - light)
     confidence *= np.clip((16 - residual) / 11, 0, 1)
     past = prior_light + previous.tone
     matched = cv2.remap(past, where, None, cv2.INTER_CUBIC)
+    return motion, confidence, residual, past, matched, before - light, prior_light - light
+
+
+_PENDING = object()
+
+
+def stabilize(face, gray, previous, *, turn=0., prepared=_PENDING):
+    """Adjust the current image only. A lost match starts a new history."""
+    scale = face.shape[0] // 128
+    generated = cv2.cvtColor(face, cv2.COLOR_BGR2GRAY)
+    if scale != 1:
+        generated = cv2.resize(generated, (128, 128), interpolation=cv2.INTER_AREA)
+    current = _mean(generated)
+    # Remember a difference, not a second picture. Retain the full 44 px
+    # bandwidth until after motion compensation. Smoothing before the warp
+    # would give moving shadows and facial features the same history.
+    field = current - _mean(gray)
+    if prepared is _PENDING:
+        prepared = prepare(gray, previous)
+    if prepared is None:
+        return face, field
+    motion, confidence, residual, past, matched, offset, shift = prepared
     drop = matched - current
-    change = drop - (before - light)
-    confidence *= np.clip((32 - abs(change)) / 16, 0, 1)
+    change = drop - offset
+    confidence = confidence * np.clip((32 - abs(change)) / 16, 0, 1)
 
     # Broad illumination follows the input. Only damp the change added
     # by synthesis. Smooth the gain as well to avoid visible grid edges.
@@ -98,7 +111,7 @@ def stabilize(face, gray, previous, *, turn=0.):
     # Fine detail is measured on the generated face itself. For nearly
     # stationary regions, favour the aligned position over small, noisy
     # flow vectors. A pan or a real blink removes that preference.
-    still = np.clip(1 - cv2.blur(abs(prior_light - light), (3, 3)) / 14, 0, 1)
+    still = np.clip(1 - cv2.blur(abs(shift), (3, 3)) / 14, 0, 1)
     delta = drop + .6 * still * (past - matched)
     detail = delta - _blur(delta)
     support = confidence * np.clip((18 - abs(detail)) / 10, 0, 1)

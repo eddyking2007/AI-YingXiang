@@ -2159,7 +2159,32 @@ class SwapEngine:
                 # during generation. Verify the rendered lips only later.
                 probes = workers.submit(expression.profile_samples, self._mesh, crop, anchors, seam)
             zoom = _profile_zoom(anchors) if obstruction is None else None
+
+            def track_motion():
+                # Both flows read only the final camera crop and its history.
+                # Neither can apply a correction until this face is rendered.
+                gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+                return gray, temporal.prepare(gray, previous), contour.prepare(gray, anchors, previous)
+
+            motion = None
             try:
+                if workers is not None and previous is not None and obstruction is None:
+                    motion = workers.submit(track_motion)
+                if (obstruction is None and model_input is crop and getattr(self, "_mesh", None) is not None
+                        and getattr(previous, "eye_contrast", None) is not None and previous.rigid > .5):
+                    # Only recurrent false squints need the *current* eye
+                    # probe before generation. Never wait on a later frame.
+                    try:
+                        if probes is not None:
+                            eye, lip = probes.result()
+                        else:
+                            eye = Future()
+                            eye.set_result(expression.profile_eye(self._mesh, crop, anchors))
+                        model_input = expression.profile_input(crop, anchors, eye.result(), previous, dim)
+                    except Exception:
+                        eye = None
+                        dim.contrast = None
+                        _LOG.warning("本帧侧脸输入校正不可用，保留常规处理", exc_info=True)
                 face = self._predict_face(model_input, reference, crop, balance, zoom)
                 # A second face or detector failure must stop this frame
                 # before restoration, blending or saving tracking history.
@@ -2171,11 +2196,13 @@ class SwapEngine:
                 # the next frame. Each probe has its own fallback below.
                 if probes is not None and not probes.done():
                     wait([probes])
+                if motion is not None and not motion.done():
+                    wait([motion])
             if obstruction is None and getattr(self, "_mesh", None) is not None:
                 try:
                     if probes is not None:
                         eye, lip = probes.result()
-                    else:
+                    elif eye is None:
                         eye = Future()
                         eye.set_result(expression.profile_eye(self._mesh, crop, anchors))
                     measured = eye.result()
@@ -2195,6 +2222,7 @@ class SwapEngine:
                         # A failed retry must preserve the validated first
                         # prediction and the original blink measurement.
                         dim.sample = None
+                        dim.contrast = None
                         _LOG.warning("侧脸眼部复核失败，保留初次合成画面", exc_info=True)
                 if live is not None and not beard:
                     try:
@@ -2292,12 +2320,20 @@ class SwapEngine:
                 face = draw_foreground(face, obstruction)
             else:
                 face = contour.orbital_detail(face, anchors)
-                gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+                if eye is not None and self._mesh is not None and measured is not None:
+                    try:
+                        face = expression.finish_profile_eye(
+                            self._mesh, crop, face, anchors, measured, history=lid_gaps,
+                            reinforced=dim.contrast is not None)
+                    except Exception:
+                        dim.contrast = None
+                        _LOG.warning("侧脸开合复核失败，保留当前合成画面", exc_info=True)
+                gray, texture, border = motion.result() if motion is not None else track_motion()
                 span = anchors[1, 0] - anchors[0, 0]
                 shift = abs(anchors[2, 0] - anchors[:2, 0].mean())
                 turn = _smoothstep((34-span)/7) * _smoothstep((shift-4)/6)
-                face, field = temporal.stabilize(face, gray, previous, turn=float(turn))
-                face, shade = contour.steady(face, gray, mask, anchors, previous)
+                face, field = temporal.stabilize(face, gray, previous, turn=float(turn), prepared=texture)
+                face, shade = contour.steady(face, gray, mask, anchors, previous, prepared=border)
             result = _composite(frame_bgr, face, matrix, mask, prepared=background)
             if obstruction is None:
                 self._registration = Registration.remember(crop, points, matrix, frame_bgr.shape)
@@ -2312,6 +2348,7 @@ class SwapEngine:
                 self._registration.lid_gaps = lid_gaps
                 self._registration.dim_eye = dim.sample
                 self._registration.dim_position = dim.position
+                self._registration.eye_contrast = dim.contrast
                 self._registration.seam = seam.sample
         except ValueError as error:
             self.tracking_miss = not checks and isinstance(error, DetectionMiss)

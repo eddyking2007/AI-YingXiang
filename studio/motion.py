@@ -266,6 +266,7 @@ class DimEye:
         self.previous_position = previous.dim_position if self.prior is not None else None
         self.sample = None
         self.position = None
+        self.contrast = None
 
     def gaze(self, index, opening, position):
         # Damp subpixel noise only. A real glance must move on this frame.
@@ -304,6 +305,7 @@ class Registration:
     rigid: float = 0.
     dim_eye: tuple[int, float, float] | None = None
     dim_position: float | None = None
+    eye_contrast: tuple[int, float] | None = None
     seam: tuple[int, tuple, tuple, float] | None = None
     turn_lead: float = 0.
     smile: tuple[float, float, float] | None = None

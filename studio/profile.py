@@ -96,6 +96,22 @@ def lower_clearance(points, shape, height, *, hint=False):
             and height * 512 >= 32 * max(w, h))
 
 
+def _lower_eye_weight(shape, primary, gate, agreed):
+    """Request a second sample only for a foreshortened lower inset."""
+    h, w = shape[:2]
+    height, _ = gate
+    if (height * 448 < 32 * max(w, h) or h - 1 - primary[:, 1].max() >= height
+            or not lower_clearance(primary, shape, height)):
+        return 0.
+    fit = _profile(agreed)
+    if fit is None or not lower_clearance(agreed, shape, fit[0]):
+        return 0.
+    # The template has about 41 pixels between eyes and lips. Fade out
+    # over the last pixel before ordinary side-view eye separation.
+    span = np.linalg.norm(agreed[1] - agreed[0]) * 41 / fit[0]
+    return float(np.clip(9 - span, 0, 1))
+
+
 def covered_feature(crop, anchors):
     """Find a small, flat panel crossing the visible eye, nose or lip."""
     near = int(anchors[2, 0] < anchors[:2, 0].mean())
@@ -238,7 +254,7 @@ class ProfileCheck:
         h, w = frame.shape[:2]
         if (primary < 0).any() or (primary >= [w, h]).any():
             return None
-        result, pair = self._sample_pair(frame, primary, gate, workers, detail=False)
+        result, pair = self._sample_pair(frame, primary, gate, workers, detail=False, inset=inset)
         if (not inset or pair is None or result is not None
                 or not _far_side_conflict(frame.shape, primary, gate, *pair)):
             return result
@@ -514,7 +530,7 @@ class ProfileCheck:
             raise ValueError("检测到多张人脸，请保持单人入镜")
 
     def _sample_pair(self, frame, primary, gate, workers, *, detail, midscale=False,
-                     detail_phase=15.5):
+                     detail_phase=15.5, inset=False):
         h, w = frame.shape[:2]
         # Normalize the eye-to-mouth distance for the independent detector.
         # Keep the full camera field, including possible additional people.
@@ -563,8 +579,12 @@ class ProfileCheck:
         if first is None:
             return None, None
         agreed = agree(primary, first)
+        weight = 0.
         if agreed is not None and not detail:
-            return agreed, None
+            if inset and max(size) > 320:
+                weight = _lower_eye_weight(frame.shape, primary, gate, agreed)
+            if not weight:
+                return agreed, None
         # Boundary case: both detectors found one strong face in this frame
         # but landmarks disagree. Check the SAME field at a second sampling
         # phase. Never retry a miss, weak confidence, or a multi-person frame.
@@ -577,6 +597,31 @@ class ProfileCheck:
         second = self._observe(alt, origin, basis, anchor, size, mirror, ratio)
         if second is None:
             return None, None
+        if weight:
+            # At large yaw the 320px inset sees just a few samples
+            # between the eyes. Use both agreeing full-field views to
+            # refine the separation, never the midpoint, nose or lips.
+            if (agree(primary, second) is None or agree(first, second) is None
+                    or np.linalg.norm(first - second, axis=1).max() > .06 * gate[0]
+                    or not all(lower_clearance(p, frame.shape, _profile(p)[0])
+                               for p in (first, second))):
+                return None, None
+            density = max(size) ** 2
+            eyes = ((primary[:2] * 320**2 + (first[:2] + second[:2]) * density)
+                    / (320**2 + 2 * density))
+            change = ((eyes[1] - eyes[0]) - (agreed[1] - agreed[0])) * (.5 * weight)
+            points = agreed.copy()
+            points[0] -= change
+            points[1] += change
+            if (any(agree(p, points) is None for p in (primary, first, second, agreed))
+                    or not lower_clearance(points, frame.shape, _profile(points)[0])):
+                return None, None
+            # Require the same lower-edge nose check as a CPU return
+            # and a separate pass for small background faces.
+            for side in (704, 768):
+                self.reject_multiple(frame, workers=workers, returning=points[2],
+                                     max_side=side, small_background=True)
+            return points, None
         # The first path area-reduces and then rotates the image. If
         # de-rolling spans at least one sample, double interpolation can
         # blur the near eye. Recheck only a precision failure between

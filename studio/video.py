@@ -563,6 +563,7 @@ class VideoSession(QThread):
             pending_since = None
             retry_until = 0.0
             accept_after = slow_card_at = 0.0
+            covered_until = 0.0
             route_ready = True
             slow = False
             out, text = self.waiting, ""
@@ -606,13 +607,21 @@ class VideoSession(QThread):
                     then = time.monotonic()
                     last_written = None
                     blocked_writes = 0
+                    covered_until = 0.0
                 route = new_route
                 live = device is not None and not held and not calibration
                 wake_at = clock.deadline(out, live and out is not self.waiting, ready_at=last_completed)
                 before_wait = time.monotonic()
                 defer_copy = (live and blocked_writes >= 2 and out is last_written
                               and out is not self.waiting)
-                if defer_copy:
+                if covered_until and out is self.waiting:
+                    # A successful but blocking cover is already visible.
+                    # Let either returning frame wake us instead of blocking
+                    # the first confirmed frame behind a duplicate card.
+                    wake_at = min(before_wait + 2 * _FRAME_PERIOD,
+                                  last_poll + _HOLD_PERIOD - _FRAME_PERIOD / 2,
+                                  max(covered_until, guard.confirm_until))
+                elif defer_copy:
                     # A write occupying a whole tick can block the next fresh
                     # frame. Poll for safety every two ticks at most, but
                     # don't treat a poll timeout as a reason to send a copy.
@@ -749,6 +758,8 @@ class VideoSession(QThread):
                     self._publish_preview(out, preview_until)
                 now = last_poll = publish_at
                 protect = previously_live and out is self.waiting
+                if covered_until and out is self.waiting and now < max(covered_until, guard.confirm_until):
+                    continue
                 if defer_copy and out is last_written:
                     continue
                 deadline = clock.deadline(out, live and out is not self.waiting, ready_at=last_completed)
@@ -771,8 +782,13 @@ class VideoSession(QThread):
                             if not new_outage and now < retry_at:
                                 continue
                         slow_card_at = self._write(device, frame)
-                        if frame is not self.waiting and time.monotonic() >= now + _FRAME_PERIOD:
+                        done = time.monotonic()
+                        covered_until = 0.0
+                        covering = live and guard.recovering and frame is self.waiting and not slow_card_at
+                        if done >= now + _FRAME_PERIOD and (frame is not self.waiting or covering):
                             blocked_writes = min(2, blocked_writes + 1)
+                            if covering:
+                                covered_until = done + _RENDER_GAP
                         else:
                             blocked_writes = 0
                         if frame is not self.waiting and not guard.holding and frame is not last_written:

@@ -159,7 +159,7 @@ def _reduce(image):
     return cv2.resize(image.astype(np.float32), (64, 64), interpolation=cv2.INTER_AREA)
 
 
-def _follow(live, prior, history, shade):
+def _track(live, prior, history):
     """Align the previous brightness difference using only camera motion."""
     mid = np.s_[15:49, 14:50]
     change = live[mid] - prior[mid]
@@ -196,9 +196,20 @@ def _follow(live, prior, history, shade):
     quiet *= ease((_GRID[..., 1] - 24) / 5) * ease((40 - _GRID[..., 1]) / 6)
     quiet *= ease((above - 3) / 7)
     where -= quiet[..., None] * offset
-    delta = warp(history) - shade
-    support *= ease((24 - abs(delta)) / 13)
+    return support, warp(history)
+
+
+def _adjust(tracked, shade):
+    if tracked is None:
+        return None
+    support, matched = tracked
+    delta = matched - shade
+    support = support * ease((24 - abs(delta)) / 13)
     return support * cv2.GaussianBlur(delta, (3, 3), .38)
+
+
+def _follow(live, prior, history, shade):
+    return _adjust(_track(live, prior, history), shade)
 
 
 @lru_cache(maxsize=1)
@@ -212,24 +223,49 @@ def _front_band():
     return ease((radius - .10) / .24) * ease((eyes - .62) / .75)
 
 
-def steady(face, gray, mask, points, previous):
-    """Damp only the extra luma visible through the moving blend boundary."""
+def _weights(points, previous):
     side, strength = _pose(points)
     front = _front_weight(points)
     if not strength and not front:
+        return None
+    if previous is None or previous.contour_shade is None:
+        return 0., 0.
+    last_side, last_strength = _pose(previous.rendered)
+    front = min(front, _front_weight(previous.rendered))
+    same_side = strength * last_strength if side == last_side else 0.
+    return same_side, front
+
+
+def prepare(gray, points, previous):
+    """Compute the camera motion before the current blend mask is known."""
+    weights = _weights(points, previous)
+    if not weights or not any(weights):
+        return None
+    try:
+        return _track(_reduce(gray), _reduce(previous.gray), previous.contour_shade)
+    except cv2.error:
+        return None
+
+
+_PENDING = object()
+
+
+def steady(face, gray, mask, points, previous, *, prepared=_PENDING):
+    """Damp only the extra luma visible through the moving blend boundary."""
+    weights = _weights(points, previous)
+    if weights is None:
         return face, None
     live = _reduce(gray)
     alpha = _reduce(mask) / 255
     shade = (_reduce(cv2.cvtColor(face, cv2.COLOR_BGR2GRAY)) - live) * alpha
-    if previous is None or previous.contour_shade is None:
-        return face, shade
-    last_side, last_strength = _pose(previous.rendered)
-    front = min(front, _front_weight(previous.rendered))
-    same_side = strength * last_strength if side == last_side else 0.
+    same_side, front = weights
     if not same_side and not front:
         return face, shade
     try:
-        change = _follow(live, _reduce(previous.gray), previous.contour_shade, shade)
+        if prepared is _PENDING:
+            change = _follow(live, _reduce(previous.gray), previous.contour_shade, shade)
+        else:
+            change = _adjust(prepared, shade)
     except cv2.error:
         return face, shade
     if change is None or not np.isfinite(change).all():

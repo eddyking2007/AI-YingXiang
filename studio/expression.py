@@ -672,6 +672,116 @@ def _dim_opening(crop, points, index, anchor, opened):
     return float(confidence * ease((7 - spread) / 2))
 
 
+def _open_signal(crop, points, index, opened):
+    signal = _profile_slit(crop, points, index)
+    if opened > .23 and signal < .25:
+        # A glance upwards can put the iris just above the lower strip.
+        _, contrast = _iris_position(_eye_strip(crop, points, index))
+        signal = max(signal, .35 * ease((opened - .23) / .08) * ease((contrast - 13) / 7))
+    return signal
+
+
+def _eye_detail(crop, width, cx, cy):
+    x, y = _grid(128, 128, 1)
+    radius = width * .58
+    window = np.exp(-((x - cx)**2 + ((y - cy - .08 * width) / .57)**2) / radius**2)
+    detail = crop.astype(np.float32) - cv2.GaussianBlur(crop, (0, 0), float(radius * .66))
+    return 5.6 * window[..., None] * detail, window
+
+
+_PROFILE_DETAIL = .56
+
+
+def profile_input(crop, anchors, eye, previous, dim):
+    """Precondition this camera eye only after a verified false squint."""
+    if eye is None or previous is None or previous.eye_contrast is None:
+        return crop
+    index, _, _, (opened, points) = eye
+    last, gap = previous.eye_contrast
+    span = anchors[1, 0] - anchors[0, 0]
+    if last != index or not 9 < span < 18 or not .24 < opened < .44:
+        return crop
+    trust = ease((previous.rigid - .5) / .3) * ease((.065 - abs(opened - gap)) / .035)
+    trust *= ease((span - 9) / 1.5) * ease((18 - span) / 4)
+    trust *= ease((.44 - opened) / .06) * _open_lid_agreement(points, index, opened)
+    trust *= ease((_open_signal(crop, points, index, opened) - .12) / .13)
+    trust *= ease((_eye_strip(crop, points, index).mean() - 114) / 11)
+    ends = points[_ENDS[index]]
+    width = np.linalg.norm(ends[1] - ends[0])
+    if trust < .05 or not 10 <= width <= 24:
+        return crop
+    cue, _ = _eye_detail(crop, width, *ends.mean(0))
+    dim.contrast = index, opened
+    return cv2.add(crop, np.float32(_PROFILE_DETAIL * trust) * np.clip(cue, -116, 116), dtype=cv2.CV_8U)
+
+
+def _stable_brow(face, candidate, centre):
+    """Reject a cue that also changes a coherent patch above the eye."""
+    x, y = np.rint(centre).astype(int)
+    if not (23 <= x <= 104 and 31 <= y <= 96):
+        return False
+    area = np.s_[y-30:y-7, x-22:x+23]
+    base = cv2.cvtColor(face[area], cv2.COLOR_BGR2GRAY)
+    other = cv2.cvtColor(candidate[area], cv2.COLOR_BGR2GRAY)
+    change = cv2.subtract(other, base, dtype=cv2.CV_32F)
+    return np.max(abs(cv2.blur(change, (5, 5))[2:-2, 2:-2])) < 18
+
+
+def finish_profile_eye(net, crop, face, anchors, eye, *, history=(), reinforced=False):
+    """Recheck the opening after both restoration and iris treatment."""
+    index, _, _, (opened, live) = eye
+    if (not .23 < opened < .44 or anchors[1, 0] - anchors[0, 0] >= 18
+            or _open_lid_agreement(live, index, opened) < .5
+            or _open_signal(crop, live, index, opened) < .15):
+        return face
+    # profile_blink already appended this frame's sample. Do not resist a
+    # closing stroke or the first frame of a real reopening.
+    travel = abs(opened - history[-2]) if len(history) >= 2 else 0.
+    steady = ease((.05 - travel) / .035)
+    if steady <= 0:
+        return face
+    small = cv2.resize(face, (128, 128), interpolation=cv2.INTER_AREA)
+    measured = _profile_measure(net, small, anchors[index], index)
+    if measured is None or not opened + .004 < measured[0] < .50:
+        return face
+    gap, points = measured
+    ends = points[_ENDS[index]]
+    width = np.linalg.norm(ends[1] - ends[0])
+    if not 10 <= width <= 24:
+        return face
+    # The reflected points can put the hidden eye beyond the visible
+    # outline. Work only on the near eye and leave its corners pinned.
+    centre = (points[_TOP[index]] + points[_BOTTOM[index]]).mean(0) * .5
+    if np.any(centre < 18) or np.any(centre > 109):
+        return face
+    excess = gap - opened - .004
+    reduction = min(.24, 1.8 * excess / gap) if reinforced else min(.15, excess / gap)
+    ratio = 1 - steady * reduction
+    camera = _eye_strip(crop, live, index)
+    rendered = _eye_strip(face, points, index)
+    contrast = ease((rendered.std() - camera.std() - 4) / 11)
+    contrast *= steady * ease((rendered.mean() - camera.mean() + 10) / 26) * ease(excess / .02)
+    result = face.copy()
+    if contrast:
+        # Damp excess luminance contrast, without importing camera colour
+        # or a previous frame's iris into the current eye.
+        scale = face.shape[0] // 128
+        radius = int(width * .5)
+        mid = np.rint(centre).astype(int)
+        x0, y0 = mid - [radius + 3, radius]
+        x1, y1 = mid + [radius + 3, radius]
+        patch = result[y0*scale:y1*scale, x0*scale:x1*scale]
+        gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        change = np.clip((np.float32(np.percentile(gray, 40)) - gray)
+                         * np.float32(.20 * contrast), -22, 10)
+        u, v = _grid(2 * radius, 2 * radius + 6, scale)
+        r = np.hypot((u+x0-centre[0]) / (width*.63), (v+y0-centre[1]) / (width*.35))
+        change *= ease((1. - r) / .6)
+        patch[:] = cv2.add(patch, cv2.merge((change,) * 3), dtype=cv2.CV_8U)
+    _reshape(result, points, index, float(ratio), 1, (1, 1), centre=.77)
+    return result
+
+
 def recover_profile_eye(net, crop, face, anchors, eye, render, *, dim=None):
     """Repair a false squint using only a second, same-frame synthetic eye."""
     if eye is None:
@@ -683,12 +793,7 @@ def recover_profile_eye(net, crop, face, anchors, eye, render, *, dim=None):
     # A gap alone can come from foreshortening. Also require a visible iris
     # in the current frame. A real blink must stop this immediately.
     strength = ease((23 - span) / 7) * ease((span - 9) / 2) * ease((opened - .17) / .06)
-    signal = _profile_slit(crop, points, index)
-    if opened > .23 and signal < .25:
-        # The strip just below the lid can miss the iris when the gaze
-        # moves slightly upwards. Recheck along the centre of an open eye.
-        _, contrast = _iris_position(_eye_strip(crop, points, index))
-        signal = max(signal, .35 * ease((opened - .23) / .08) * ease((contrast - 13) / 7))
+    signal = _open_signal(crop, points, index, opened)
     support = ease((signal - .10) / .15)
     shadow = _dim_opening(crop, points, index, anchors[index], opened) if signal < .25 else 0.
     if shadow and dim is not None:
@@ -699,6 +804,8 @@ def recover_profile_eye(net, crop, face, anchors, eye, render, *, dim=None):
         return face
     anchor = anchors[index]
     first = _profile_measure(net, face, anchor, index)
+    if dim is not None and (first is None or not .10 < first[0] < opened + .06):
+        dim.contrast = None
     if first is None or not -.05 <= first[0] < .27:
         return face
     gap, original = first
@@ -737,10 +844,7 @@ def recover_profile_eye(net, crop, face, anchors, eye, render, *, dim=None):
         cue = np.repeat((patch_weight * (44 + 14 * local))[..., None], 3, axis=2)
         unfold = 0.
     else:
-        radius = width * .58
-        window = np.exp(-((x - cx)**2 + ((y - cy - .08 * width) / .57)**2) / radius**2)
-        detail = crop.astype(np.float32) - cv2.GaussianBlur(crop, (0, 0), float(radius * .66))
-        cue = 5.6 * window[..., None] * detail
+        cue, window = _eye_detail(crop, width, cx, cy)
     if unfold:
         cue += np.float32(28 * unfold) * window[..., None]
     picture = cv2.add(crop, np.clip(cue, -116, 116), dtype=cv2.CV_8U)
@@ -867,6 +971,16 @@ def recover_profile_eye(net, crop, face, anchors, eye, render, *, dim=None):
         gray += cv2.cvtColor(low - base, cv2.COLOR_BGR2GRAY) / .8
         return cv2.add(face, np.repeat((.8 * gray * weight)[..., None], 3, axis=2), dtype=cv2.CV_8U)
     contrast = np.float32(.78 + .12 * unfold)
+    # A useful local repair is not necessarily a good guide to the next
+    # input. Reject over-open retries and weak responses that would leave
+    # more than a pixel of the original deficit at a typical 14 px eye.
+    expected = gap + _PROFILE_DETAIL * (recovered - gap)
+    if (dim is not None and not unfold and not shadow and not uncertain
+            and .10 < gap < .24 and .04 < recovered - gap and strength > .2
+            and abs(opened - recovered) < .06 and abs(opened - expected) < .08
+            and _eye_strip(crop, points, index).mean() >= 120
+            and _stable_brow(face, candidate, ends.mean(0))):
+        dim.contrast = index, opened
     return cv2.add(face, (low + contrast * texture - base) * weight[..., None], dtype=cv2.CV_8U)
 
 
