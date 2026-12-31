@@ -3,7 +3,7 @@
 from pathlib import Path
 import numpy as np
 from studio.swap import SwapEngine
-from studio.models import FILES, verify
+from studio.models import FILES, installed_cache, verify
 from studio.video import FrameGuard, fit, marked
 import cv2
 import time
@@ -102,9 +102,10 @@ def _check_movement(engine, example):
 
 def check(root: Path, *, provider="auto"):
     models = root / "runtime" / "models"
-    if not all(verify(models / Path(key).name, *info) for key, info in FILES.items()):
+    shared = installed_cache(models)
+    if shared is None and not all(verify(models / Path(key).name, *info) for key, info in FILES.items()):
         raise RuntimeError("未找到完整的已校验模型。请先在界面中确认条款并准备模型。")
-    engine = SwapEngine(models, provider=provider, enhance=True)
+    engine = SwapEngine(shared or models, provider=provider, enhance=True)
     engine.set_source(_portrait(1))
     example = fit(_portrait(0), (1280, 720))
     for i in range(9):

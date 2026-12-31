@@ -202,7 +202,22 @@ def _dim_disc(iris):
     return .81 + (.6 * centre + .4 * tone - .81) * ease((1.35 - np.hypot(u, v)) / .92)
 
 
-def _dim_iris(net, crop, face, anchors, eye, shading, dim, *, iris=None):
+def _iris_probe(net, face, anchor, index):
+    """Share one lazy mesh reading across the two exposure checks of this eye."""
+    sample = None
+
+    def read():
+        nonlocal sample
+        if sample is None:
+            small = cv2.resize(face, (128, 128), interpolation=cv2.INTER_AREA)
+            # Keep the thumbnail even when the mesh cannot locate the lid.
+            sample = small, _profile_measure(net, small, anchor, index)
+        return sample
+
+    return read
+
+
+def _dim_iris(net, crop, face, anchors, eye, shading, dim, *, iris=None, probe_eye=None):
     """Follow the visible eye in deep shadow, reusing only photo contrast."""
     i, weight, _, (opened, live) = eye
     span = anchors[1, 0] - anchors[0, 0]
@@ -236,8 +251,9 @@ def _dim_iris(net, crop, face, anchors, eye, shading, dim, *, iris=None):
         strength *= ease((.28 - abs(position - centre)) / .08)
     if strength < .04:
         return face
-    small = cv2.resize(face, (128, 128), interpolation=cv2.INTER_AREA)
-    synthetic = _profile_measure(net, small, anchors[i], i)
+    if probe_eye is None:
+        probe_eye = _iris_probe(net, face, anchors[i], i)
+    _, synthetic = probe_eye()
     if synthetic is None:
         return face
     gap, points = synthetic
@@ -484,9 +500,11 @@ def profile_iris(net, crop, face, anchors, eye, irises, *, dim=None):
     reference = irises.get(1 - i if paired else i)
     if reference is None or (paired and reference.iris is None):
         return face
+    probe_eye = _iris_probe(net, face, anchors[i], i)
     if span < 22:
         shading = None if paired else reference.dim
-        result = _dim_iris(net, crop, face, anchors, eye, shading, dim, iris=reference.iris)
+        result = _dim_iris(net, crop, face, anchors, eye, shading, dim,
+                           iris=reference.iris, probe_eye=probe_eye)
         if result is not face:
             return result
     dark_photo = reference.iris is None
@@ -517,8 +535,7 @@ def profile_iris(net, crop, face, anchors, eye, irises, *, dim=None):
             strength *= match * ease((.21 - abs(position - .5)) / .07)
     if strength < .04:
         return face
-    small = cv2.resize(face, (128, 128), interpolation=cv2.INTER_AREA)
-    synthetic = _profile_measure(net, small, anchors[i], i)
+    small, synthetic = probe_eye()
     if synthetic is None or not .10 < synthetic[0] < .50:
         return face
     aperture, points = synthetic
@@ -2106,7 +2123,33 @@ def _lid(patch, ratio, gap, distance, scale):
     return cv2.add(patch, weight[:, :, None] * change, dtype=cv2.CV_8U)
 
 
-def _reshape(result, points, index, ratio, weight, tone, *, far_blink=False):
+def _blink_centre(live, generated, i, a, b, anchors):
+    """Split the closing stroke between both lids in eye-local coordinates."""
+    if not (.04 < a < .29 and a + .04 < b < .48):
+        return .87
+    span = anchors[1, 0] - anchors[0, 0]
+    turn = abs(anchors[2, 0] - anchors[:2, 0].mean())
+    frontal = ease((span - 28) / 5) * ease((9 - turn) / 4)
+    if not frontal:
+        return .87
+
+    def lower(points):
+        left, right = points[_ENDS[i]]
+        axis = right - left
+        down = np.array([-axis[1], axis[0]])
+        return (points[_BOTTOM[i]] - left) @ down / (axis @ axis)
+
+    rise = lower(generated) - lower(live)
+    # Require the lower arc to rise together. Preserve the original
+    # closing position when just one landmark moves.
+    strength = frontal * ease((b - a - .04) / .06)
+    strength *= ease((rise.min() - .006) / .012) * ease((.055 - np.ptp(rise)) / .03)
+    strength *= ease((a - .04) / .06) * ease((.29 - a) / .05) * ease((.48 - b) / .06)
+    fraction = np.clip(rise.mean() / (b - a), .13, .36)
+    return float(.87 - strength * (fraction - .13))
+
+
+def _reshape(result, points, index, ratio, weight, tone, *, far_blink=False, centre=.87):
     mouth = index == 2
     top, bottom = _CURVES[index]
     curve = points[top + bottom]
@@ -2151,7 +2194,7 @@ def _reshape(result, points, index, ratio, weight, tone, *, far_blink=False):
     # Piecewise inverse map. When blinking the upper lid does most of the
     # moving. On a brow raise the lower lid may need to move down as well.
     # Displacement is zero at the corners and falls off into nearby skin.
-    center = upper + gap * (0.42 if mouth else .36 if ratio > 1 else .87)
+    center = upper + gap * (0.42 if mouth else .36 if ratio > 1 else centre)
     top_new = center + (upper - center) * ratio
     bottom_new = center + (lower - center) * ratio
     above = (upper - top_new) * ease(1 - (top_new - pos) / (width * (0.31 if mouth else 0.68)))
@@ -2494,7 +2537,9 @@ def retarget(face, live, generated, anchors, tone, previous=None, photo=None, *,
         else:
             blink = _far_lid(ratio, index, live, generated, source[0], target[0], anchors)
             if blink < .995:
-                _reshape(result, generated, index, blink, weight, tone, far_blink=blink < ratio)
+                centre = _blink_centre(live, generated, index, a, b, anchors)
+                _reshape(result, generated, index, blink, weight, tone,
+                         far_blink=blink < ratio, centre=centre)
             elif widen[index] > 1.005:
                 _reshape(result, generated, index, float(1 + weight * (widen[index] - 1)), weight, tone)
     _closed_ends(result, generated, anchors, photo, closed * weight)

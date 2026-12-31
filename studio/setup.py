@@ -104,11 +104,12 @@ def has_local_voice(root):
 def model_files(root):
     """Invalidate the quick return check if any verified model disappeared or changed."""
     folder = Path(root) / "runtime/models"
+    folder = models.installed_cache(folder, metadata_only=True) or folder
     try:
         info = [(folder / Path(k).name).stat() for k in models.FILES]
     except OSError:
         return None
-    return tuple((f.st_size, f.st_mtime_ns, f.st_ctime_ns, f.st_ino) for f in info)
+    return folder, tuple((f.st_size, f.st_mtime_ns, f.st_ctime_ns, f.st_ino) for f in info)
 
 
 class Preparation(QThread):
@@ -173,7 +174,10 @@ class Preparation(QThread):
             try:
                 remaining = 0
                 cached = True
-                for name, (size, sha) in models.FILES.items():
+                shared = models.installed_cache(folder, self.isInterruptionRequested)
+                if self.isInterruptionRequested():
+                    return
+                for name, (size, sha) in (() if shared else models.FILES.items()):
                     if self.isInterruptionRequested():
                         return
                     target = folder / Path(name).name
@@ -202,7 +206,7 @@ class Preparation(QThread):
 
         try:
             if key == "face":
-                models.prepare(self.root / "models", progress, self.isInterruptionRequested)
+                models.prepare_video(self.root / "models", progress, self.isInterruptionRequested)
                 if not self.isInterruptionRequested():
                     self.result.emit(key, "cached", "")
             elif key in DRIVER_NAMES:

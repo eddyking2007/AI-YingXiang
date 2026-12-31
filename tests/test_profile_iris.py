@@ -91,6 +91,34 @@ class IrisTests(TestCase):
         white[49:56, x-4:x+5] = (155, 190, 153)
         return a, x, p, white, live, ref
 
+    def test_dim_and_bright_paths_share_only_this_frames_eye_measurement(self):
+        for i in (0, 1):
+            a, x, p, white, live, ref = self.single_iris(i)
+            # Low camera contrast passes the dim check. The bright synthetic
+            # eye then needs the ordinary correction, on the same pixels.
+            live[:] = 102
+            live[49:56, x-1:x+2] = 89
+            eye = (i, 1., .17, (.375, p))
+            for scale in (1, 4):
+                face = white.repeat(scale, 0).repeat(scale, 1)
+                saved = face.copy()
+                with patch.object(ex, "_profile_measure") as measure:
+                    for frame, found in enumerate((True, False, True), 1):
+                        with self.subTest(side=i, scale=scale, frame=frame):
+                            measure.return_value = (.32, p) if found else None
+                            out = ex.profile_iris(None, live, face, a, eye, ref)
+                            self.assertEqual(measure.call_count, frame)
+                            np.testing.assert_array_equal(measure.call_args.args[1], white)
+                            if found:
+                                self.assertLess(out[52 * scale, x * scale, 1], 150)
+                            else:
+                                self.assertIs(out, face)
+                    # A closed eye requires neither probe.
+                    blink = (i, 1., .17, (.08, p))
+                    self.assertIs(ex.profile_iris(None, live, face, a, blink, ref), face)
+                    self.assertEqual(measure.call_count, 3)
+                np.testing.assert_array_equal(face, saved)
+
     def test_one_photo_iris_restores_a_blank_open_eye_and_keeps_a_glint(self):
         for i in (0, 1):
             a, x, p, white, live, ref = self.single_iris(i)

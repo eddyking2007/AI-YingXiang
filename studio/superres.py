@@ -6,7 +6,7 @@ import sys
 import tempfile
 import urllib.request
 
-from .models import verify
+from .models import app_models, verify
 
 
 NAME = "realesr-general-x4v3.onnx"
@@ -34,6 +34,14 @@ def find_model(directory: Path) -> Path | None:
         model = ROOT / "assets" / NAME
     else:
         model = Path(directory) / NAME
+        # In source mode the main weights may be read from the installed
+        # app's cache. Keep the checkout's separate enhancement asset.
+        if directory != ROOT / "runtime/models" and not getattr(sys, "frozen", False):
+            if valid(model):
+                return model
+            if directory != app_models():
+                return None
+            model = ROOT / "runtime/models" / NAME
     return model if valid(model) else None
 
 

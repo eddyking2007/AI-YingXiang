@@ -12,6 +12,53 @@ _DILATE = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
 _GRID = np.moveaxis(np.indices((64, 64), dtype=np.float32)[::-1], 0, -1)
 
 
+def _front_weight(points):
+    if points is None:
+        return 0.
+    span = points[1, 0] - points[0, 0]
+    turn = abs(points[2, 0] - points[:2, 0].mean())
+    return float(ease((span - 26) / 6) * ease((13 - turn) / 5))
+
+
+def follow_front(toned, crop, mask, basic, points):
+    """Blend a wider border only where both faces have compatible texture."""
+    strength = _front_weight(points)
+    if not strength:
+        return mask
+    live = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    gray = cv2.cvtColor(toned, cv2.COLOR_BGR2GRAY)
+    shade = cv2.subtract(live, gray, dtype=cv2.CV_32F)
+    error = cv2.cvtColor(cv2.absdiff(crop, toned), cv2.COLOR_BGR2GRAY)
+    distance = cv2.blur(error.astype(np.float32), (7, 7))
+    high = cv2.absdiff(live, cv2.GaussianBlur(live, (9, 9), 2))
+    guard = ease((12 - cv2.blur(high.astype(np.float32), (5, 5))) / 7)
+    # Respect any earlier rollback and continue it outwards.
+    veto = cv2.dilate(cv2.subtract(basic, mask), _DILATE)
+    reliability = ease((42 - distance) / 20) * guard * ease((16 - veto.astype(np.float32)) / 16)
+    y = np.arange(128, dtype=np.float32)[:, None]
+    shadow = abs(cv2.blur(shade, (5, 5)))
+    limit = 32 - 13 * ease((40 - y) / 12)
+    reliability *= ease((limit - shadow) / 12)
+    margin = ease((y - 2) / 10) * ease((125 - y) / 10)
+    # Leave a little more live texture where a real hairline moves
+    # across the edge during a nod.
+    margin *= .80 + .20 * ease((y - 25) / 30)
+    # Brow tips can appear and disappear under hair or fingers. Keep
+    # their original blend even when the adjoining cheek is reliable.
+    offset = abs(np.arange(128, dtype=np.float32) - 63.5)
+    temple = ease((offset - 15) / 12) * ease((41 - offset) / 11)
+    margin = margin * (1 - temple * ease((y - 20) / 12) * ease((54 - y) / 11))
+    outer = cv2.dilate(np.minimum(basic, mask), _DILATE)
+    # A turn can already cover more than the basic oval. Count
+    # only the remaining room so the uint8 sum cannot wrap to black.
+    gain = cv2.subtract(outer, mask) * margin * ease(outer.astype(np.float32) / 20)
+    gate = cv2.GaussianBlur(reliability, (9, 9), 2.)
+    gain *= np.minimum(gate, reliability * 2)
+    gain *= ease((48 - error.astype(np.float32)) / 22)
+    gain /= np.sqrt(1 + (gain * distance / (255 * 14)) ** 2)
+    return np.rint(mask + np.float32(strength) * gain).astype(np.uint8)
+
+
 def _pose(points):
     if points is None:
         return 0, 0.
@@ -154,10 +201,22 @@ def _follow(live, prior, history, shade):
     return support * cv2.GaussianBlur(delta, (3, 3), .38)
 
 
+@lru_cache(maxsize=1)
+def _front_band():
+    # Match the soft oval on the 64px motion grid. Keep the centre
+    # independent of edge motion and of the previous expression.
+    x, y = _GRID.transpose(2, 0, 1)
+    radius = ((x - 31.75) / 22.5) ** 2 + ((y - 31.75) / 28) ** 2
+    # A quick blink must not carry the previous lid's shadow with it.
+    eyes = ((abs(x - 31.75) - 9.) / 8) ** 2 + ((y - 25.5) / 6.) ** 2
+    return ease((radius - .10) / .24) * ease((eyes - .62) / .75)
+
+
 def steady(face, gray, mask, points, previous):
     """Damp only the extra luma visible through the moving blend boundary."""
     side, strength = _pose(points)
-    if not strength:
+    front = _front_weight(points)
+    if not strength and not front:
         return face, None
     live = _reduce(gray)
     alpha = _reduce(mask) / 255
@@ -165,7 +224,9 @@ def steady(face, gray, mask, points, previous):
     if previous is None or previous.contour_shade is None:
         return face, shade
     last_side, last_strength = _pose(previous.rendered)
-    if side != last_side or not last_strength:
+    front = min(front, _front_weight(previous.rendered))
+    same_side = strength * last_strength if side == last_side else 0.
+    if not same_side and not front:
         return face, shade
     try:
         change = _follow(live, _reduce(previous.gray), previous.contour_shade, shade)
@@ -175,7 +236,12 @@ def steady(face, gray, mask, points, previous):
         return face, shade
     # Limit feedback in transparent regions. The stored difference cannot
     # drift more than five levels from the current frame, even on a long pan.
-    bias = .58 * strength * last_strength * change / np.maximum(.55, alpha)
+    amount = .58 * same_side
+    if front:
+        # Share the flow check when a frontal pose turns towards profile.
+        # Never add both corrections to the same pixel.
+        amount = np.maximum(amount, .78 * front * _front_band())
+    bias = amount * change / np.maximum(.55, alpha)
     bias = np.clip(bias, -5, 5)
     if np.max(abs(bias)) < .4:
         return face, shade

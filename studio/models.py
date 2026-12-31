@@ -7,12 +7,14 @@ from http.client import HTTPException
 import os
 from pathlib import Path
 import stat
+import sys
 from urllib.error import HTTPError
 import urllib.request
 
 TERMS = "https://github.com/deepinsight/insightface#license"
 TERMS_KEY = "insightface_research_v1"
 BASE = "https://huggingface.co/hacksider/deep-live-cam/resolve/main/"
+ROOT = Path(__file__).resolve().parents[1]
 FILES = {
     "buffalo_l/buffalo_l/det_10g.onnx": (
         16923827,
@@ -72,6 +74,55 @@ def verify(path, size, expected):
         return digest.hexdigest() == expected
     except RuntimeError:
         return False
+
+
+def app_models() -> Path | None:
+    # Use the same per-user Qt location as main.data_root on both platforms.
+    # The standalone model downloader does not depend on Qt.
+    from PySide6.QtCore import QCoreApplication, QStandardPaths
+
+    if (QCoreApplication.instance() is None or QCoreApplication.applicationName() != "AI映像"
+            or QCoreApplication.organizationName() != "AIYingXiang"):
+        return None
+    location = QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation)
+    return Path(location) / "runtime/models" if Path(location).is_absolute() else None
+
+
+def installed_cache(folder: Path, cancelled=lambda: False, *, metadata_only=False) -> Path | None:
+    """Allow a source checkout to read a complete installed set, never write it.
+
+    Only the wizard's quick invalidation check may use metadata alone.
+    Scans and engine startup verify all bytes again on their worker threads.
+    """
+    if (folder != ROOT / "runtime/models" or getattr(sys, "frozen", False)
+            or (ROOT / ".installed").is_file()):
+        return None
+    try:
+        # Prefer a complete local set. A partial download stays untouched.
+        if all(_regular(folder / Path(key).name) for key in FILES):
+            return None
+        cache = app_models()
+        if cache is None or any(_linked(p.lstat()) for p in (cache.parent.parent, cache.parent, cache)):
+            return None
+        for key, (size, expected) in FILES.items():
+            path = cache / Path(key).name
+            info = _regular(path)
+            if cancelled() or info is None or info.st_size != size:
+                return None
+            if not metadata_only and not verify(path, size, expected):
+                return None
+        return cache
+    except (OSError, RuntimeError):
+        return None
+
+
+def prepare_video(folder: Path, report, cancelled) -> Path:
+    cache = installed_cache(folder, cancelled)
+    if cache is not None:
+        return cache
+    if not cancelled():
+        prepare(folder, report, cancelled)
+    return folder
 
 
 def pending_bytes(target, size, expected):

@@ -346,7 +346,13 @@ class ProfileCheck:
             # visible-eye limit. Keep the rejected pair as a veto only.
             # Require denser full-field measurements consistent with
             # both camera hints, both confirmed insets and all four views.
-            result, dense = self._sample_pair(frame, anchor, gate, workers, detail=True)
+            # A denser image centred on the same feature cell can repeat
+            # its subpixel bias. Move the dense view by half a sample
+            # across the eyes. Only offset the other axis as well when
+            # both first measurements agree with the central anchor.
+            phase = (16., 16. if result is not None else 15.5)
+            result, dense = self._sample_pair(frame, anchor, gate, workers, detail=True,
+                                              detail_phase=phase)
             if result is None or dense is None:
                 return None
             if any(agree(hint, p) is None for hint in (primary, shifted, coarse, inset) for p in dense):
@@ -507,7 +513,8 @@ class ProfileCheck:
         if rows is not None and len(rows) > 1:
             raise ValueError("检测到多张人脸，请保持单人入镜")
 
-    def _sample_pair(self, frame, primary, gate, workers, *, detail, midscale=False):
+    def _sample_pair(self, frame, primary, gate, workers, *, detail, midscale=False,
+                     detail_phase=15.5):
         h, w = frame.shape[:2]
         # Normalize the eye-to-mouth distance for the independent detector.
         # Keep the full camera field, including possible additional people.
@@ -546,7 +553,7 @@ class ProfileCheck:
         sw, sh = size
         corners = np.float32([[0, 0], [sw - 1, 0], [sw - 1, sh - 1], [0, sh - 1]])
         rotated = (corners - anchor) @ basis.T
-        phase = 15.5 if detail else 23.5
+        phase = np.float32(detail_phase) if detail else 23.5
         origin = np.ceil((-rotated.min(axis=0) - phase) / 32) * 32 + phase
         dims = tuple(map(int, np.ceil((rotated.max(axis=0) + origin + 1) / 32) * 32))
         matrix = np.column_stack((basis, origin - basis @ anchor))

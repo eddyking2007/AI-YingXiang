@@ -797,7 +797,8 @@ def _match_light(face, crop, profile=None):
     mask = _temple_mask(toned, crop, mask, residual, profile)
     mask = _forehead_mask(toned, crop, mask, profile)
     mask = fringe.protect(toned, crop, mask, profile)
-    return toned, contour.follow_turn(toned, crop, mask, _soft_alpha(), profile)
+    mask = contour.follow_turn(toned, crop, mask, _soft_alpha(), profile)
+    return toned, contour.follow_front(toned, crop, mask, _soft_alpha(), profile)
 
 
 @lru_cache(maxsize=1)

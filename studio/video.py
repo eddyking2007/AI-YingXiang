@@ -504,7 +504,7 @@ class VideoSession(QThread):
         from .swap import SwapEngine
 
         directory = self.root / "runtime" / "models"
-        models.prepare(directory, self.status.emit, self.cancel.is_set)
+        directory = models.prepare_video(directory, self.status.emit, self.cancel.is_set)
         if self.cancel.is_set():
             return None
         self.status.emit("正在加载人脸模型…")
