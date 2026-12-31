@@ -265,6 +265,44 @@ class IrisTests(TestCase):
                 out = ex.profile_iris(None, live, target, a, (i, 1., .17, (.375, p)), ref)
             self.assertLess(int(out[52, x, 1]), int(target[52, x, 1]))
 
+    def test_dim_reference_bright_opening_keeps_reflections_and_surroundings(self):
+        for i in (0, 1):
+            a, x, p, live, ref, narrow, target = self.dark_reference(i)
+            target[:] = (151, 165, 180)
+            for scale in (1, 4):
+                image = target.repeat(scale, 0).repeat(scale, 1)
+                image[52*scale, x*scale] = 255
+                before = image.copy()
+                with patch.object(ex, "_profile_measure", return_value=(.19, narrow)):
+                    out = ex.profile_iris(None, live, image, a, (i, 1., .17, (.375, p)), ref)
+                np.testing.assert_array_equal(before, image)
+                np.testing.assert_array_equal(out[:46*scale], before[:46*scale])
+                np.testing.assert_array_equal(out[52*scale, x*scale], [255]*3)
+                self.assertLess(int(out[52*scale, (x+1)*scale, 1]), 159)
+
+    def test_bright_centre_ignores_corner_but_vetoes_existing_iris_glare_and_glance(self):
+        line = np.full(41, 168, np.float32)
+        camera = line.copy()
+        camera[17:24] = 82
+        line[8:12] -= 45
+        self.assertGreater(ex._bright_opening(line, camera, .5), .95)
+        self.assertEqual(ex._bright_opening(line, camera, .7), 0.)
+        glint = line.copy()
+        glint[12] = 242
+        self.assertEqual(ex._bright_opening(glint, camera, .5), 0.)
+        self.assertEqual(ex._bright_opening(line, glint, .5), 0.)
+        line[18:23] = 72
+        self.assertEqual(ex._bright_opening(line, camera, .5), 0.)
+
+    def test_bright_opening_fades_at_both_exposure_limits(self):
+        camera = np.full(41, 160, np.float32)
+        weights = [ex._bright_opening(np.full(41, v, np.float32), camera, .5)
+                   for v in range(118, 231)]
+        self.assertGreater(max(weights), .95)
+        self.assertEqual(weights[0], 0.)
+        self.assertEqual(weights[-1], 0.)
+        self.assertLess(np.max(abs(np.diff(weights))), .08)
+
     def test_dark_photo_does_not_open_blinks_or_cover_an_existing_pupil(self):
         for i in (0, 1):
             a, x, p, live, ref, narrow, target = self.dark_reference(i)

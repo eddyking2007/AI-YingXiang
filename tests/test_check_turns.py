@@ -334,13 +334,40 @@ class ReturnTests(TestCase):
         points = [np.float32([[50, 40], [110, 40], [80, 60], [55, 80], [105, 80]])] * 35
         for direction in range(4):
             engine = Mock(status="", tracking_miss=False)
-            engine.process.side_effect = lambda f: object() if (f == 52).any() else None
+            engine.process.side_effect = lambda f: np.full_like(f, 84) if (f == 52).any() else None
             states, clipped = turns.edge_path(engine, frames, points, direction)
             self.assertTrue(clipped)
             self.assertTrue(states.startswith("+++"))
             self.assertEqual(states[14:18], "----")
             self.assertTrue(states[18:].lstrip("-").startswith("?+"))
             self.assertEqual(len(states), 35)
+
+    def test_sweep_uses_the_same_12_hz_clock_for_tracking_and_display(self):
+        from studio import motion, swap
+
+        frames = [np.full((80, 100, 3), 52, np.uint8)] * 35
+        points = [np.float32([[50, 30]] * 5)] * 35
+        real = swap.time, motion.time, turns.time.monotonic
+        engine = Mock(status="", tracking_miss=False)
+        seen = []
+
+        def process(image):
+            self.assertIs(turns.time.monotonic, real[2])
+            seen.append((swap.time.monotonic(), motion.time.monotonic()))
+
+        engine.process.side_effect = process
+        guard = turns.FrameGuard(object())
+        with patch.object(turns, "FrameGuard", return_value=guard), \
+                patch.object(guard, "select", wraps=guard.select) as select:
+            turns.edge_path(engine, frames, points, 0)
+        stamps = [i / 12 for i in range(35)]
+        self.assertEqual(seen, list(zip(stamps, stamps)))
+        self.assertEqual([c.args[3] for c in select.call_args_list], stamps)
+        self.assertEqual((swap.time, motion.time), real[:2])
+        engine.process.side_effect = RuntimeError("interrupted")
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            turns.edge_path(engine, frames, points, 1)
+        self.assertEqual((swap.time, motion.time), real[:2])
 
     def test_sweep_requires_complete_reference_and_closes_video(self):
         camera = Mock()
@@ -349,6 +376,36 @@ class ReturnTests(TestCase):
             with self.assertRaisesRegex(ValueError, "35"):
                 turns.sweep_edges(Mock(), "video", 0, False)
         camera.release.assert_called_once()
+
+    def test_sweep_cannot_count_a_copy_of_the_camera_as_recovery(self):
+        frames = [np.full((80, 100, 3), 52, np.uint8)] * 35
+        points = [np.float32([[50, 30]] * 5)] * 35
+        engine = Mock(status="", tracking_miss=False)
+        engine.process.side_effect = lambda f: f.copy()
+        with self.assertRaisesRegex(RuntimeError, "未成功替换"):
+            turns.edge_path(engine, frames, points, 0)
+
+    def test_sweep_separates_first_recovery_from_a_later_stable_run(self):
+        for tail, expected in (("---", (None, None)), ("?+=", (1, None)),
+                               ("-?++++", (2, 2)), ("-?+=-?+++", (2, 6))):
+            self.assertEqual(turns.return_positions(tail, 0), expected)
+        self.assertEqual(turns.return_positions("+" * 35), (18, 18))
+
+    def test_sweep_fails_a_relapse_even_with_three_good_frames_at_the_end(self):
+        camera = Mock()
+        camera.read.return_value = True, np.full((80, 100, 3), 52, np.uint8)
+        engine = Mock()
+        engine._live_alignment.return_value = (np.float32([[50, 30]] * 5), None, None)
+        for gap in ("+", "=", "-", "?"):
+            states = "+++" + "-" * 17 + "?+" + gap + "+" * 12
+            output = StringIO()
+            with patch.object(turns.cv2, "VideoCapture", return_value=camera), \
+                    patch.object(turns, "fit", side_effect=lambda frame, size: frame), \
+                    patch.object(turns, "edge_path", return_value=(states, [])), redirect_stdout(output):
+                status = turns.sweep_edges(engine, "video", 100, False)
+            self.assertEqual(status, int(gap != "+"))
+            self.assertIn("首次显示原片帧 121", output.getvalue())
+            self.assertIn(f"持续显示起点 {121 if gap == '+' else 123}", output.getvalue())
 
     def test_tracker_sees_empty_frames_before_confirmation_at_original_frame_numbers(self):
         image = np.full((24, 32, 3), 175, np.uint8)

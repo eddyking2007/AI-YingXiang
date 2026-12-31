@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from math import gcd
 import os
 
@@ -12,6 +14,21 @@ import numpy as np
 # The 720p/1080p to 416x234 live detector scale permits six equal
 # strips. Leave the smaller pool alone on machines with fewer cores.
 _RESIZE_STRIPS = 6 if (os.cpu_count() or 1) >= 8 else 3
+
+
+_FIELDS = ContextVar("profile_fields", default=None)
+
+
+@contextmanager
+def _one_alignment():
+    """Only synchronous vetoes of this one captured image can share proposals."""
+    fields = []
+    token = _FIELDS.set(fields)
+    try:
+        yield
+    finally:
+        fields.clear()
+        _FIELDS.reset(token)
 
 
 def _reduce(frame, width, height, workers):
@@ -261,7 +278,7 @@ class ProfileCheck:
             str(path), "", (384, 224), score_threshold=0.60, nms_threshold=0.30, top_k=64
         )
 
-    def confirm(self, frame, primary, *, workers=None, inset=False):
+    def confirm(self, frame, primary, *, workers=None, inset=False, mirrored_inset=False):
         if not isinstance(primary, np.ndarray):
             return None
         gate = _profile(primary)
@@ -270,7 +287,8 @@ class ProfileCheck:
         h, w = frame.shape[:2]
         if (primary < 0).any() or (primary >= [w, h]).any():
             return None
-        result, pair = self._sample_pair(frame, primary, gate, workers, detail=False, inset=inset)
+        result, pair = self._sample_pair(frame, primary, gate, workers, detail=False, inset=inset,
+                                         mirrored_inset=mirrored_inset)
         if (not inset or pair is None or result is not None
                 or not _far_side_conflict(frame.shape, primary, gate, *pair)):
             return result
@@ -492,25 +510,37 @@ class ProfileCheck:
         return all(u < x + w and x < u + a and v < y + h and y < v + b
                    for u, v, a, b in rows[:, :4])
 
+    def _field_rows(self, frame, size, workers, threshold):
+        # The return fit and the later small-face veto can examine the
+        # exact same full view. Reuse the low-threshold observations only.
+        # Never reuse the decision, or a mirrored, rotated or other grid.
+        fields = _FIELDS.get()
+        if fields is not None:
+            for source, detector, dims, pool, rows in fields:
+                if source is frame and detector is self.detector and dims == size and pool is workers:
+                    return rows
+        image = _reduce(frame, *size, workers)
+        self.detector.setInputSize(size)
+        try:
+            self.detector.setScoreThreshold(.01)
+            _, rows = self.detector.detect(image)
+        finally:
+            self.detector.setScoreThreshold(threshold)
+        if fields is not None and rows is not None:
+            fields.append((frame, self.detector, size, workers, rows.copy()))
+        return rows
+
     def reject_multiple(self, frame, *, workers=None, returning=None, max_side=768, small_background=False):
         """Veto a distant second face without accepting any new location."""
         h, w = frame.shape[:2]
         ratio = min(1., max_side / max(h, w))
         size = (max(1, round(w * ratio)), max(1, round(h * ratio)))
-        image = _reduce(frame, *size, workers)
-        # As in _sample_pair, each pass sets its own input size. This is
-        # the worker's auxiliary detector, never the live SCRFD graph.
-        self.detector.setInputSize(size)
         if returning is not None or small_background:
             # An ordinary edge profile only needs a veto for a second
             # person. A recovered profile also needs a positive match
             # at its proposed nose. Neither path changes the live threshold.
             threshold = self.detector.getScoreThreshold()
-            try:
-                self.detector.setScoreThreshold(.01)
-                _, rows = self.detector.detect(image)
-            finally:
-                self.detector.setScoreThreshold(threshold)
+            rows = self._field_rows(frame, size, workers, threshold)
             if rows is None and returning is None:
                 return
             if rows is None or not np.isfinite(rows).all():
@@ -562,12 +592,14 @@ class ProfileCheck:
                     raise _NoseBoundary("侧脸位置不稳定，请稍微转向镜头")
                 raise ValueError("侧脸位置不稳定，请稍微转向镜头")
             return
+        image = _reduce(frame, *size, workers)
+        self.detector.setInputSize(size)
         _, rows = self.detector.detect(image)
         if rows is not None and len(rows) > 1:
             raise ValueError("检测到多张人脸，请保持单人入镜")
 
     def _sample_pair(self, frame, primary, gate, workers, *, detail, midscale=False,
-                     detail_phase=15.5, inset=False, compact=False):
+                     detail_phase=15.5, inset=False, compact=False, mirrored_inset=False):
         h, w = frame.shape[:2]
         # Normalize the eye-to-mouth distance for the independent detector.
         # Keep the full camera field, including possible additional people.
@@ -661,11 +693,20 @@ class ProfileCheck:
             if (any(agree(p, points) is None for p in (primary, first, second, agreed))
                     or not lower_clearance(points, frame.shape, _profile(points)[0])):
                 return None, None
-            # Match the nasal box in the same orientation as the inset
-            # when the live hint collapsed. In that case also confirm
-            # the visible eye and background in the original field.
+            # The inset faces left. On a mirrored profile the coarse
+            # nose can project beyond both independent estimates. When
+            # they agree horizontally within half an inset pixel, and
+            # both resolve that outward bias, check the nose in the
+            # inset direction. Limit each axis of this box check to the
+            # pair's tolerance. Choose before testing any box. Keep
+            # the original full-field eye and background checks as vetoes.
             view, nose = frame, points[2]
-            if compact and not gate[1]:
+            half_pixel = max(w, h) / (2 * 320)
+            outward = (mirrored_inset and abs(first[2, 0] - second[2, 0]) <= half_pixel
+                       and primary[2, 0] - max(first[2, 0], second[2, 0]) > half_pixel
+                       and all(np.max(np.abs(primary[2] - p[2])) <= .06 * gate[0]
+                               for p in (first, second)))
+            if not gate[1] and (compact or outward):
                 view = cv2.flip(frame, 1)
                 nose = np.float32([w - 1 - nose[0], nose[1]])
             for side in (704, 768):

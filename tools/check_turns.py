@@ -1126,24 +1126,40 @@ def edge_path(engine, frames, landmarks, direction):
     engine.reset_tracking()
     guard = FrameGuard(object())
     states, clipped = "", []
-    for i, (frame, shift) in enumerate(zip(frames, shifts, strict=True)):
-        move = np.eye(2, 3, dtype=np.float32)
-        move[axis, 2] = shift
-        if 12 <= i < 18:
-            image = np.full_like(frame, 122)
-            image[0, 0, 0] = i
-        else:
-            image = cv2.warpAffine(frame, move, limits, borderValue=(122,) * 3)
-        result = engine.process(image)
-        reference = landmarks[i] + move[:, 2]
-        if result is not None and (np.any(reference < 0) or np.any(reference >= limits)):
-            clipped.append(i)
-        shown, _ = guard.select(result, engine.tracking_miss, engine.status, i / 12, "sweep")
-        if shown is guard.waiting:
-            states += "?" if result is not None else "-"
-        else:
-            states += "+" if shown is result else "="
+    # Expire tracking and preview protection on the same source timeline.
+    # Model latency and diagnostic work must not age the last registration.
+    clock = SimpleNamespace(monotonic=lambda: i / 12)
+    with patch("studio.swap.time", clock), patch("studio.motion.time", clock):
+        for i, (frame, shift) in enumerate(zip(frames, shifts, strict=True)):
+            move = np.eye(2, 3, dtype=np.float32)
+            move[axis, 2] = shift
+            if 12 <= i < 18:
+                image = np.full_like(frame, 122)
+                image[0, 0, 0] = i
+            else:
+                image = cv2.warpAffine(frame, move, limits, borderValue=(122,) * 3)
+            result = engine.process(image)
+            if result is not None and (result.shape != image.shape or np.shares_memory(result, image)
+                                       or cv2.norm(result, image, cv2.NORM_INF) <= 1):
+                raise RuntimeError(f"离场测试第 {i} 帧未成功替换")
+            reference = landmarks[i] + move[:, 2]
+            if result is not None and (12 <= i < 18 or np.any(reference < 0) or np.any(reference >= limits)):
+                clipped.append(i)
+            shown, _ = guard.select(result, engine.tracking_miss, engine.status, clock.monotonic(), "sweep")
+            if shown is guard.waiting:
+                states += "?" if result is not None else "-"
+            else:
+                states += "+" if shown is result else "="
     return states, clipped
+
+
+def return_positions(states, start=18):
+    """First new output and start of the uninterrupted tail, both zero-based."""
+    first = states.find("+", start)
+    if first < 0:
+        return None, None
+    steady = len(states.rstrip("+"))
+    return first, max(start, steady) if steady < len(states) else None
 
 
 def sweep_edges(engine, clip, start, mirror):
@@ -1164,9 +1180,17 @@ def sweep_edges(engine, clip, start, mirror):
         video.release()
     passed = True
     for direction, label in enumerate("左右上下"):
-        states, clipped = edge_path(engine, frames, landmarks, direction)
-        print(label, states, "关键点出界仍生成的原片帧", [start + i for i in clipped])
-        if (clipped or not states.startswith("+++") or states[14:18] != "----"
+        try:
+            states, clipped = edge_path(engine, frames, landmarks, direction)
+        except RuntimeError as error:
+            print(label, error)
+            passed = False
+            continue
+        first, steady = return_positions(states)
+        print(label, states, "离场或出界仍生成的原片帧", [start + i for i in clipped])
+        print("返回后首次显示原片帧", start + first if first is not None else "无",
+              "持续显示起点", start + steady if steady is not None else "无")
+        if (clipped or first != steady or not states.startswith("+++") or states[14:18] != "----"
                 or not states[18:].lstrip("-").startswith("?+") or not states.endswith("+++")):
             passed = False
     return 0 if passed else 1
@@ -1226,7 +1250,7 @@ def main(argv=None):
     metrics.add_argument("--return-at", type=int, action="append", default=[],
                          help="simulate leaving for half a second before this absolute frame (repeatable)")
     metrics.add_argument("--sweep-edges", action="store_true",
-                         help="move out and back from all four sides using 35 frames at 12 fps")
+                         help="用 35 帧模拟四边离场和返回，首张新画面后再次中断也视为失败")
     metrics.add_argument("--motion-cycle", action="store_true",
                          help="move one frame through 29 known positions to check detector stability")
     metrics.add_argument("--motion-wide", action="store_true",

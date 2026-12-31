@@ -335,6 +335,8 @@ def _shade_opening(face, points, i, shading, centre, position, level, gap, opene
         ramp = center + (flank - center) * ease((disc - .65) / .60)
         tone = .46 * cv2.GaussianBlur(tone, (0, 0), .21 * scale) + .54 * ramp
         target = level * .57 * (1 + tone)
+        # A single reflection may disappear in the averaged scan line.
+        mask *= ease((245 - light[..., 0]) / 22)
     else:
         target = level * (.43 + .88 * tone + .09 * clipped * (.82 - tone))
     change = target[..., None] - light - .58 * (patch - light)
@@ -433,6 +435,23 @@ def _paired_deficit(band, gaze):
     return support * ease((12 - local) / 8) * ease((240 - peak) / 18)
 
 
+def _bright_opening(band, camera, centre):
+    """Measure a washed-out centre while excluding corner shadows and glare."""
+    level = float(band.mean())
+    if not 124 < level < 207 or abs(centre - .5) >= .14:
+        return 0.
+    support = ease((level - 124) / 22) * ease((207 - level) / 26)
+    support *= ease((230 - float(band.max())) / 24) * ease((230 - float(camera.max())) / 18)
+    support *= ease((float(camera.mean()) - 110) / 18) * ease((.14 - abs(centre - .5)) / .07)
+    # Probe near the measured pupil, with a wider veto for a genuine
+    # off-centre iris. Keep the window continuous during a glance.
+    trough = np.minimum(band[2:21], band[20:39]) - band[11:30]
+    distance = np.abs(np.arange(11, 30) / 40 - centre)
+    depth = float(np.max(trough * ease((.105 - distance) / .075)))
+    support *= ease((.205 * level - float(trough[3:16].max())) / 10)
+    return support * ease((.17 * level - depth) / 14)
+
+
 def _dark_photo_eye(crop, face, eye, shading, centre, position, points, aperture, band, strength):
     """Use relative shading only when the visible eye has lost its centre."""
     i, _, _, (opened, live) = eye
@@ -441,15 +460,16 @@ def _dark_photo_eye(crop, face, eye, shading, centre, position, points, aperture
     # Ignore the dark outer corners but protect any existing central iris.
     trough = np.minimum(band[5:18], band[23:36]) - band[14:27]
     level = float(band.mean())
-    strength *= ease((18 - float(trough.max())) / 4)
-    strength *= ease((8 - float(trough[4:9].max())) / 8)
-    strength *= ease((level - 70) / 26) * ease((158 - level) / 30)
+    camera = _eye_strip(crop, live, i)
+    dim = ease((18 - float(trough.max())) / 4) * ease((8 - float(trough[4:9].max())) / 8)
+    dim *= ease((level - 70) / 26) * ease((158 - level) / 30)
+    strength *= max(dim, _bright_opening(band, camera, centre))
     if strength < .04:
         return face
     # The first pass sometimes darkens one side more than the other.
     # Follow the live exposure within a narrow range of the generated
     # eye. No appearance or colour from the camera enters the texture.
-    exposure = float(_eye_strip(crop, live, i).mean())
+    exposure = float(camera.mean())
     level = float(np.clip(.94 * exposure, .93 * level, 1.16 * level))
     return _shade_opening(face, points, i, shading, centre, position, level, aperture, opened,
                           .94 * strength, dark_photo=True)
@@ -1376,6 +1396,37 @@ def _tooth_band(image, x, y, direction, rendered):
     return tuple(a + support * (b - a) for a, b in zip(rendered, estimate)), support
 
 
+def _lower_lip_shadow(image, x, y, direction, rendered, live, span):
+    """Confirm a displaced lower lip even without a bright row of teeth."""
+    corner, start, centre, gap = rendered
+    # A five-point detector cannot establish contact here. Only consider
+    # two measured, foreshortened mouths with a clearly different gap.
+    if not (span < 17 and 2.5 < gap < 9 and gap > live[3] + .1
+            and abs(centre - live[2]) < 4.5 and abs(start - centre) < 4):
+        return 0.
+    u, v = _grid(19, 18, 1)
+    strip = cv2.remap(image, x + direction * (u - 13), y + v - 9, cv2.INTER_LINEAR)
+    _, green, red = cv2.split(strip.astype(np.float32))
+    # Look for a dark crease with a red, lighter surface underneath it.
+    # Reject interrupted highlights and a flat shadow on the lower face.
+    cheek = float(green[:6, :6].mean())
+    if cheek < 45:
+        return 0.
+    inner = green[8:14, 8:16]
+    low = inner.min(0)
+    raised = green[14:17, 8:16].mean(0) - low
+    warmth = (red - green)[12:17, 8:16].mean(0)
+    support = ease((.80 - low / cheek) / .16) * ease((raised - 5) / 13)
+    support *= ease((warmth - 14) / 10)
+    run = float(np.convolve(support, np.full(5, .2), mode="valid").max())
+    evidence = ease((run - .53) / .35) * ease((1.31 - float(inner.max()) / cheek) / .16)
+    evidence *= ease((cheek - 45) / 12)
+    evidence *= ease((gap - 2.5) / .5) * ease((gap - live[3] - .1) / .5)
+    evidence *= ease((9 - gap) / 2) * ease((17 - span) / 4)
+    evidence *= ease((4.5 - abs(centre - live[2])) / 1.5) * ease((4 - abs(start - centre)) / 2)
+    return float(evidence)
+
+
 def profile_close(net, crop, face, anchors, *, history=None, colour=None, measured=None):
     """Match a spurious opening to a visibly closed profile."""
     sample = measured.result() if measured is not None else _live_seam(net, crop, anchors, history)
@@ -1390,7 +1441,19 @@ def profile_close(net, crop, face, anchors, *, history=None, colour=None, measur
     if rendered is None:
         return face
     regular = 0. if narrow else float(ease((11 - rendered[3]) / 1.5))
-    rendered, band = _tooth_band(small, x, y, direction, rendered)
+    measured_lip = rendered
+    rendered, band = _tooth_band(small, x, y, direction, measured_lip)
+    shadow = 0.
+    if narrow and band < 1:
+        # A tiny highlight must not switch off an established dark crease.
+        # Measure both on the same mesh, handing off continuously to enamel.
+        shadow = .85 * (1 - band) * _lower_lip_shadow(
+            small, x, y, direction, measured_lip, live, span)
+        if shadow > 0:
+            corner, start, centre, gap = measured_lip
+            target = min(-10., corner), start, centre, gap + 2.8
+            band += shadow
+            rendered = tuple(a + shadow / band * (b - a) for a, b in zip(rendered, target))
     corner, start, centre, gap = rendered
     strength *= float(ease((gap - 2.5) / 2.3) * ease((gap - opened - 1.3) / 2.3))
     strength *= max(band, regular) * float(ease((6 - abs(centre - seam)) / 2))
@@ -1404,6 +1467,11 @@ def profile_close(net, crop, face, anchors, *, history=None, colour=None, measur
         # history by the live opening alone, without compounding both
         # measurement errors. At 3 px only this frame can drive closure.
         ceiling = strength if narrow else max(strength, float(ease((3. - opened) / 1.2)))
+        if shadow:
+            # A second uncertain measurement of the same short opening
+            # can briefly halve this correction. Only keep the smoothed
+            # value while the current lower surface is still supported.
+            ceiling = max(strength, shadow * float(ease((3. - opened) / .30)))
         live, rendered, strength = history.smooth(direction, live, rendered, strength)
         strength = min(strength, ceiling)
     if strength < .025:

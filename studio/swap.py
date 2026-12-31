@@ -26,10 +26,11 @@ import onnxruntime as ort
 
 from . import contour, expression, fringe, mesh_model, stubble, temporal
 from .glints import remove_glints
+from .light import profile_weights
 from .lip_contact import closed_contact
 from .motion import DimEye, ProfileSeam, Registration, match_exposure, side_view
 from .occlusion import ObscuredFace, draw_foreground, foreground
-from .profile import ProfileCheck, _RESIZE_STRIPS, _reduce, covered_feature
+from .profile import ProfileCheck, _RESIZE_STRIPS, _one_alignment, _reduce, covered_feature
 from .profile_render import (
     _far_eye, _lash_dot, _nose_motion, _profile_corner, _profile_edge, _profile_lip,
     _cheek_spot, _corner_colour, _finish_corner, _profile_chroma, _photo_socket, _under_eye,
@@ -345,7 +346,18 @@ def _front_agreement(latent, pair, views):
                  * _smoothstep((distance - .06) / .06))
 
 
-def _reference_input(latent, profile, gain, *, direction=None):
+def _turn_damping(score, agreement):
+    """Bound excess gain when a photo changes under its own side descriptor."""
+    # A failed match is not a reliable calibration. Require both the
+    # original and shifted descriptors to agree about the drift.
+    if not (.50 < score < .86 and .50 < agreement < .91):
+        return 0.
+    support = _smoothstep((min(score, agreement) - .50) / .10)
+    drift = min(_smoothstep((.86 - score) / .10), _smoothstep((.91 - agreement) / .08))
+    return float(.94 * support * drift)
+
+
+def _reference_input(latent, profile, gain, *, direction=None, damping=0.):
     """Ease into a two-view photo descriptor on turns, keeping front views exact."""
     direction = gain if direction is None else direction
     if profile is None or direction <= 1.20:
@@ -354,7 +366,25 @@ def _reference_input(latent, profile, gain, *, direction=None):
     strength = weight if gain == direction else float(_smoothstep((gain - 1.20) / .20))
     base = latent.astype(np.float32, copy=False)
     blended = _normalized(base + weight * (profile - base))
-    return (blended * (gain + .1 * strength)).astype(latent.dtype, copy=False)
+    magnitude = gain + .1 * strength
+    # Do not change the pose ramp or the track. The direction may lead
+    # actual gain on a fast turn, even across the 1.20 transition.
+    if damping and magnitude > 1.20:
+        magnitude -= damping * (magnitude - 1.20)
+    return (blended * magnitude).astype(latent.dtype, copy=False)
+
+
+def _eye_reference(reference, latent, profile, gain, view, damping, shading):
+    """Retain contrast in the existing eye retry for a shadowed photo."""
+    if (damping <= .25 or profile is None or view <= 1.20 or gain <= 1.20
+            or shading is None or shading.iris is not None or shading.dim is None):
+        return reference
+    # A dark photograph may provide lid shading but no isolated iris.
+    # Strong attenuation can also remove that eye's fine detail. Restore
+    # at most half the omitted strength only in the second eye prediction.
+    weight = .5 * float(_smoothstep((damping - .25) / .60))
+    original = _reference_input(latent, profile, gain, direction=view)
+    return (reference + weight * (original - reference)).astype(reference.dtype, copy=False)
 
 
 def _turn_strength(previous, anchors, crop, gain):
@@ -769,7 +799,9 @@ def _match_light(face, crop, profile=None):
              & cv2.inRange(crop, (6, 6, 6), (249, 249, 249))
              & cv2.inRange(delta, (-75, -75, -75), (75, 75, 75)))
     weights = _samples() * (valid > 0)
-    if weights.sum() < 180:
+    weights = profile_weights(face, crop, delta, weights, profile)
+    support = weights.sum()
+    if support < 180:
         return face, alpha
 
     # A coarse, normalized filter keeps the lit and shadow sides distinct.
@@ -799,7 +831,14 @@ def _match_light(face, crop, profile=None):
     mask = _forehead_mask(toned, crop, mask, profile)
     mask = fringe.protect(toned, crop, mask, profile)
     mask = contour.follow_turn(toned, crop, mask, _soft_alpha(), profile)
-    return toned, contour.follow_front(toned, crop, mask, _soft_alpha(), profile)
+    mask = contour.follow_front(toned, crop, mask, _soft_alpha(), profile)
+    # A single newly visible sample must not switch on the entire colour
+    # field and the residual-dependent boundary in one frame.
+    if support < 260 and profile is not None:
+        mix = float(_smoothstep((support - 180) / 80))
+        toned = cv2.addWeighted(face, 1 - mix, toned, mix, 0)
+        mask = cv2.addWeighted(_soft_alpha(), 1 - mix, mask, mix, 0)
+    return toned, mask
 
 
 @lru_cache(maxsize=1)
@@ -1315,6 +1354,7 @@ class SwapEngine:
         self._image, self._identity = sorted(self._swapper.get_inputs(), key=lambda node: -len(node.shape))
         self._latent = self._profile_latent = None
         self._turn_views = {}
+        self._turn_damping = {}
         self._front_support = 0.
         self._lip_tone = None
         self._lip_colour = None
@@ -1464,6 +1504,7 @@ class SwapEngine:
 
     def _calibrate_turns(self, sample, views):
         """Probe the two full-turn inputs on the selected still, never on live frames."""
+        self._turn_damping = {}
         # A reliable embedding of a shifted crop can still be exaggerated
         # by the generator at the end of the turn. Re-encode its output at
         # the same 112px alignment as the original photograph.
@@ -1476,11 +1517,15 @@ class SwapEngine:
             return self._encode_photo(prediction[:112, 8:120])
 
         result = views.copy()
+        damping = {}
         neutral = None
         for side, view in views.items():
             # Probe the normal full-profile range (gain up to 1.42 + .10).
             projected = probe(1.5 * view)
             score = float((projected * base).sum())
+            amount = _turn_damping(score, float((projected * view).sum()))
+            if amount > .01:
+                damping[side] = amount
             if not .50 < score < .82:
                 continue
             weight = .35 * _smoothstep((.82 - score) / .12)
@@ -1500,6 +1545,7 @@ class SwapEngine:
             candidate = _normalized(view + np.float32(weight) * (neutral - base))
             if (candidate * base).sum() >= .86 and (candidate * view).sum() >= .98:
                 result[side] = candidate
+        self._turn_damping = damping
         return result
 
     def _turn_reference(self, anchors, gain):
@@ -1524,6 +1570,7 @@ class SwapEngine:
         self._irises = None
         self._latent = self._profile_latent = None
         self._turn_views = {}
+        self._turn_damping = {}
         self._front_support = 0.
         self._lip_tone = None
         self._lip_colour = None
@@ -1579,6 +1626,7 @@ class SwapEngine:
     def reset_tracking(self):
         self._registration = None
 
+    @_one_alignment()
     def _live_alignment(self, frame, *, view=None, checks=None):
         if view is None:
             view = _apply_gain(frame, _cast_gain(frame))
@@ -1851,7 +1899,12 @@ class SwapEngine:
                         if foreground(crop, _soft_alpha()) is None:
                             return points, crop, matrix
                 raise narrow
-            fused = self._profile.confirm(frame, secondary, workers=getattr(self, "_workers", None), inset=True)
+            # Only the 416 path uses the inset's orientation for nose
+            # confirmation. The 320 return has its own original-field
+            # nose check after the inset and must keep its veto order.
+            fused = self._profile.confirm(
+                frame, secondary, workers=getattr(self, "_workers", None), inset=True,
+                mirrored_inset=self._live_side == _LIVE_GPU and nose > 0)
             if (fused is None or np.linalg.norm(fused[1] - fused[0]) < 10
                     or np.max(np.linalg.norm(fused - primary, axis=1)) > 0.16 * height):
                 raise DetectionMiss("侧脸位置不稳定，请稍微转向镜头")
@@ -2145,8 +2198,12 @@ class SwapEngine:
             view = direction
             if obstruction is None:
                 view = _oblique_view(anchors, direction, getattr(self, "_turn_views", None))
-            reference = _reference_input(
-                self._latent, self._turn_reference(anchors, view), gain, direction=view)
+            damping = 0.
+            if obstruction is None and view > 1.20:
+                side = 1 if anchors[2, 0] > anchors[:2, 0].mean() else -1
+                damping = getattr(self, "_turn_damping", {}).get(side, 0.)
+            turn_vector = self._turn_reference(anchors, view)
+            reference = _reference_input(self._latent, turn_vector, gain, direction=view, damping=damping)
             if obstruction is None:
                 # A faint shadow can toggle the beard estimate during speech.
                 # Do not let that turn off the support for this pose.
@@ -2239,9 +2296,14 @@ class SwapEngine:
                     eye.set_result(None)
                 if measured is not None:
                     try:
+                        def retry_eye(image):
+                            shading = (getattr(self, "_irises", None) or {}).get(measured[0])
+                            detail = _eye_reference(
+                                reference, self._latent, turn_vector, gain, view, damping, shading)
+                            return self._predict_face(image, detail, crop, balance, zoom)
+
                         face = expression.recover_profile_eye(
-                            self._mesh, crop, face, anchors, measured,
-                            lambda image: self._predict_face(image, reference, crop, balance, zoom), dim=dim,
+                            self._mesh, crop, face, anchors, measured, retry_eye, dim=dim,
                         )
                     except Exception:
                         # A failed retry must preserve the validated first
