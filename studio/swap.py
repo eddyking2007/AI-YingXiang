@@ -26,6 +26,7 @@ import onnxruntime as ort
 
 from . import contour, expression, fringe, mesh_model, stubble, temporal
 from .glints import remove_glints
+from .lip_contact import closed_contact
 from .motion import DimEye, ProfileSeam, Registration, match_exposure, side_view
 from .occlusion import ObscuredFace, draw_foreground, foreground
 from .profile import ProfileCheck, _RESIZE_STRIPS, _reduce, covered_feature
@@ -1758,9 +1759,13 @@ class SwapEngine:
             clearance = np.minimum(primary, np.array(frame.shape[1::-1]) - 1 - primary).min()
             if clearance >= .30 * height and _profile(primary) is not None:
                 return self._small_profile_alignment(frame, primary, height)
-        if not (height >= 48 and 0.05 * height ** 2 < eye < 0.60 * height ** 2
-                and lip > 0.02 * height ** 2 and abs(nose) > 0.18 * height ** 2):
-            raise DetectionMiss("面部角度过大或被遮挡，请正对镜头")
+        compact = not (height >= 48 and 0.05 * height ** 2 < eye < 0.60 * height ** 2
+                       and lip > 0.02 * height ** 2 and abs(nose) > 0.18 * height ** 2)
+        if compact:
+            from .profile import lower_hint
+            if (self._live_side != _LIVE_GPU or not can_confirm
+                    or not lower_hint(frame.shape, primary, axis, height, self._live_side)):
+                raise DetectionMiss("面部角度过大或被遮挡，请正对镜头")
         # Use the same canonical direction on mirrored camera streams.
         view = cv2.flip(frame, 1) if nose > 0 else frame
         # A well-sized side view can move between detector grid cells. When
@@ -1781,6 +1786,26 @@ class SwapEngine:
                 secondary = secondary[[1, 0, 2, 4, 3]]
                 secondary[:, 0] = frame.shape[1] - 1 - secondary[:, 0]
             error = np.linalg.norm(secondary - primary, axis=1)
+            if compact:
+                # The live hint gives the direction only. Both inset
+                # phases must independently find a well-formed profile.
+                if narrow is not None:
+                    raise narrow
+                if error.max() > .12 * height or _profile(secondary) is None:
+                    raise DetectionMiss("侧脸位置不稳定，请稍微转向镜头")
+                if not phase:
+                    first_inset = secondary
+                    continue
+                points = self._profile.confirm_lower(
+                    frame, primary, first_inset, secondary, height, int(nose < 0),
+                    workers=getattr(self, "_workers", None))
+                if points is None:
+                    raise DetectionMiss("侧脸位置不稳定，请稍微转向镜头")
+                crop, matrix = _align(frame, points, 128)
+                _check_frame_margin(frame.shape, points, matrix, False)
+                if foreground(crop, _soft_alpha()) is not None:
+                    raise ObscuredFace("面部遮挡过多，请移开遮挡物")
+                return points, crop, matrix
             if error.max() > 0.12 * height:
                 if narrow is not None:
                     # Preserve immediate cover for an invalid narrow hint.
@@ -2303,9 +2328,12 @@ class SwapEngine:
                 face = _profile_cheek(face, crop, anchors)
                 if getattr(self, "_mesh", None) is not None:
                     try:
-                        face = expression.profile_close(
+                        profile = expression.profile_close(
                             self._mesh, crop, face, anchors, history=seam, measured=lip,
                             colour=getattr(self, "_lip_colour", None))
+                        # When both corners reappear, check the residual
+                        # smile along the live curve. Never warp twice.
+                        face = closed_contact(face, crop, live) if profile is face else profile
                     except Exception:
                         _LOG.warning("侧脸唇线复核失败，保留本帧合成结果", exc_info=True)
                 face = _finish_corner(face, crop, anchors, getattr(self, "_corner_colour", None))

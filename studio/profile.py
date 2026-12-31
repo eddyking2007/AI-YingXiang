@@ -96,6 +96,22 @@ def lower_clearance(points, shape, height, *, hint=False):
             and height * 512 >= 32 * max(w, h))
 
 
+def lower_hint(shape, points, axis, height, side):
+    """Recognise an ordered but subpixel lip pair in the live detector."""
+    pixel = max(shape[:2]) / side
+    if (height < max(48, 32 * max(shape[:2]) / 448)
+            or shape[0] - 1 - points[:, 1].max() >= height
+            or not lower_clearance(points, shape, height)):
+        return False
+    down = axis / height
+    across = np.array([down[1], -down[0]])
+    eye, lip = points[1] - points[0], points[4] - points[3]
+    nose = (points[2] - points[:2].mean(0)) / height
+    return (pixel <= eye @ across <= 2 * pixel and 0 < lip @ across <= pixel
+            and abs(eye @ down) < pixel and abs(lip @ down) < pixel
+            and .24 < abs(nose @ across) < .58 and .25 < nose @ down < .72)
+
+
 def _lower_eye_weight(shape, primary, gate, agreed):
     """Request a second sample only for a foreshortened lower inset."""
     h, w = shape[:2]
@@ -262,6 +278,27 @@ class ProfileCheck:
         # found one strong face. Resolve only a far-side disagreement at
         # higher resolution. Never blend the rejected coordinates.
         return self._sample_pair(frame, primary, gate, workers, detail=True)[0]
+
+    def confirm_lower(self, frame, primary, first, second, height, visible, *, workers=None):
+        """A collapsed hint may veto an estimate but never move its landmarks."""
+        center = agree(first, second)
+        if center is None or np.linalg.norm(first - second, axis=1).max() > .08 * height:
+            return None
+        gate = _profile(center)
+        if gate is None or gate[1] != visible:
+            return None
+        for hint in (first, second, center):
+            if not lower_clearance(hint, frame.shape, _profile(hint)[0]):
+                return None
+        points, _ = self._sample_pair(frame, center, gate, workers, detail=False,
+                                      inset=True, compact=True)
+        if points is None or np.linalg.norm(points[1] - points[0]) < 10:
+            return None
+        delta = np.linalg.norm(points - primary, axis=1)
+        if (delta.max() > .16 * height or delta[visible] > .12 * height
+                or any(agree(hint, points) is None for hint in (first, second))):
+            return None
+        return points
 
     def reject_distant(self, frame, outputs, side, points, scale, offset):
         """Confirm a separate small face without changing primary landmarks."""
@@ -530,7 +567,7 @@ class ProfileCheck:
             raise ValueError("检测到多张人脸，请保持单人入镜")
 
     def _sample_pair(self, frame, primary, gate, workers, *, detail, midscale=False,
-                     detail_phase=15.5, inset=False):
+                     detail_phase=15.5, inset=False, compact=False):
         h, w = frame.shape[:2]
         # Normalize the eye-to-mouth distance for the independent detector.
         # Keep the full camera field, including possible additional people.
@@ -579,11 +616,19 @@ class ProfileCheck:
         if first is None:
             return None, None
         agreed = agree(primary, first)
+        if compact and agreed is None:
+            return None, None
         weight = 0.
         if agreed is not None and not detail:
             if inset and max(size) > 320:
                 weight = _lower_eye_weight(frame.shape, primary, gate, agreed)
-            if not weight:
+            if not weight and not compact:
+                # A second person can move the estimate just beyond
+                # the eye-width correction band. Keep the full-field
+                # veto on this ordinary lower-edge fit as well.
+                if (inset and h - 1 - primary[:, 1].max() < gate[0]
+                        and lower_clearance(primary, frame.shape, gate[0])):
+                    self.reject_multiple(frame, workers=workers, small_background=True)
                 return agreed, None
         # Boundary case: both detectors found one strong face in this frame
         # but landmarks disagree. Check the SAME field at a second sampling
@@ -597,7 +642,7 @@ class ProfileCheck:
         second = self._observe(alt, origin, basis, anchor, size, mirror, ratio)
         if second is None:
             return None, None
-        if weight:
+        if weight or compact:
             # At large yaw the 320px inset sees just a few samples
             # between the eyes. Use both agreeing full-field views to
             # refine the separation, never the midpoint, nose or lips.
@@ -616,10 +661,18 @@ class ProfileCheck:
             if (any(agree(p, points) is None for p in (primary, first, second, agreed))
                     or not lower_clearance(points, frame.shape, _profile(points)[0])):
                 return None, None
-            # Require the same lower-edge nose check as a CPU return
-            # and a separate pass for small background faces.
+            # Match the nasal box in the same orientation as the inset
+            # when the live hint collapsed. In that case also confirm
+            # the visible eye and background in the original field.
+            view, nose = frame, points[2]
+            if compact and not gate[1]:
+                view = cv2.flip(frame, 1)
+                nose = np.float32([w - 1 - nose[0], nose[1]])
             for side in (704, 768):
-                self.reject_multiple(frame, workers=workers, returning=points[2],
+                if view is not frame:
+                    self.reject_multiple(frame, workers=workers, returning=points[0],
+                                         max_side=side, small_background=True)
+                self.reject_multiple(view, workers=workers, returning=nose,
                                      max_side=side, small_background=True)
             return points, None
         # The first path area-reduces and then rotates the image. If

@@ -116,6 +116,14 @@ _RENDER_GAP = 1.25
 _RENDER_TIMEOUT = 8.0
 
 
+def _writer_busy(costs):
+    # A fresh frame may borrow half a tick. If writes occupy that much
+    # time on average, a duplicate can force a 100 ms cadence into
+    # alternating 120 / 80 ms gaps. Count both sides of a jittery write,
+    # not just consecutive overruns. Round away clock subtraction noise.
+    return len(costs) >= 2 and round(sum(costs), 6) >= len(costs) * (_FRAME_PERIOD / 2)
+
+
 class _OutputClock:
     """Advance a fresh composite by up to half a tick after a duplicate.
 
@@ -556,7 +564,7 @@ class VideoSession(QThread):
             totals = (0, 0.0)
             previews = writes = 0
             last_written = None
-            blocked_writes = 0
+            write_costs = ()
             clock = _OutputClock(then)
             last_result = last_completed = last_poll = then
             last_resume = last_processed = 0.0
@@ -606,14 +614,14 @@ class VideoSession(QThread):
                     elapsed = 0.0
                     then = time.monotonic()
                     last_written = None
-                    blocked_writes = 0
+                    write_costs = ()
                     covered_until = 0.0
                 route = new_route
                 live = device is not None and not held and not calibration
                 wake_at = clock.deadline(out, live and out is not self.waiting, ready_at=last_completed)
                 before_wait = time.monotonic()
-                defer_copy = (live and blocked_writes >= 2 and out is last_written
-                              and out is not self.waiting)
+                defer_copy = (live and out is last_written and out is not self.waiting
+                              and _writer_busy(write_costs))
                 if covered_until and out is self.waiting:
                     # A successful but blocking cover is already visible.
                     # Let either returning frame wake us instead of blocking
@@ -622,9 +630,8 @@ class VideoSession(QThread):
                                   last_poll + _HOLD_PERIOD - _FRAME_PERIOD / 2,
                                   max(covered_until, guard.confirm_until))
                 elif defer_copy:
-                    # A write occupying a whole tick can block the next fresh
-                    # frame. Poll for safety every two ticks at most, but
-                    # don't treat a poll timeout as a reason to send a copy.
+                    # Poll for safety every two ticks at most. A timeout
+                    # alone isn't a reason to start another blocking copy.
                     wake_at = max(wake_at, min(before_wait + 2 * _FRAME_PERIOD,
                                                last_poll + _HOLD_PERIOD - _FRAME_PERIOD / 2,
                                                camera.timing.changed + _CAMERA_GAP,
@@ -785,12 +792,20 @@ class VideoSession(QThread):
                         done = time.monotonic()
                         covered_until = 0.0
                         covering = live and guard.recovering and frame is self.waiting and not slow_card_at
-                        if done >= now + _FRAME_PERIOD and (frame is not self.waiting or covering):
-                            blocked_writes = min(2, blocked_writes + 1)
+                        if covering:
+                            # The first cover has already been written. Back
+                            # off on a half-tick cover only when live writes
+                            # had already established the same bottleneck.
+                            threshold = _FRAME_PERIOD / 2 if _writer_busy(write_costs) else _FRAME_PERIOD
+                            covering = done >= now + threshold
+                        if frame is not self.waiting or covering:
+                            # Keep three pairs so alternating fast and slow
+                            # calls have equal weight. Age out old spikes.
+                            write_costs = (*write_costs[-5:], done - now)
                             if covering:
                                 covered_until = done + _RENDER_GAP
                         else:
-                            blocked_writes = 0
+                            write_costs = ()
                         if frame is not self.waiting and not guard.holding and frame is not last_written:
                             writes += 1
                         last_written = frame

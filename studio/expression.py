@@ -546,6 +546,7 @@ def profile_iris(net, crop, face, anchors, eye, irises, *, dim=None):
     level = float(band[12:29].mean())
     left, right = points[_ENDS[i]]
     gaze = position + .8 * match * (centre - position)
+    preserve_glint = paired
     if paired:
         # On return from profile the entire strip is visible again. Allow
         # a partially reopened eye only if there is no iris anywhere on it.
@@ -566,8 +567,21 @@ def profile_iris(net, crop, face, anchors, eye, irises, *, dim=None):
             relative = ease((level - .64 * cheek) / max(12., cheek * .15))
             relative *= ease((level - 76) / 26) * ease((10 - present) / 7)
             bright = max(bright, relative * ease((contrast - 11) / 5))
-        strength *= ease((aperture - .10) / .07) * bright
-        strength *= _iris_deficit(band, level, present, span, aperture, position)
+        ordinary = bright * _iris_deficit(band, level, present, span, aperture, position)
+        # The darkest part of a foreshortened eye may be the inner
+        # corner. Verify contrast *at the live gaze* before accepting it
+        # as a pupil. Both reflected lids must be open in this frame.
+        corner = ease((17 - span) / 4) * ease((aperture - .128) / .062)
+        corner *= _open_lid_agreement(live, i, opened) * match
+        corner *= ease((.19 - abs(gaze - .5)) / .07) * ease((contrast - 9) / 5)
+        if corner > ordinary:
+            # Compare at a common exposure when the live eye and the
+            # generated opening are both dim. Never boost a dark lash.
+            support = ease((level - 82) / 14) * ease((115 - float(camera_band.mean())) / 15)
+            probe = band * (1 + .22 * support)
+            corner *= _paired_deficit(probe, gaze)
+            preserve_glint = corner > ordinary
+        strength *= ease((aperture - .10) / .07) * max(ordinary, corner)
     if strength < .04:
         return face
     dx, dy = right - left
@@ -606,7 +620,7 @@ def profile_iris(net, crop, face, anchors, eye, irises, *, dim=None):
     mask *= lid
     light = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
     mask *= ease((light - (level - 62)) / 56)
-    if paired:
+    if preserve_glint:
         # An isolated glasses glint can be much smaller than the scan band.
         # Preserve it in both the luminance and the tint passes.
         strength = np.float32(strength) * ease((245 - light) / 22)
@@ -1221,34 +1235,55 @@ def profile_samples(net, crop, anchors, history):
     return eye, lip
 
 
-def _fold_evidence(crop, x, y, direction, evidence):
-    """Reject wide shadows and check stronger side lighting for a narrow crease."""
-    u, v = _grid(9, 6, 1)
-    strip = cv2.remap(crop, x + direction * (u - 7), y + v - 4, cv2.INTER_LINEAR)
-    _, green, red = cv2.split(strip.astype(np.float32))
+def _crease(green):
+    """Rate a single, narrow valley that continues along the visible lip."""
     low = green.min(axis=0)
-    # A uniform oral cavity can have the same trough in every column.
-    # Check its width independently of the reflected mesh and history.
-    peak = green.max(axis=0)
-    width = np.sum(green - low < .48 * (peak - low), axis=0)
-    if np.count_nonzero((width > 4) & (low < .8 * peak)) >= 4:
-        return 0.
-    if evidence >= .025:
-        return evidence
     high = np.minimum(green[:2].mean(axis=0), green[-2:].mean(axis=0))
     depth = high - low
-    # Teeth, a dark cavity, a grey obstruction or two separate creases
-    # should never turn into a positive lip observation.
-    if ((red - green).min() < 13 or low.min() < .56 * green.max()
-            or low.min() < 50 or green.max() > 230):
-        return 0.
     middle = green.argmin(axis=0)
+    dark = green - low < .48 * depth
     if (np.max(abs(middle - 4)) > 2 or np.ptp(middle) > 2
-            or np.max(np.sum(green - low < .48 * depth, axis=0)) > 4):
+            or dark.sum(axis=0).max() > 4
+            or np.count_nonzero(dark[1:] & ~dark[:-1], axis=0).max() > 1):
         return 0.
     relative = depth / high
     return float(ease((float(relative.min()) - .029) / .035)
                  * ease((float(relative.mean()) - .055) / .04))
+
+
+def _fold_evidence(crop, x, y, direction, evidence, span):
+    """Check the full mouth before allowing a shorter, foreshortened crease."""
+    u, v = _grid(15, 10, 1)
+    strip = cv2.remap(crop, x + direction * (u - 10), y + v - 7, cv2.INTER_LINEAR)
+    _, green, red = cv2.split(strip.astype(np.float32))
+    inner = green[3:-3, 3:-1]
+    low, peak = inner.min(axis=0), inner.max(axis=0)
+    depth = peak - low
+    dark = inner - low < .48 * depth
+    # Reject an open cavity even when it fills the entire inner window,
+    # or when a strip of enamel splits it into two separate shadows.
+    outer = np.minimum(green[:2, 3:-1].mean(0), green[-2:, 3:-1].mean(0))
+    split = np.count_nonzero(dark[1:] & ~dark[:-1], axis=0) > 1
+    if (np.count_nonzero((dark.sum(0) > 4) & (low < .8 * peak)) >= 4
+            or np.count_nonzero(split & (depth > .12 * peak)) >= 3
+            or np.count_nonzero((peak < .65 * outer) | (inner[2:-2].min(0) > 1.45 * outer)) >= 4):
+        return 0., False, 0.
+    # A real tooth or grey occluder near the corner can be just outside
+    # the short crease. Do not let a displaced measurement bypass it.
+    band = green[3:-3]
+    if ((red[3:-3] - band).min() < 9 or band.min() < .56 * band.max()
+            or band.min() < 50 or band.max() > 230):
+        return evidence, False, 0.
+    # The lip may end one pixel before the shadow of the cheek. Compare
+    # overlapping windows rather than accepting a broken crease.
+    full = _crease(inner)
+    short = _crease(band[:, 5:])
+    fold = max(full, short)
+    # Strong, narrow folds must not disappear just because the wider
+    # scan starts to register a weak signal during an exposure change.
+    if fold > 0 and (evidence < .8 or span >= 20 or (depth / peak).mean() > .26):
+        return fold, True, short * (1 - full)
+    return evidence, False, 0.
 
 
 def _live_seam(net, crop, anchors, history):
@@ -1263,8 +1298,7 @@ def _live_seam(net, crop, anchors, history):
         return None
     strength = float(ease((abs(shift) - 11) / 3))
     evidence = _seam_evidence(crop, x, y, direction)
-    narrow = evidence < .025
-    evidence = _fold_evidence(crop, x, y, direction, evidence)
+    evidence, narrow, short = _fold_evidence(crop, x, y, direction, evidence, span)
     # As the far lip comes into view the visible crease gets longer.
     # Shift the reflection axis gradually instead of cutting on the turn.
     turn = float(ease((span - 14) / 7))
@@ -1277,14 +1311,17 @@ def _live_seam(net, crop, anchors, history):
         return None
     # Sample inside the live lip to avoid the background at the notch.
     # In the synthesis keep both protruding lips in the measuring window.
-    live = _side_lip(net, crop, x, direction, 2.6 - 1.25 * turn if narrow else -1.4)
+    edge = float(ease((15 - span) / 3))
+    offset = 2.6 - 1.25 * turn + (.4 + .55 * short) * edge
+    live = _side_lip(net, crop, x, direction, offset if narrow else -1.4)
     if live is None:
         return None
     _, end, seam, opened = live
     if narrow:
         # Verify the outer tips as well as the interior crease. This is
         # only evidence against a broad tooth band, never against speech.
-        strength *= float(ease((2.45 + .9 * turn - opened) / .95) * ease((3.5 - abs(seam - y)) / 1.5))
+        limit = 2.45 + .9 * turn + .55 * edge
+        strength *= float(ease((limit - opened) / .7) * ease((3.5 - abs(seam - y)) / 1.25))
         if strength < .025 or abs(end - seam) > 3:
             return None
         return x, y, direction, live, strength, True
@@ -1310,7 +1347,7 @@ def _tooth_band(image, x, y, direction, rendered):
     corner, start, centre, gap = rendered
     # A reflected mesh sometimes spans both lips instead of the opening.
     # A large gap alone cannot distinguish this from a speaking mouth.
-    if not 7 < gap < 16 or abs(start - centre) > 6:
+    if not 5 < gap < 16 or abs(start - centre) > 6:
         return rendered, 0.
     u, v = _grid(17, 9, 1)
     strip = cv2.remap(image, x + direction * (u - 7), y + v - 8, cv2.INTER_LINEAR)
@@ -1322,7 +1359,9 @@ def _tooth_band(image, x, y, direction, rendered):
     # highlight on one lip or a bright wall at the tip is insufficient.
     evidence = ease((light - 15) / 21) * ease((flank - warm[4:-4] - 1) / 5)
     evidence *= ease((flank - 5) / 9)
-    peak = float(cv2.mean(evidence.max(axis=0))[0])
+    columns = evidence.max(axis=0)
+    contiguous = np.minimum(np.minimum(columns[:-2], columns[1:-1]), columns[2:]).max()
+    peak = float(min(cv2.mean(columns)[0], contiguous))
     support = float(ease((peak - .36) / .29))
     if support <= 0:
         return rendered, 0.
@@ -1330,7 +1369,7 @@ def _tooth_band(image, x, y, direction, rendered):
     ridge = y + float((weights * (v[4:-4] - 8)).sum() / weights.sum())
     spread = float((weights * (v[4:-4] - 8 - (ridge - y))**2).sum() / weights.sum())
     support *= float(ease((5 - abs(ridge - centre)) / 1.8) * ease((16 - gap) / 2)
-                     * ease((gap - 7) / 1.4) * ease((5 - spread) / 2.5))
+                     * ease((gap - 5) / 2) * ease((5 - spread) / 2.5))
     # Move the surfaces from the visible stripe, not the low mesh
     # midpoint. Cover the inner end without stretching the lip tip.
     estimate = (min(corner - 2, -14.), ridge - 2., ridge, min(12., gap + 1.5))
