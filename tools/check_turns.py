@@ -314,12 +314,21 @@ def smile_stats(states, observations):
     return stats
 
 
-def profile_eye(engine, mesh, original, output):
+def profile_eye(engine, mesh, original, output, *, iris=False):
     """Select the visible eye as in profile_blink, including clearly open eyes."""
-    aligned = _alignment(engine, original)
-    if aligned is None:
-        return None
-    anchors, crop, matrix = aligned
+    if iris:
+        # Use the transform applied to this output. A fresh detection would
+        # lose the tracker's subpixel adjustment and add a second motion.
+        track = engine._registration
+        if track is None or track.matrix is None:
+            return None
+        anchors, matrix = track.anchors, track.matrix
+        crop = _sample(original, matrix, 128)
+    else:
+        aligned = _alignment(engine, original)
+        if aligned is None:
+            return None
+        anchors, crop, matrix = aligned
     shift = anchors[2, 0] - anchors[:2, 0].mean()
     span = anchors[1, 0] - anchors[0, 0]
     if expression.visibility(anchors) >= 0.85 or abs(shift) < 9 or not 9 <= span <= 36:
@@ -328,8 +337,62 @@ def profile_eye(engine, mesh, original, output):
     values = []
     for sample in (crop, _sample(output, matrix, 128)):
         data = expression._profile_measure(mesh, sample, anchors[index], index)
-        values.append(data[0] if data is not None else None)
+        if iris:
+            values.append(_iris_offset(data, index))
+        else:
+            values.append(data[0] if data is not None else None)
+    if iris:
+        return index, values[0], values[1]
     return values
+
+
+def _iris_offset(data, index):
+    """Iris centre relative to the corners, in eye widths. No screen gaze estimate."""
+    if data is None or not -.05 <= data[0] <= .57:
+        return None
+    gap, points = data
+    left, right = points[expression._ENDS[index]]
+    width = np.linalg.norm(right - left)
+    if not np.isfinite(width) or width < 1:
+        return None
+    offset = (points[468 + 5*index] - (left + right) / 2) / width
+    if np.isfinite(offset).all():
+        return gap, offset
+
+
+def _report_iris(states, observations, start):
+    if states.count("new") != len(observations):
+        raise ValueError("测量条数和新画面数量不符")
+    frames = (i for i, state in enumerate(states, start) if state == "new")
+    distances, steps, missing = [], [], []
+    previous = None
+    skipped = 0
+    for i, row in zip(frames, observations):
+        if row is None:
+            continue
+        side, live, output = row
+        if live is None or output is None:
+            missing.append(i)
+            continue
+        if live[0] < _OPEN:
+            skipped += 1
+            continue
+        # Keep a falsely closed output in the error count. Do not compare
+        # across a blink, a missing sample, a hold or a change of side.
+        delta = output[1] - live[1]
+        distances.append((i, np.linalg.norm(delta)))
+        if previous is not None and previous[:2] == (i - 1, side):
+            steps.append((i, np.linalg.norm(delta - previous[2])))
+        previous = i, side, delta
+    print(f"原片眼睑开度低于 {_OPEN} 的可测帧 {skipped}，缺少定位 {len(missing)} 帧", missing)
+    for label, rows in (("虹膜中心偏差", distances), ("相邻帧偏差变化", steps)):
+        if not rows:
+            print(label, "无可测数据")
+            continue
+        peak, largest = max(rows, key=lambda row: row[1])
+        mean = np.mean([v for _, v in rows])
+        print(f"{label}（眼宽）样本 {len(rows)}，平均 {mean:.5f}，最大 {largest:.5f}，原片帧号 {peak}")
+    return int(not distances)
 
 
 def profile_gap(engine, mesh, original, output, *, samples=None):
@@ -924,7 +987,7 @@ def _check_skips(skip_frames, start, count):
 
 
 def replay(engine, clip, start, count, fps, mirror, *, observe=None, returns=(), exposure_seed=None, cast=None,
-           flicker=None, speech=None, reference=None, frame_step=1, skip_frames=()):
+           flicker=None, speech=None, reference=None, frame_step=1, skip_frames=(), clip_clock=False):
     """Replay count samples on the source timeline, starting at frame start."""
     if reference is not None and (speech is not None or flicker is not None):
         raise ValueError("参考照片测量需要单独回放")
@@ -949,13 +1012,14 @@ def replay(engine, clip, start, count, fps, mirror, *, observe=None, returns=(),
     last_size = None
     with ExitStack() as stack:
         stack.callback(camera.release)
-        if meter is not None:
+        if meter is not None or clip_clock:
             # The standalone diagnostic has one replay engine. Replace only
             # its observation and registration clocks, never time.monotonic
             # itself: inference cost and optical flow cannot age the track.
             clock = SimpleNamespace(monotonic=lambda: tick / fps)
             stack.enter_context(patch("studio.swap.time", clock))
             stack.enter_context(patch("studio.motion.time", clock))
+        if meter is not None:
             meter.last = None
         if reference is not None:
             stack.callback(setattr, reference, "last", None)
@@ -996,10 +1060,11 @@ def replay(engine, clip, start, count, fps, mirror, *, observe=None, returns=(),
             interval = index - previous
             tick += interval
             previous = index
-            if meter is not None:
+            if meter is not None or clip_clock:
                 if last_size is not None and (size != last_size or interval / fps >= _CAMERA_GAP):
                     engine.reset_tracking()
-                    meter.last = None
+                    if meter is not None:
+                        meter.last = None
                 last_size = size
             if aligned is not None:
                 aligned.matrix = None
@@ -1247,6 +1312,8 @@ def main(argv=None):
                          help="按原片光流对齐相邻帧，分别测量额外的亮度变化和运动差异")
     metrics.add_argument("--measure-profile-eye", action="store_true",
                          help="measure the visible eye on profiles and report zero-based clip frame numbers")
+    metrics.add_argument("--measure-iris", action="store_true",
+                         help="检查侧脸睁眼时虹膜中心偏差和同侧连续帧的偏差变化，单位为眼宽")
     metrics.add_argument("--return-at", type=int, action="append", default=[],
                          help="simulate leaving for half a second before this absolute frame (repeatable)")
     metrics.add_argument("--sweep-edges", action="store_true",
@@ -1294,7 +1361,7 @@ def main(argv=None):
     mesh = engine._mesh
     corners = args.measure_corners or args.measure_corner_cores or args.measure_corner_area
     measuring = (args.measure_expression or args.measure_smile or args.measure_profile_eye
-                 or args.measure_profile_gap or args.measure_chin or corners)
+                 or args.measure_iris or args.measure_profile_gap or args.measure_chin or corners)
     if (measuring or args.measure_speech) and mesh is None:
         parser.error("未加载表情检测模型，请先运行 python -m studio.mesh_model")
     if args.without_expression:
@@ -1357,7 +1424,9 @@ def main(argv=None):
     skin = args.measure_cheeks or args.measure_nose_wing
 
     def observe(frame, result):
-        if args.measure_profile_gap:
+        if args.measure_iris:
+            measurements.append(profile_eye(engine, mesh, frame, result, iris=True))
+        elif args.measure_profile_gap:
             gap_samples.append({})
             measurements.append(profile_gap(engine, mesh, frame, result, samples=gap_samples[-1]))
         elif skin:
@@ -1383,6 +1452,8 @@ def main(argv=None):
         diagnostic["speech"] = speech
     elif flicker is not None:
         diagnostic["flicker"] = flicker
+    elif args.measure_iris:
+        diagnostic["clip_clock"] = True
     if args.skip_frames:
         diagnostic["skip_frames"] = args.skip_frames
         print(f"输入 {args.fps:g} fps，跳过原片帧号", sorted(args.skip_frames))
@@ -1408,6 +1479,8 @@ def main(argv=None):
     print("".join(dict(new="+", hold="=", confirm="?", cover="-")[x] for x in states))
     if reference is not None:
         return _report_reference(reference)
+    if args.measure_iris:
+        return _report_iris(states, measurements, args.start) or int(not args.without_expression and engine._mesh is None)
     if speech is not None:
         return _report_speech(speech) or int(not args.without_expression and engine._mesh is None)
     if flicker is not None:

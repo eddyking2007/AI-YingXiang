@@ -10,6 +10,46 @@ import numpy as np
 from tools import check_turns as turns
 
 
+class IrisTests(TestCase):
+    def test_offsets_follow_the_visible_eye_and_ignore_scale_and_translation(self):
+        from tests.test_lowlight import dim_scene
+
+        for i in (0, 1):
+            anchors, points, image, face, _ = dim_scene(i)
+            points[468 + 5*i] += (1.4, -.7)
+            pair = [(.30, points), (.10, points * 1.2 - 7)]
+            engine = Mock()
+            engine._registration.anchors = anchors
+            with (patch.object(turns, "_sample", side_effect=[image, face]),
+                  patch.object(turns.expression, "_profile_measure", side_effect=pair)):
+                side, live, generated = turns.profile_eye(engine, None, image, face, iris=True)
+            self.assertEqual(side, i)
+            np.testing.assert_allclose(live[1], [.1, -.05], atol=1e-6)
+            np.testing.assert_allclose(generated[1], live[1], atol=1e-6)
+            points[468 + 5*i, 0] = np.nan
+            self.assertIsNone(turns._iris_offset((.30, points), i))
+            self.assertIsNone(turns._iris_offset((.30, points*0), i))
+
+    def test_missing_side_changes_blinks_and_holds_break_motion_pairs(self):
+        opened = (.28, np.zeros(2))
+        squint = (.10, np.array([.03, .04]))
+        baseline = (0, opened, opened)
+        slip = (0, opened, squint)
+        rows = [baseline, slip, (1, opened, opened), (1, None, opened), baseline,
+                (0, squint, opened), slip, baseline]
+        with redirect_stdout(StringIO()) as log:
+            result = turns._report_iris(["new"]*7 + ["hold", "new"], rows, 80)
+        self.assertEqual(result, 0)
+        self.assertIn("虹膜中心偏差（眼宽）样本 6", log.getvalue())
+        self.assertIn("缺少定位 1 帧 [83]", log.getvalue())
+        self.assertIn("相邻帧偏差变化（眼宽）样本 1，平均 0.05000，最大 0.05000，原片帧号 81",
+                      log.getvalue())
+        with self.assertRaises(ValueError):
+            turns._report_iris(["new"], [], 10)
+        with redirect_stdout(StringIO()):
+            self.assertEqual(turns._report_iris(["new"], [None], 10), 1)
+
+
 class ProfileGapTests(TestCase):
     def test_motion_uses_identical_offsets_subtracts_speech_and_breaks_at_cuts(self):
         a, b, c = (1, -.5), (1, 3.), (-1, 3.)

@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import logging
 import os
+import platform
+import sys
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from functools import lru_cache
@@ -1222,8 +1224,36 @@ def _background(frame, transform, alpha):
     return _Background(x + left, y + top, inv, weight, outside, detail, interior, (left, top))
 
 
+_PARALLEL_PLANES = sys.platform == "darwin" and platform.machine() == "arm64"
+
+
+def _place_face(face, inv, size, border, workers):
+    def warp(image):
+        return cv2.warpAffine(image, inv, size, flags=cv2.INTER_CUBIC, borderMode=border)
+
+    # Small patches cannot repay splitting the channels. Leave larger
+    # patches to OpenCV when its own parallel warp is available.
+    area = size[0] * size[1]
+    if (not _PARALLEL_PLANES or workers is None or border != cv2.BORDER_CONSTANT or area < 56 * 1024
+            or (area >= 96 * 1024 and cv2.getNumThreads() > 1)):
+        return warp(face)
+
+    # Separate planes preserve the original subpixel sampling origin.
+    # The existing CPU pool is idle once the background is ready.
+    blue, green, red = cv2.split(face)
+    jobs = []
+    try:
+        for plane in (blue, green):
+            jobs.append(workers.submit(warp, plane))
+        last = warp(red)
+        return cv2.merge((jobs[0].result(), jobs[1].result(), last))
+    finally:
+        if any(not job.done() for job in jobs):
+            wait(jobs)
+
+
 def _composite(frame: np.ndarray, face: np.ndarray, transform: np.ndarray, alpha=None,
-               *, prepared=None) -> np.ndarray:
+               *, prepared=None, workers=None) -> np.ndarray:
     x, y, inv, weight, outside, detail, interior, (left, top) = (
         prepared.result() if prepared is not None else _background(frame, transform, alpha)
     )
@@ -1240,7 +1270,7 @@ def _composite(frame: np.ndarray, face: np.ndarray, transform: np.ndarray, alpha
     # Keep IPP's original path as its cubic kernel can depend on border mode.
     safe = interior and face.shape[:2] in ((128, 128), (512, 512)) and not cv2.ipp.useIPP()
     border = cv2.BORDER_CONSTANT if safe else cv2.BORDER_REPLICATE
-    patch = cv2.warpAffine(face, inv, size, flags=cv2.INTER_CUBIC, borderMode=border)[top:, left:]
+    patch = _place_face(face, inv, size, border, workers)[top:, left:]
     original = frame[y:bottom, x:right]
     if detail is not None:
         patch = cv2.add(patch, detail, dtype=cv2.CV_8U)
@@ -2424,7 +2454,7 @@ class SwapEngine:
                 turn = _smoothstep((34-span)/7) * _smoothstep((shift-4)/6)
                 face, field = temporal.stabilize(face, gray, previous, turn=float(turn), prepared=texture)
                 face, shade = contour.steady(face, gray, mask, anchors, previous, prepared=border)
-            result = _composite(frame_bgr, face, matrix, mask, prepared=background)
+            result = _composite(frame_bgr, face, matrix, mask, prepared=background, workers=workers)
             if obstruction is None:
                 self._registration = Registration.remember(crop, points, matrix, frame_bgr.shape)
                 self._registration.tone = field

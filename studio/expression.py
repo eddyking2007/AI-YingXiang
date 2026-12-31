@@ -303,6 +303,16 @@ def _shade_opening(face, points, i, shading, centre, position, level, gap, opene
     if dim is not None and dim.sample is not None and dim.sample[0] == i:
         position = dim.gaze(i, opened, position)
     fraction = .70 * centre + .30 * position if dark_photo or disc_only else .32 * centre + .68 * position
+    if dark_photo or disc_only:
+        # If the generated centre still looks straight ahead, its remaining
+        # texture pulls the blended iris away from the observed glance.
+        # Offset only the new shading, never the eyelids or the camera image.
+        rendered = (points[468 + 5*i, 0] - left[0]) / dx
+        error = centre - rendered
+        trust = ease((.13 - abs(position - centre)) / .055)
+        trust *= ease((.11 - abs(rendered - .5)) / .06)
+        trust *= ease((centre - .5) * error / .00125)
+        fraction += trust * np.clip(.9 * error, -.055, .055)
     x = left[0] + fraction * dx
     # Restrict shading to the measured lids. Outside the iris, gently
     # remove excess skin colour without painting a white sclera.
@@ -435,6 +445,20 @@ def _paired_deficit(band, gaze):
     return support * ease((12 - local) / 8) * ease((240 - peak) / 18)
 
 
+def _narrow_deficit(live, index, opened, span, aperture, match, gaze, camera, band, level, present):
+    """Look for a missing pupil inside a bright slit on a steep turn."""
+    if not (.11 < aperture < .245 and opened > aperture + .03 and span < 17 and level > 112):
+        return 0.
+    # A small measurement change at the end of the slit can dominate
+    # the ordinary contrast score. Use the current eye as a second check.
+    trust = min(_open_lid_agreement(live, index, opened), match, ease((17 - span) / 4))
+    trust *= ease((aperture - .11) / .045) * ease((.245 - aperture) / .025)
+    trust *= ease((opened - aperture - .03) / .07) * ease((.175 - abs(gaze - .5)) / .07)
+    trust *= ease((level - 112) / 22) * ease((.23 * level - present) / 10)
+    trust *= ease((240 - float(camera.max())) / 20)
+    return trust * _paired_deficit(band, gaze) if trust else 0.
+
+
 def _bright_opening(band, camera, centre):
     """Measure a washed-out centre while excluding corner shadows and glare."""
     level = float(band.mean())
@@ -533,6 +557,7 @@ def profile_iris(net, crop, face, anchors, eye, irises, *, dim=None):
     camera_band = _eye_strip(crop, live, i)
     position, contrast, gaze_weight = _profile_gaze(crop, live, i, opened, span, band=camera_band)
     strength = weight * ease((opened - .21) / .07) * ease((31 - span) / 4)
+    opening_weight = strength
     strength *= gaze_weight
     # The darkest dip can jump between adjacent pixel columns in a
     # turn. Use the subpixel iris landmark only if it agrees with the
@@ -601,7 +626,14 @@ def profile_iris(net, crop, face, anchors, eye, irises, *, dim=None):
             probe = band * (1 + .22 * support)
             corner *= _paired_deficit(probe, gaze)
             preserve_glint = corner > ordinary
-        strength *= ease((aperture - .10) / .07) * max(ordinary, corner)
+        normal = ease((aperture - .10) / .07) * max(ordinary, corner)
+        narrow = _narrow_deficit(live, i, opened, span, aperture, match, gaze,
+                                 camera_band, band, level, present)
+        # Two nearby scans can disagree about the depth of the pupil
+        # while agreeing on its position. Cap their combined contribution
+        # and taper it to zero if the live measurement becomes unreliable.
+        support = min(.83, 1.7 * gaze_weight)
+        strength = max(strength * normal, opening_weight * narrow * support)
     if strength < .04:
         return face
     dx, dy = right - left
@@ -680,6 +712,26 @@ def profile_eye(net, crop, anchors):
     return index, weight, threshold, live
 
 
+def _iris_rows(crop, ends, position):
+    """Require a dark centre supported by several distinct camera rows."""
+    left, right = ends
+    dx, dy = right - left
+    if dx < 8:
+        return 0.
+    x = left[0] + position * dx
+    y = left[1] + position * dy + .08 * dx
+    # Two subpixel scans can sample the same dark speck. Do not
+    # interpolate vertically here. Taper the outer rows as the eye moves.
+    rows = np.arange(-3, 4, dtype=np.float32) + round(y)
+    cols = np.float32(x + np.float32([-.225, 0., .225]) * dx)
+    u, v = np.meshgrid(cols, rows)
+    strip = cv2.remap(crop, u, v, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    gray = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    depth = np.minimum(gray[:, 0], gray[:, 2]) - gray[:, 1]
+    support = ease((depth - 1.) / 3) * ease(3.5 - abs(rows - y))
+    return ease((float(support.sum()) - 2) / 1.25)
+
+
 def _dim_opening(crop, points, index, anchor, opened):
     """Check a low-contrast iris where absolute contrast tests are unreliable."""
     if not .22 < opened < .48:
@@ -693,15 +745,29 @@ def _dim_opening(crop, points, index, anchor, opened):
     other = points.copy()
     other[:, 0] = (points[:, 0] - axis) * 1.10 + 63.5
     second = _lid_gap(other, 1 - index)
-    if second is None or second <= .22 or abs(second - opened) >= .07:
+    if second is None or second <= .22 or abs(second - opened) >= .095:
         return 0.
     # Sample slightly below the lash line. A dark strip alone is not a
     # pupil: there must be lighter pixels on both sides of the minimum.
     ends = points[_ENDS[index]]
     probe = points.copy()
-    probe[:, 1] += .10 * np.linalg.norm(ends[1] - ends[0])
-    _, dip = _iris_position(_eye_strip(crop, probe, index))
+    width = np.linalg.norm(ends[1] - ends[0])
+    probe[:, 1] += .10 * width
+    position, dip = _iris_position(_eye_strip(crop, probe, index))
     confidence = ease((min(opened, second) - .22) / .035) * ease((.07 - abs(second - opened)) / .02)
+    if confidence < 1 and dip > 2.5 and ends[1, 0] - ends[0, 0] >= 8:
+        # Foreshortening can cause the two lid estimates to differ by
+        # about a pixel. Both must be open with a corroborated iris.
+        probe[:, 1] = points[:, 1] + .065 * width
+        check, contrast = _iris_position(_eye_strip(crop, probe, index))
+        centre = (points[468 + 5*index, 0] - ends[0, 0]) / (ends[1, 0] - ends[0, 0])
+        extra = ease((min(opened, second) - .22) / .027) * ease((.095 - abs(second - opened)) / .03)
+        extra *= ease((.115 - abs(check - position)) / .065) * ease((min(dip, contrast) - 2.5) / 1.5)
+        extra *= ease((.18 - abs(position - centre)) / .095)
+        level = float(line.mean())
+        extra *= ease((level - 48) / 14) * ease((125 - level) / 14) * ease((spread - 1.5) / 1.1)
+        if extra > confidence:
+            confidence = max(confidence, extra * _iris_rows(crop, ends, position))
     confidence *= ease((dip - 2) / 2) * ease((dip / spread - .65) / .5)
     return float(confidence * ease((7 - spread) / 2))
 
@@ -948,16 +1014,24 @@ def recover_profile_eye(net, crop, face, anchors, eye, render, *, dim=None):
             landmarks = landmarks + offset
     evidence = ease((recovered - gap - .005) / .04)
     extra = 0.
-    if uncertain and drift < .13:
+    if (uncertain and drift < .13) or (shadow and drift < .12):
         # The pupil may reappear before the mesh registers a wider opening.
         # Require a stronger dip than the first result, agreement with live
         # gaze and a clearly wider live opening. Never relax the corner check.
         _, before = _iris_position(_eye_strip(face, original, index))
         _, after = _iris_position(_eye_strip(candidate, landmarks, index))
+    if uncertain and drift < .13:
         confidence = ease((after - 8) / 5) * ease((after - before - 3) / 6)
         confidence *= ease((opened - recovered - .075) / .03) * ease((.13 - drift) / .035)
         confidence *= ease((.16 - recovered) / .02) * ease((recovered - .09) / .01)
         extra = max(0., .88 * confidence - evidence)
+    if shadow and drift < .12 and evidence + extra < 1:
+        # A real improvement in contrast can precede a large change in
+        # gap. Do not dilute an existing pupil with a flat retry.
+        support = ease((recovered - gap - .004) / .014) * ease((after - 6) / 4)
+        support *= ease((after - before - 2) / 4) * ease((.12 - drift) / .05)
+        support *= ease((opened - recovered - .04) / .05)
+        evidence = max(evidence, support - extra)
     strength *= ease((.30 - shift / width) / .10) * (evidence + extra)
     strength *= min(1., (opened - gap) / (recovered - gap))
     if strength < .03:

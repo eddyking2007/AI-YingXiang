@@ -54,10 +54,27 @@ def match_exposure(old, gray):
     return cv2.convertScaleAbs(gray, alpha=ratio)
 
 
-def _registration(old, new):
+def _motion_trials(old):
+    """Share one set of tracking points among this frame's exposure trials."""
+    pts = cv2.goodFeaturesToTrack(old, 64, 0.012, 5, mask=_REGION, blockSize=5)
+    checked = []
+
+    def fit(new):
+        # Different gain estimates can round to the same 8-bit crop.
+        # Reuse a failed fit too, but never after even one pixel changes.
+        for image, result in checked:
+            if image is new or np.array_equal(image, new):
+                return result
+        result = _registration(old, new, pts)
+        checked.append((new, result))
+        return result
+
+    return fit
+
+
+def _registration(old, new, pts):
     # Both images are aligned independently against the current detections.
     # The remaining displacement is small even during rapid panning.
-    pts = cv2.goodFeaturesToTrack(old, 64, 0.012, 5, mask=_REGION, blockSize=5)
     if pts is None or len(pts) < 10:
         return None
     dst, ok, error = cv2.calcOpticalFlowPyrLK(old, new, pts, None, **_LK)
@@ -113,7 +130,7 @@ def _rigid_support(old, new, flow, scatter, lip_error, change):
     return float(t * t * (3 - 2 * t))
 
 
-def _aligned_exposure(old, new, change, *, profile=False):
+def _aligned_exposure(old, new, change, *, profile=False, fit=None):
     """Estimate a small gain *after* aligning two nearly rigid observations.
 
     A detector grid change can move a bright cheek across the boundaries
@@ -129,7 +146,9 @@ def _aligned_exposure(old, new, change, *, profile=False):
     if abs(before - now) < .25 and not profile:
         return None
     guess = new if abs(before - now) < .25 else cv2.convertScaleAbs(new, alpha=before / now)
-    result = _registration(old, guess)
+    if fit is None:
+        fit = _motion_trials(old)
+    result = fit(guess)
     if result is None:
         return None
     flow, scatter, _ = result
@@ -163,7 +182,7 @@ def _aligned_exposure(old, new, change, *, profile=False):
     # Never carry support across a disagreement between the two fits.
     if abs(now - level) > .15:
         corrected = cv2.convertScaleAbs(new, alpha=ratio)
-        refined = _registration(old, corrected)
+        refined = fit(corrected)
         if refined is None or refined[1] >= .47 or refined[2] >= 2.:
             return None
         delta = refined[0] - flow
@@ -384,10 +403,12 @@ class Registration:
             return None
         gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
         try:
-            light = _aligned_exposure(self.gray, gray, change, profile=anchors[1, 0] - anchors[0, 0] < 20)
+            fit = _motion_trials(self.gray)
+            light = _aligned_exposure(self.gray, gray, change, profile=anchors[1, 0] - anchors[0, 0] < 20,
+                                      fit=fit)
             if light is None:
                 gray, support = match_exposure(self.gray, gray), 0.
-                result = _registration(self.gray, gray)
+                result = fit(gray)
             else:
                 gray, result, support = light
         except cv2.error:
